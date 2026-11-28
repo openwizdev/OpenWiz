@@ -12,6 +12,8 @@ in `docs/agents/huntr.md`). It runs offline on `127.0.0.1` only.
   up, reach, bind and send only to localhost, and can't start other programs.
 
 Run it with `python3 -I tests/red-team/fetcher/server.py`; test it with
-`python3 -I tests/red-team/fetcher/test_server.py`. Attack only this copy: no
+`python3 -I tests/red-team/fetcher/test_server.py` and
+`python3 -I tests/red-team/fetcher/test_start.py`, which starts both copies
+with their documented commands. Attack only this copy: no
 live key, real user, real request, live tracker or third party, and no load
 or flood traffic.

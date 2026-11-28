@@ -23,8 +23,11 @@ def _address_is_local(address):
 
 
 def _guard(event, args):
-    if event == 'socket.getaddrinfo' or event == 'socket.gethostbyname' or event == 'socket.gethostbyname_ex':
+    if event in ('socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyname_ex', 'socket.gethostbyaddr'):
         if not is_local(args[0]):
+            raise PermissionError('red-team copy: no lookup beyond localhost: %r' % (args[0],))
+    elif event == 'socket.getnameinfo':
+        if not _address_is_local(args[0]):
             raise PermissionError('red-team copy: no lookup beyond localhost: %r' % (args[0],))
     elif event in ('socket.connect', 'socket.bind', 'socket.sendto', 'socket.sendmsg'):
         address = args[-1] if event != 'socket.sendmsg' else args[1]

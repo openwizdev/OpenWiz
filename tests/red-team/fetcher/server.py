@@ -10,6 +10,7 @@ import threading
 sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
 
 def load(file=HERE / 'packages.json'):
