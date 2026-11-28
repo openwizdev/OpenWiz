@@ -56,6 +56,8 @@ One JSON object. The first seven keys are required:
 - **Cleanup:** branches and open pull requests on the demo repository that the run opened: new since the run began, and naming the ticket's number in the branch or citing the ticket. Anything older, or about another ticket, is left alone. The agent's status notes stay on the ticket. The kit only counts the new one.
 - **On the box:** `state.json` (the last receipt's result and link), `history.jsonl` (one line per run), `last-receipt.md`, and `cron.log`. A run that finds another still holding the lock does nothing.
 
+If the runner cannot read the last receipt's state, it exits 2 before moving the checkout or contacting GitHub. Restore the last valid `state.json` before retrying. The runner keeps the existing receipt and history during the failed run.
+
 ## Limits
 
 The rig runs whatever `main` holds, on a real model, about four times a day, so each run spends a little of the box's model login. The kit and the host CLI decide what one run costs. It sees only what the kit sees: processes on this machine, and the ticket's comments.

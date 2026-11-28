@@ -317,8 +317,20 @@ def main(argv):
         except BlockingIOError:
             print('live-check %s: another run holds the lock, so this one did nothing' % cfg['driver'])
             return 0
+        state_path = os.path.join(cfg['state'], 'state.json')
+        try:
+            state = saved(state_path)
+            if not isinstance(state, dict) or (state and (
+                not isinstance(state.get('signature'), dict)
+                or type(state.get('posted_at')) not in (int, float)
+                or not isinstance(state.get('url'), str)
+            )):
+                raise ValueError('invalid receipt state')
+        except (OSError, ValueError):
+            print('live_check.py: could not read receipt state', file=sys.stderr)
+            return 2
         r = live_check(cfg, args.dry_run)
-        sig, state = signature(r), saved(os.path.join(cfg['state'], 'state.json'))
+        sig = signature(r)
         why = 'asked for by hand' if args.force else why_post(sig, state, time.time())
         body = receipt(cfg, r, why or 'not posted, unchanged', note)
         path = os.path.join(cfg['state'], 'last-receipt.md')
@@ -333,8 +345,7 @@ def main(argv):
                 if refusal:
                     raise Rig('the privacy check refused the receipt: ' + refusal)
                 url = post(cfg, path)
-                saved(os.path.join(cfg['state'], 'state.json'), {'signature': sig, 'posted_at': time.time(),
-                                                                 'url': url})
+                saved(state_path, {'signature': sig, 'posted_at': time.time(), 'url': url})
                 outcome = 'receipt posted: %s (%s)' % (url, why)
             except Rig as e:
                 outcome, failed = 'receipt NOT posted: %s' % e, True
