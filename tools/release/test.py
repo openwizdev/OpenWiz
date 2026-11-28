@@ -1369,16 +1369,17 @@ class ReleaseRunner(unittest.TestCase):
             override = Path(tmp) / "release-dir"
             shutil.copytree(_DEFAULT_CLI.parent, override, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
             (override / "override-marker.txt").write_text("synthetic override\n")
-            original = globals()["CLI"]
-            globals()["CLI"] = override / "release"
-            try:
-                case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
-                case.setUp()
-                self.addCleanup(case.doCleanups)
-                self.assertEqual((case.cli.parent / "override-marker.txt").read_text(), "synthetic override\n")
-                self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
-            finally:
-                globals()["CLI"] = original
+            patched = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+            patched.cli_source = override / "release"
+            self.addCleanup(patched.doCleanups)
+            patched.setUp()
+            self.assertTrue((patched.cli.parent / "override-marker.txt").is_file())
+
+            default = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+            self.addCleanup(default.doCleanups)
+            default.setUp()
+            self.assertFalse((default.cli.parent / "override-marker.txt").exists())
+            self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
 
 
 def collect_tests():
