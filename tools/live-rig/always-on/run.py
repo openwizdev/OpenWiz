@@ -437,7 +437,93 @@ def save(path, value):
     os.replace(path + '.new', path)
 
 
+def self_test():
+    # Offline proof of the state files' failure paths (no network, no live call): a failed write keeps the old
+    # file, and a --post-last that can't read its receipt or can't post keeps last.json, so retrying works.
+    failures = []
+
+    def check(name, ok, why):
+        print('%s %s%s' % ('pass' if ok else 'fail', name, '' if ok else ': ' + why))
+        ok or failures.append(name)
+
+    def raw(path):
+        try:
+            with open(path, 'rb') as f:
+                return f.read()
+        except OSError:
+            return None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'posted.json')
+        save(path, {'keep': 1})
+        kept = raw(path)
+        try:
+            save(path, {'a': 1, 'b': object()})
+            raised = False
+        except TypeError:
+            raised = True
+        check('save-partial', raised and raw(path) == kept and os.listdir(tmp) == ['posted.json'],
+              'a write that failed part way left %s, contents %r' % (sorted(os.listdir(tmp)), raw(path)))
+        save(path, {'keep': 2})
+        check('save-retry', load(path) == {'keep': 2}, 'the retry read back %r' % load(path))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, bin_ = os.path.join(tmp, 'root'), os.path.join(tmp, 'bin')
+        home = os.path.join(root, 'openclaw')
+        os.makedirs(os.path.join(home, 'receipts'))
+        os.makedirs(bin_)
+        gh = os.path.join(bin_, 'gh')
+        last_path, posted_path = os.path.join(home, 'last.json'), os.path.join(home, 'posted.json')
+        argv = ['--repo', 'example/demo', '--ticket', '1', '--harness', 'claude', '--model', 'synthetic-model',
+                '--receipts', 'example/demo#1', '--root', root, '--post-last']
+
+        def fake_gh(code, out):
+            with open(gh, 'w') as f:
+                f.write('#!/bin/sh\necho %s\nexit %d\n' % (out, code))
+            os.chmod(gh, 0o700)
+
+        def post_last():
+            try:
+                return main(argv)
+            except Exception as e:
+                return '%s: %s' % (type(e).__name__, e)
+
+        old_path = os.environ.get('PATH', '')
+        os.environ['PATH'] = bin_ + os.pathsep + old_path
+        try:
+            save(last_path, {'signature': 's', 'receipt': os.path.join(home, 'receipts', 'gone.md'),
+                             'privacy': True, 'url': None, 'at': 0})
+            kept = raw(last_path)
+            fake_gh(0, 'https://github.com/example/demo/issues/1#issuecomment-1')
+            got = post_last()
+            check('post-last-unreadable-receipt', got == 1 and raw(last_path) == kept and raw(posted_path) is None,
+                  'exit %r, last.json kept %s, posted.json %s' % (got, raw(last_path) == kept,
+                                                                   'absent' if raw(posted_path) is None else 'written'))
+            receipt = os.path.join(home, 'receipts', 'one.md')
+            with open(receipt, 'w') as f:
+                f.write('synthetic receipt\n')
+            save(last_path, dict(load(last_path), receipt=receipt))
+            kept = raw(last_path)
+            fake_gh(1, 'synthetic: HTTP 502')
+            got = post_last()
+            check('post-last-failed-post', got == 1 and raw(last_path) == kept and raw(posted_path) is None,
+                  'exit %r, last.json kept %s, posted.json %s' % (got, raw(last_path) == kept,
+                                                                   'absent' if raw(posted_path) is None else 'written'))
+            fake_gh(0, 'https://github.com/example/demo/issues/1#issuecomment-2')
+            got = post_last()
+            url = 'https://github.com/example/demo/issues/1#issuecomment-2'
+            check('post-last-retry', got == 0 and load(last_path).get('url') == url and
+                  load(posted_path).get('url') == url and load(last_path).get('receipt') == receipt,
+                  'exit %r, last.json %r, posted.json %r' % (got, load(last_path), load(posted_path)))
+        finally:
+            os.environ['PATH'] = old_path
+    print('self-test: %s' % ('ok' if not failures else 'failed: ' + ', '.join(failures)))
+    return 1 if failures else 0
+
+
 def main(argv):
+    if argv == ['--self-test']:
+        return self_test()
     ap = argparse.ArgumentParser(prog='run.py', description='Run one driver kit live check and post its receipt.')
     ap.add_argument('--driver', default='openclaw')
     ap.add_argument('--repo', required=True)
