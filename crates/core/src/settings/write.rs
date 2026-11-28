@@ -43,6 +43,7 @@ pub fn next_version<T>(
 pub enum WriteError<E> {
     Refused(&'static str),
     Publish(E),
+    Backup(E),
 }
 
 pub fn write_checked<'de, D: Deserializer<'de> + Clone, E>(
@@ -51,7 +52,11 @@ pub fn write_checked<'de, D: Deserializer<'de> + Clone, E>(
     offered: impl FnOnce() -> Option<OfferedModels>,
     installed: impl Fn(&str) -> bool,
     publish: impl FnOnce() -> Result<(), E>,
+    backup: impl FnOnce(&super::BackupPlan) -> Result<(), E>,
+    change: (u64, &[&str]),
 ) -> Result<(), WriteError<E>> {
     check(previous, document, offered, installed).map_err(WriteError::Refused)?;
-    publish().map_err(WriteError::Publish)
+    let plan = super::backup_plan(change.0, change.1).map_err(WriteError::Refused)?;
+    publish().map_err(WriteError::Publish)?;
+    backup(&plan).map_err(WriteError::Backup)
 }

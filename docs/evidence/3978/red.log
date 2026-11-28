@@ -1,0 +1,53 @@
+   Compiling openwiz-tests v0.0.1-dev (<repo>/tests)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s
+     Running cli-agent/main.rs (target/debug/build/openwiz-tests/629f9e12294bed34/out/cli_agent-629f9e12294bed34)
+
+running 4 tests
+test settings_backup::settings_backup_failure_keeps_existing_data_and_retries_safely ... FAILED
+test settings_backup::settings_restore_is_discoverable_and_documented ... FAILED
+test settings_backup::settings_restore_rebuilds_identical_file_and_requires_force_over_existing ... FAILED
+test settings_backup::settings_set_commits_only_settings_file_on_backup_branch_without_pushing ... FAILED
+
+failures:
+
+---- settings_backup::settings_backup_failure_keeps_existing_data_and_retries_safely stdout ----
+
+thread 'settings_backup::settings_backup_failure_keeps_existing_data_and_retries_safely' (2699) panicked at tests/cli-agent/settings_backup.rs:107:5:
+assertion `left == right` failed: stdout={"changes":[{"new":true,"old":false,"path":"telemetry"}],"kind":"changed","schema":"openwiz.settings-cli.v1","version":2}
+ stderr=
+  left: Some(0)
+ right: Some(1)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- settings_backup::settings_restore_is_discoverable_and_documented stdout ----
+
+thread 'settings_backup::settings_restore_is_discoverable_and_documented' (2723) panicked at tests/cli-agent/settings_backup.rs:292:10:
+settings.restore in help --agent
+
+---- settings_backup::settings_restore_rebuilds_identical_file_and_requires_force_over_existing stdout ----
+
+thread 'settings_backup::settings_restore_rebuilds_identical_file_and_requires_force_over_existing' (2726) panicked at tests/cli-agent/settings_backup.rs:107:5:
+assertion `left == right` failed: stdout={"command":"settings.show","error":{"kind":"usage","message":"Invalid command arguments or input; see openwiz help --agent."},"exit_code":2,"schema":"openwiz.cli-error.v1"}
+ stderr=openwiz: Expected settings show [<path>] [--json].
+
+  left: Some(2)
+ right: Some(0)
+
+---- settings_backup::settings_set_commits_only_settings_file_on_backup_branch_without_pushing stdout ----
+
+thread 'settings_backup::settings_set_commits_only_settings_file_on_backup_branch_without_pushing' (2748) panicked at tests/cli-agent/settings_backup.rs:39:5:
+git ["log", "--format=%s", "openwiz/settings"] failed: fatal: ambiguous argument 'openwiz/settings': unknown revision or path not in the working tree.
+Use '--' to separate paths from revisions, like this:
+'git <command> [<revision>...] -- [<file>...]'
+
+
+
+failures:
+    settings_backup::settings_backup_failure_keeps_existing_data_and_retries_safely
+    settings_backup::settings_restore_is_discoverable_and_documented
+    settings_backup::settings_restore_rebuilds_identical_file_and_requires_force_over_existing
+    settings_backup::settings_set_commits_only_settings_file_on_backup_branch_without_pushing
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 144 filtered out; finished in 0.15s
+
+error: test failed, to rerun pass `-p openwiz-tests --test cli-agent`
