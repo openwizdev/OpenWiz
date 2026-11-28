@@ -17,8 +17,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "tools/release/release"
-_DEFAULT_CLI = CLI
+_DEFAULT_CLI = ROOT / "tools/release/release"
 FIXTURE = ROOT / "tests/fixtures/release/clean/README.md"
 _TEMPLATE_LOCK = threading.Lock()
 _TEMPLATE = None
@@ -287,6 +286,8 @@ def _release_check_template():
 
 
 class ReleaseCheck(unittest.TestCase):
+    cli_source = _DEFAULT_CLI
+
     def setUp(self):
         tpl = _release_check_template()
         self.tmp = tempfile.TemporaryDirectory(prefix="release-proof-")
@@ -301,9 +302,10 @@ class ReleaseCheck(unittest.TestCase):
         self.literals = self.root / "named-terms.txt"
         self.plan = self.root / "plan.json"
         self.cli = self.root / "fixture-tools/release/release"
-        if CLI != _DEFAULT_CLI:
+        if self.cli_source != _DEFAULT_CLI:
             shutil.rmtree(self.cli.parent)
-            shutil.copytree(CLI.parent, self.cli.parent, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
+            shutil.copytree(self.cli_source.parent, self.cli.parent,
+                            ignore=shutil.ignore_patterns("__pycache__", "evidence"))
         self.base = tpl["base"]
         self.data = json.loads(tpl["plan_json"])
         self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -743,7 +745,7 @@ fn env_configuration_value() {}
 
     def test_no_python_cache_written_outside_outputs(self):
         runner = self.root/"runner"
-        shutil.copytree(CLI.parent,runner,ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(_DEFAULT_CLI.parent,runner,ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(self.cli.parent.parent/"privacy-check",self.root/"privacy-check",ignore=shutil.ignore_patterns("__pycache__"))
         result = run(["python3",runner/"release","check",VERSION,"--repo",self.repo,
                       "--plan",self.plan,"--staging",self.stage,
@@ -1369,16 +1371,17 @@ class ReleaseRunner(unittest.TestCase):
             override = Path(tmp) / "release-dir"
             shutil.copytree(_DEFAULT_CLI.parent, override, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
             (override / "override-marker.txt").write_text("synthetic override\n")
-            original = globals()["CLI"]
-            globals()["CLI"] = override / "release"
-            try:
-                case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
-                case.setUp()
-                self.addCleanup(case.doCleanups)
-                self.assertEqual((case.cli.parent / "override-marker.txt").read_text(), "synthetic override\n")
-                self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
-            finally:
-                globals()["CLI"] = original
+            patched = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+            patched.cli_source = override / "release"
+            self.addCleanup(patched.doCleanups)
+            patched.setUp()
+            self.assertTrue((patched.cli.parent / "override-marker.txt").is_file())
+
+            default = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+            self.addCleanup(default.doCleanups)
+            default.setUp()
+            self.assertFalse((default.cli.parent / "override-marker.txt").exists())
+            self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
 
 
 def collect_tests():
