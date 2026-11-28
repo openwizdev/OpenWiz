@@ -1,5 +1,5 @@
 name: Prepare a CI job
-description: The pinned Python, Node and Rust, zsh, a Cargo cache and the pinned WizSkills
+description: The pinned Python, Rust, optional Node and WizSkills, and content-verified Cargo cache
 inputs:
   cache:
     required: true
@@ -8,8 +8,21 @@ inputs:
     required: true
     description: The workflow Rust pin
   node-version:
-    required: true
+    required: false
+    default: ''
     description: The workflow Node pin
+  rust-components:
+    required: false
+    default: ''
+    description: Comma-separated rustup components; auto-installs rustfmt,clippy only for cargo-lint
+  install-node:
+    required: false
+    default: auto
+    description: auto, true, or false; auto pins Node for cargo-release, reuses runner Node for cargo-rust, skips for cargo-lint
+  install-wizskills:
+    required: false
+    default: auto
+    description: auto, true, or false; auto skips WizSkills for cargo-lint
 runs:
   using: composite
   steps:
@@ -33,7 +46,7 @@ runs:
           echo "target/tmp: on a tmpfs, one device"
         fi
     - name: Restore the Cargo cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: |
           ~/.cargo/registry
@@ -42,21 +55,85 @@ runs:
         restore-keys: |
           ${{ inputs.cache }}-${{ runner.os }}-${{ inputs.rust-version }}-${{ hashFiles('Cargo.lock') }}-
           ${{ inputs.cache }}-${{ runner.os }}-${{ inputs.rust-version }}-
-    - name: Python
+    - name: Plan job toolchains
+      id: plan
       shell: bash
-      run: sh "$GITHUB_ACTION_PATH/../python.sh"
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      env:
+        CACHE_NAME: ${{ inputs.cache }}
+        NODE_VER: ${{ inputs.node-version }}
+        RUST_COMP: ${{ inputs.rust-components }}
+        OPT_NODE: ${{ inputs.install-node }}
+        OPT_SKILLS: ${{ inputs.install-wizskills }}
+      run: |
+        need_node=false
+        case "$OPT_NODE" in
+          true) need_node=true ;;
+          false) need_node=false ;;
+          auto)
+            if [ "$CACHE_NAME" = cargo-release ] && [ -n "$NODE_VER" ]; then
+              need_node=true
+            elif [ "$CACHE_NAME" = cargo-rust ] && ! command -v node >/dev/null 2>&1 && [ -n "$NODE_VER" ]; then
+              need_node=true
+            fi
+            ;;
+          *) echo "install-node must be auto, true, or false" >&2; exit 2 ;;
+        esac
+        need_wizskills=true
+        case "$OPT_SKILLS" in
+          true) need_wizskills=true ;;
+          false) need_wizskills=false ;;
+          auto) [ "$CACHE_NAME" != cargo-lint ] || need_wizskills=false ;;
+          *) echo "install-wizskills must be auto, true, or false" >&2; exit 2 ;;
+        esac
+        components="$RUST_COMP"
+        if [ -z "$components" ] && [ "$CACHE_NAME" = cargo-lint ]; then
+          components="rustfmt,clippy"
+        fi
+        printf 'need_node=%s\nneed_wizskills=%s\nrust_components=%s\n' \
+          "$need_node" "$need_wizskills" "$components" >> "$GITHUB_OUTPUT"
+    - name: Node
+      if: steps.plan.outputs.need_node == 'true'
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false
-    - name: Rust and zsh
+    - name: Rust, Python, WizSkills and Cargo cache prep
       shell: bash
       env:
         PIN: ${{ inputs.rust-version }}
+        COMPONENTS: ${{ steps.plan.outputs.rust_components }}
+        NEED_WIZSKILLS: ${{ steps.plan.outputs.need_wizskills }}
       run: |
-        rustup toolchain install "$PIN" --profile minimal --component rustfmt,clippy --no-self-update
-        rustup default "$PIN"
-        command -v zsh >/dev/null || { sudo apt-get update -q && sudo apt-get install -y zsh; }
-    - name: The pinned WizSkills
-      shell: bash
-      run: python3 -I tools/wizskills/install.py
+        logs="$(mktemp -d)"
+        trap 'rm -rf "$logs"' EXIT
+        (
+          set -eu
+          if [ -n "$COMPONENTS" ]; then
+            rustup toolchain install "$PIN" --profile minimal --component "$COMPONENTS" --no-self-update
+          else
+            rustup toolchain install "$PIN" --profile minimal --no-self-update
+          fi
+          rustup default "$PIN"
+        ) > "$logs/rust.log" 2>&1 &
+        pid_rust=$!
+        (
+          set -eu
+          sh "$GITHUB_ACTION_PATH/../python.sh"
+          if [ "$NEED_WIZSKILLS" = true ]; then
+            py_bin="$(tail -n 1 "$GITHUB_PATH")"
+            PATH="$py_bin:$PATH" python3 -I tools/wizskills/install.py
+          fi
+        ) > "$logs/py.log" 2>&1 &
+        pid_py=$!
+        (
+          set -eu
+          python3 -I "$GITHUB_ACTION_PATH/../cargo-mtimes.py"
+          python3 -I "$GITHUB_ACTION_PATH/../../rust-cache/prune.py" --target target
+        ) > "$logs/cache.log" 2>&1 &
+        pid_cache=$!
+        rc=0
+        wait "$pid_rust" || rc=$?
+        wait "$pid_py" || rc=$?
+        wait "$pid_cache" || rc=$?
+        cat "$logs/cache.log" "$logs/py.log" "$logs/rust.log"
+        exit "$rc"

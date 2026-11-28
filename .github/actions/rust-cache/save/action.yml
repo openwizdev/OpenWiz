@@ -1,0 +1,26 @@
+name: Save the Cargo cache
+description: Prune stale test binaries, record Cargo mtimes, and save the Cargo cache on push and merge_group
+inputs:
+  cache:
+    required: true
+    description: The job's Cargo cache partition
+  rust-version:
+    required: true
+    description: The workflow Rust pin
+runs:
+  using: composite
+  steps:
+    - name: Prepare Cargo target for cache save
+      if: github.event_name == 'push' || github.event_name == 'merge_group'
+      shell: bash
+      run: |
+        python3 -I "$GITHUB_ACTION_PATH/../prune.py" --target target
+        python3 -I "$GITHUB_ACTION_PATH/../../docs-only/cargo-mtimes.py"
+    - name: Save the Cargo cache
+      if: github.event_name == 'push' || github.event_name == 'merge_group'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ~/.cargo/registry
+          target
+        key: ${{ inputs.cache }}-${{ runner.os }}-${{ inputs.rust-version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}

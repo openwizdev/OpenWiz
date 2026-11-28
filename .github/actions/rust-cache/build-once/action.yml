@@ -1,0 +1,48 @@
+name: Build once for Rust lint and tests
+description: Run fmt, clippy, and workspace tests sharing one Cargo build without redundant rebuilds
+inputs:
+  run-fmt:
+    required: false
+    default: 'true'
+    description: Run cargo fmt --check
+  run-clippy:
+    required: false
+    default: 'true'
+    description: Run cargo clippy --workspace --all-targets
+  run-crate-tests:
+    required: false
+    default: 'true'
+    description: Run workspace crate tests excluding openwiz-tests
+  run-integration-tests:
+    required: false
+    default: 'true'
+    description: Run openwiz-tests via ci/rust-tests.sh --targets-only
+  run-release-build:
+    required: false
+    default: 'false'
+    description: Run cargo build --release --locked (for merge queue or release checks)
+runs:
+  using: composite
+  steps:
+    - name: Format check
+      if: inputs.run-fmt == 'true'
+      shell: bash
+      run: cargo fmt --check
+    - name: Clippy
+      if: inputs.run-clippy == 'true'
+      shell: bash
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Crate tests
+      if: inputs.run-crate-tests == 'true'
+      shell: bash
+      run: cargo test --workspace --exclude openwiz-tests --locked -- --test-threads=8
+    - name: Integration tests
+      if: inputs.run-integration-tests == 'true'
+      shell: bash
+      run: |
+        cargo build --workspace --bins --locked
+        sh ci/rust-tests.sh --targets-only
+    - name: Release build
+      if: inputs.run-release-build == 'true'
+      shell: bash
+      run: cargo build --release --locked
