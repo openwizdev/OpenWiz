@@ -1,0 +1,8 @@
+Proof: review the operator checklist against OpenWiz #3003 and driver-package v1.
+An incomplete checklist could leave a pilot result impossible to verify.
+The fetcher and kit tests exercise runtime behavior and cannot detect missing operator instructions.
+
+Reviewed the base tree. FAIL on each criterion:
+- No checklist identifies the source build, first-party pin and installed driver path.
+- No checklist records the host selection, all five installed-driver results, and the tamper refusal with evidence that no driver ran.
+- No public-safe template tells the operator where to report the pilot outcome.
