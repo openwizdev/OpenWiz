@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+here=$(dirname "$0")/..
+case "$*" in
+  "init -q --bare "*) mkdir -p "$4" ;;
+  *"fetch -q --no-tags https://github.com/openwizdev/WizSkills.git refs/tags/"*) ;;
+  *"rev-parse refs/tags/"*"^{commit}") echo "$WIZ_TAG_COMMIT" ;;
+  "--git-dir "*" rev-parse "*"^{tree}") echo "$WIZ_COMMIT_TREE" ;;
+  *" show "*":install.sh") cat "$here/install.sh" ;;
+  "-C "*" rev-parse HEAD") cut -d' ' -f1 "$2/.synthetic-checkout" ;;
+  "-C "*" rev-parse HEAD^{tree}") cut -d' ' -f2 "$2/.synthetic-checkout" ;;
+  *) echo "git: unexpected arguments: $*" >&2; exit 2 ;;
+esac

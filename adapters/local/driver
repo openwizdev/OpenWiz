@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-import ctypes, fcntl, importlib.machinery, importlib.util, json, os, re, secrets, shutil, signal, subprocess, sys, time, uuid
+import ctypes, fcntl, importlib.machinery, importlib.util, io, json, os, re, secrets, shutil, signal, subprocess, sys, time, uuid
+import math, shlex, tempfile
+from datetime import datetime, timedelta, timezone
 
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SELF = os.path.abspath(__file__)
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit', 'kit.py')
 STATE = os.path.abspath(os.environ.get('OPENWIZ_LOCAL_STATE') or os.path.expanduser('~/.local/state/openwiz-local'))
 APPROVALS = os.path.join(STATE, 'approvals.json')
@@ -12,14 +15,14 @@ WRITABLE = 'make OPENWIZ_LOCAL_STATE (or ~/.local/state/openwiz-local) a folder 
 VERSION = {'driver': 'local', 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop', 'many-at-once']}
 START = {'repository': r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', 'ticket': None,
          'skill': r'(?=.{1,60}$)[a-z0-9]+(-[a-z0-9]+)*', 'harness': r'[a-z0-9][a-z0-9._-]{0,59}',
-         'model': r'[A-Za-z0-9][A-Za-z0-9 ._:@+-]{0,59}'}
+         'model': r'(?=.{1,100}$)[A-Za-z0-9][A-Za-z0-9 ._:@+-]*(/[A-Za-z0-9][A-Za-z0-9 ._:@+-]*)*'}
 RUN = {'run': r'run-[0-9a-f]{12}'}
 HARNESSES = {'claude': lambda model, mode, prompt: ['-p', prompt, '--model', model, '--permission-mode', mode],
              'codex': lambda model, mode, prompt: ['exec', '--model', model, '--sandbox', mode, prompt]}
 MODE_ROW = '| Harness permission mode |'
 ROWS = os.path.join(HERE, 'harnesses')
 ROW_FIELDS = ('harness', 'program', 'start', 'wake', 'session', 'modes', 'env', 'effort', 'login', 'daemon')
-OPTIONAL_ROW_FIELDS = ('signed_out', 'login_command')
+OPTIONAL_ROW_FIELDS = ('signed_out', 'login_command', 'login_env', 'precheck', 'stop', 'limit')
 PLACEHOLDERS = ('{prompt}', '{model}', '{session}', '{mode}', '{effort}')
 SESSION = r'[A-Za-z0-9._:-]{1,100}'
 EFFORT = r'[a-z][a-z0-9-]{0,19}'
@@ -28,6 +31,9 @@ PROGRAM = r'[A-Za-z0-9][A-Za-z0-9._-]{0,59}'
 CANT_SET_EFFORT = ("this host can't set effort: remove the effort for this harness in your Models table or Roster "
                    "to run it at the host's default")
 GRACE = 10
+PRECHECK_SECONDS = 30
+STOP_SECONDS = 20
+PRECHECK_OUTPUT = 1 << 20
 SETTLE = float(os.environ.get('OPENWIZ_LOCAL_SETTLE') or 30)
 DIAGNOSTIC_LINE = r'(?im)^[ \t]*(?:[\w .()\[\]-]{0,40}:[ \t]*){0,2}(?:%s)'
 SIGNED_OUT = re.compile(DIAGNOSTIC_LINE % '|'.join((
@@ -40,9 +46,38 @@ REFUSAL = re.compile(DIAGNOSTIC_LINE % '|'.join((
     r'(?:\w+ ){0,3}(?:was |were |has been |is )?(?:denied|refused)\b',
     r'not allowed to (?:run|use|write|edit|execute)\b')))
 LSOF_COULD_NOT_CHECK = []
+STOP_NOTES = []
 NO_LSOF = ('driver: lsof could not run or failed, so the driver could not check which processes hold this '
            "run's output file open; it ended only the turns' process groups and the processes their "
            'supervisors recorded')
+LIMIT_TAIL_BYTES = 65536
+LIMIT_TAIL_LINES = 50
+LIMIT_BUFFER_SECONDS = 15
+LIMIT_JITTER_SECONDS = 30
+LIMIT_MAX_WAIT_SECONDS = 6 * 3600
+OVERLOAD_WAITS = (60, 120)
+USAGE_LIMIT = re.compile(r'(?i)(?:' + '|'.join((
+    r"\byou(?:'ve|\s+have)?\s+hit\s+your\s+(?:usage\s+|plan\s+)?limit\b",
+    r'\b(?:rate|usage)[_\s-]+limit[_\s-]+(?:(?:has\s+been|was)\s+)?(?:reached|exceeded)\b',
+    r'\btoo\s+many\s+requests\b',
+    r'\b(?:http\s+|status(?:\s+code)?\s+|api\s+error:?\s*)429\b',
+)) + r')')
+OVERLOAD = re.compile(r'(?i)(?:' + '|'.join((
+    r'\boverloaded_error\b',
+    r'\b(?:api\s+error:?\s*)?529\b[^\n]*\boverloaded\b',
+    r'\b(?:server|service|api|provider|model|anthropic|openai)\b[^.\n]{0,40}\boverloaded\b',
+    r'^[ \t]*(?:[\w .()\[\]-]{0,40}:[ \t]*){0,2}(?:529\s+)?overloaded\b',
+)) + r')', re.M)
+RESET_CUE = re.compile(r'\b(?:resets?|try\s+again|retry|available|wait)(?:\s+(?:at|until|on))?\s+', re.I)
+RESET_ISO = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})\b')
+RESET_UTC = re.compile(r'\b(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)\b', re.I)
+RESET_CLOCK = re.compile(
+    r'(?:(?P<month>[a-z]{3})\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?'
+    r'(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?(?![\w:-])'
+    r'(?:\s*(?:\((?P<parenthesized>[^)]*)\)|(?P<zone>UTC\b|GMT\b|[\w+-]+/[\w/+-]+|(?-i:[A-Z]{2,5})\b)))?',
+    re.I)
+RESET_MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split()
+STOP_SIGNALED = False
 
 
 class Refused(Exception):
@@ -132,6 +167,27 @@ def sign_in(row):
     if 'login_command' in row and not (plain(row['login_command']) and len(row['login_command']) <= 200):
         raise Broken('login_command', 'it is not one line of up to 200 characters, with no placeholder and nothing '
                                       'credential-shaped')
+    if 'login_env' in row:
+        # PRIVACY: login_env is a variable's name only; the driver never reads, passes or prints its value.
+        name = row['login_env']
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{1,63}', name):
+            raise Broken('login_env', 'it is not one variable name: a capital, then 1 to 63 capitals, digits or _')
+        if holds_credential(name):
+            raise Broken('login_env', 'it looks like a credential; login_env names a variable, never its value')
+        if 'login_command' not in row:
+            raise Broken('login_command', 'a row with login_env names the command the user runs to sign in')
+        if isinstance(row['env'], dict) and name in row['env']:
+            raise Broken('login_env', "the row's env sets it; only the user sets it, for the CLI")
+        if len(not_signed_in(row)) > 300:
+            raise Broken('login_env', "with it, the not-signed-in next passes D3's 300 characters; shorten "
+                                      'login_command, login_env or program')
+
+
+def not_signed_in(row):
+    if 'login_env' in row:
+        return 'sign in with %s, or set %s for %s yourself, then start again' % (
+            row['login_command'], row['login_env'], row['program'])
+    return 'sign in yourself with `%s` on this machine, then start again' % row['login_command']
 
 
 def arguments(row, field, needs):
@@ -172,14 +228,67 @@ def no_credential_arguments(row):
                                         'row holds no login, key or token')
 
 
+def command_field(row, field, args, takes):
+    if not isinstance(args, list) or not 1 < len(args) <= 30 or not all(line(a) for a in args):
+        raise Broken(field, 'it is not a list of the program and its arguments, each one line')
+    if args[0] != row['program']:
+        raise Broken(field, "it runs another program; it starts with the row's program")
+    if any(a not in takes and re.search(r'\{[a-z]+\}', a) for a in args) or any(args.count(p) > 1 for p in takes):
+        raise Broken(field, 'it takes only %s, %s' % (' and '.join(takes), 'each once and as a whole argument'
+                                                      if len(takes) > 1 else 'once and as a whole argument'))
+    if credential_shaped([a if a not in takes else '' for a in args[1:]]):
+        raise Broken(field, 'a fixed argument looks like a credential; a row holds no login, key or token')
+
+
+def match_pattern(pattern, model, effort):
+    return pattern.replace('{model}', re.escape(model)).replace('{effort}', re.escape(effort or ''))
+
+
+def row_commands(row):
+    if 'precheck' in row:
+        check = row['precheck']
+        if not isinstance(check, dict) or set(check) != {'run', 'match'}:
+            raise Broken('precheck', 'it is not {"run": [<program>, <arguments>...], "match": "<one-line pattern>"}')
+        command_field(row, 'precheck', check['run'], ('{model}', '{effort}'))
+        pattern = check['match']
+        if not line(pattern) or re.search(r'\{[a-z]+\}', re.sub(r'\{(?:model|effort)\}', '', pattern)) or \
+                holds_credential(pattern):
+            raise Broken('precheck', 'its match is not one line with only {model} and {effort}, and nothing '
+                                     'credential-shaped')
+        try:
+            matches_empty = re.search(match_pattern(pattern, 'm', 'e'), '', re.M) is not None
+        except re.error:
+            raise Broken('precheck', 'its match pattern does not compile')
+        if matches_empty:
+            raise Broken('precheck', 'its match pattern matches empty output, so it would pass anything')
+    if 'stop' in row:
+        command_field(row, 'stop', row['stop'], ('{session}',))
+        if '{session}' not in row['stop']:
+            raise Broken('stop', "it has no {session}, so it could reach other runs' sessions")
+
+
+def check_limit_pattern(row):
+    if 'limit' not in row:
+        return
+    pattern = row['limit']
+    if not plain(pattern):
+        raise Broken('limit', 'it is not one line with no placeholder and nothing credential-shaped')
+    try:
+        matches_empty = re.search(pattern, '', re.I) is not None
+    except re.error:
+        raise Broken('limit', 'its pattern does not compile')
+    if matches_empty:
+        raise Broken('limit', 'its pattern matches empty output, so it would match any failure')
+
+
 def check_row(row, name):
     if not isinstance(row, dict):
         raise Broken('fields', 'it is not one JSON object')
     if 'effort' not in row:
         raise Broken('effort', 'it has no effort form; give an effort map or "none: <one line why>"')
     if not set(ROW_FIELDS) <= set(row) <= set(ROW_FIELDS + OPTIONAL_ROW_FIELDS):
-        raise Broken('fields', 'it needs exactly %s, and may have %s' % (', '.join(ROW_FIELDS),
-                                                                         ' and '.join(OPTIONAL_ROW_FIELDS)))
+        raise Broken('fields', 'needs %s; may add %s' % (', '.join(ROW_FIELDS), ', '.join(
+            OPTIONAL_ROW_FIELDS)))
     if isinstance(row['harness'], str) and row['harness'] in HARNESSES:
         raise Broken('harness', '%s is built in, and no row may use a built-in name' % row['harness'])
     if not isinstance(row['harness'], str) or row['harness'] != name or not re.fullmatch(START['harness'], name):
@@ -225,6 +334,8 @@ def check_row(row, name):
     if kind != 'chosen' and '{session}' in row['start']:
         raise Broken('start', 'it has {session}, but the session is reported, not chosen')
     no_credential_arguments(row)
+    row_commands(row)
+    check_limit_pattern(row)
     flags = isinstance(effort, dict) and any(isinstance(s, list) for s in effort.values())
     if flags and '{effort}' not in row['start']:
         raise Broken('effort', 'it maps effort values to arguments, but start has no {effort} to pass them')
@@ -262,9 +373,11 @@ def program(harness, effort):
         try:
             row = read_row(os.path.join(ROWS, harness, 'row.json'), harness)
         except Broken as e:
-            raise Refused('%s breaks the harness-row contract (%s: %s); nothing was started'
-                          % (row_file(harness), e.args[0], e.args[1]),
-                          'fix %s as adapters/local/harness-row.md says, then start again' % row_file(harness))
+            error = '%s breaks the harness-row contract (%s: %s); nothing was started' % (
+                row_file(harness), e.args[0], e.args[1])
+            if len(error) > 300:
+                error = '%s breaks the harness-row contract (%s); nothing was started' % (row_file(harness), e.args[0])
+            raise Refused(error, 'fix %s as adapters/local/harness-row.md says, then start again' % row_file(harness))
         if row is None and os.path.isdir(os.path.join(ROWS, harness)):
             raise Refused('%s is missing, so harness %s has no row; nothing was started' % (row_file(harness), harness),
                           'add %s as adapters/local/harness-row.md says, then start again' % row_file(harness))
@@ -304,6 +417,105 @@ def command(state, woken):
              '{mode}': row['modes'][state['mode']], '{effort}': effort}
     return [state['program']] + [b for a in row['wake' if woken else 'start'] for b in fills.get(a, [a])], \
         dict(row['env'], **env)
+
+
+def row_command(run, argv, env, seconds):
+    # SECURITY: the row's env reaches only this command; the driver's own environment, and the ps and lsof that
+    # stop's tree kill runs, never change. Its output goes only to the owner-only run log.
+    log = open_log(run)
+    try:
+        start = os.fstat(log).st_size
+        with tempfile.TemporaryDirectory(prefix='row-command-', dir=STATE) as cwd:
+            try:
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=cwd,
+                                     env=dict(os.environ, **env), start_new_session=True)
+            except OSError:
+                return 'error', start, start
+            deadline, outcome = time.monotonic() + seconds, 'timeout'
+            try:
+                while time.monotonic() < deadline:
+                    if since(p.pid) is None:
+                        outcome = None
+                        break
+                    time.sleep(0.05 if LINUX else MACOS_SECONDS_BETWEEN_LOOKS)
+            finally:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                code = p.wait()
+        return (code if outcome is None else outcome), start, os.fstat(log).st_size
+    finally:
+        os.close(log)
+
+
+def failed(outcome, seconds):
+    if outcome == 0:
+        return None
+    if outcome == 'error':
+        return 'could not run'
+    return 'ran past its %d-second limit' % seconds if outcome == 'timeout' else 'exited %d' % outcome
+
+
+def precheck(run, state):
+    req, row = state['request'], state.get('row')
+    if not row or 'precheck' not in row:
+        return
+    check = row['precheck']
+    if req.get('effort') is None and '{effort}' in json.dumps(check):
+        return
+    fills = {'{model}': req['model'], '{effort}': req.get('effort')}
+    env = dict(row['env'], **effort_of(req['harness'], row, req.get('effort'))[1])
+    try:
+        outcome, start, until = row_command(run, [state['program']] + [fills.get(a, a) for a in check['run'][1:]],
+                                            env, PRECHECK_SECONDS)
+    except OSError:
+        outcome, start, until = 'error', 0, 0
+    state['precheck_output'] = [start, until]
+    why = failed(outcome, PRECHECK_SECONDS)
+    why = why and 'it ' + why
+    if why is None:
+        try:
+            with open(log_path(run), 'rb') as f:
+                f.seek(start)
+                text = f.read(min(until - start, PRECHECK_OUTPUT)).decode(errors='replace')
+        except OSError:
+            text = ''
+        if not re.search(match_pattern(check['match'], req['model'], req.get('effort')), text, re.M):
+            why = "its output did not match the row's pattern"
+    if why:
+        raise Refused("run %s: harness %s's precheck did not pass: %s; nothing was started" % (run, req['harness'],
+                                                                                              why),
+                      'read %s, fix what it says there, then start again' % log_path(run))
+
+
+def row_stop(run, state):
+    row = state.get('row')
+    if not row or 'stop' not in row or not state['turns']:
+        return None
+    session = state.get('session')
+    try:
+        if session is None and 'chosen' not in row['session']:
+            session = reported_session(run, row['session'], state['turns'][0])
+        if not (isinstance(session, str) and re.fullmatch(SESSION, session) and not session.startswith('-') and
+                not holds_credential(session)):
+            note = "the row's stop was skipped: the run has no session id it can pass"
+        else:
+            argv = [state['program']] + [session if a == '{session}' else a for a in row['stop'][1:]]
+            why = failed(row_command(run, argv, row['env'], STOP_SECONDS)[0], STOP_SECONDS)
+            note = why and "the row's stop " + why
+    except Exception as e:
+        note = "the row's stop failed in the driver: %s" % type(e).__name__
+    if note:
+        try:
+            log = open_log(run)
+            try:
+                os.write(log, ('driver: %s; the driver goes on to end the run\'s process tree\n' % note).encode())
+            finally:
+                os.close(log)
+        except OSError:
+            pass
+    return note
 
 
 NO_PATH = object()
@@ -525,6 +737,32 @@ def record_kept(run, kept):
         pass
 
 
+def lsof_failed_record(run, supervisor):
+    return os.path.join(STATE, '%s.%d.nolsof' % (run, supervisor))
+
+
+def record_lsof_failed(run):
+    try:
+        with open(lsof_failed_record(run, os.getpid()), 'w') as f:
+            json.dump({'supervisor_since': since(os.getpid())}, f)
+        return True
+    except OSError:
+        return False
+
+
+def lsof_failed_in(run, supervisors):
+    for pid, started in supervisors:
+        try:
+            with open(lsof_failed_record(run, pid)) as f:
+                if json.load(f)['supervisor_since'] == started:
+                    return True
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
+    return False
+
+
 def recorded_by(run, supervisors):
     recorded = {}
     for pid, started in supervisors:
@@ -539,7 +777,7 @@ def recorded_by(run, supervisors):
 
 
 def look_after_the_turn_on_macos(run, harness, output):
-    kept, looks = {}, 0
+    kept, looks, marked = {}, 0, False
     while True:
         children_left = any_child_running_after_reaping(harness)
         scanned = looks % LOOKS_PER_OUTPUT_CHECK == 0
@@ -547,6 +785,8 @@ def look_after_the_turn_on_macos(run, harness, output):
         if not children_left and not now and not scanned:
             now = members({os.getpid()}, kept, writing_to(output))
         looks += 1
+        if LSOF_COULD_NOT_CHECK and not marked:
+            marked = record_lsof_failed(run)
         if now != kept:
             kept = now
             record_kept(run, kept)
@@ -590,31 +830,388 @@ def descendants(pid):
     return found
 
 
+def limit_now():
+    return time.time()
+
+
+def limit_jitter():
+    return secrets.randbelow(LIMIT_JITTER_SECONDS * 1000 + 1) / 1000.0
+
+
+def format_reset(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def limit_file(run):
+    return os.path.join(STATE, run + '.limit.json')
+
+
+def write_limit_state(run, info):
+    path = limit_file(run)
+    try:
+        fd = os.open(path + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(info, f)
+        os.replace(path + '.new', path)
+    except OSError:
+        pass
+
+
+def read_limit_state(run):
+    try:
+        with open(limit_file(run)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def clear_limit_state(run):
+    try:
+        os.remove(limit_file(run))
+    except OSError:
+        pass
+
+
+def turn_tail_lines(run, output_from):
+    try:
+        with open(log_path(run), 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(output_from or 0, size - LIMIT_TAIL_BYTES)
+            if start >= size:
+                return []
+            f.seek(start)
+            text = f.read().decode(errors='replace')
+    except OSError:
+        return []
+    lines = [l for l in text.splitlines() if l.strip()]
+    return lines[-LIMIT_TAIL_LINES:]
+
+
+def parse_reset_clock(text, now):
+    match = RESET_CLOCK.match(text)
+    if not match:
+        return None
+    zone = (match['parenthesized'] or match['zone'] or '').strip()
+    if match['minute'] is None and match['ampm'] is None and not zone:
+        return None
+    hour, minute = int(match['hour']), int(match['minute'] or 0)
+    if match['ampm']:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if match['ampm'].lower() == 'pm' else 0)
+    if hour > 23 or minute > 59:
+        return None
+    tz = timezone.utc
+    if zone and zone.upper() not in ('UTC', 'GMT'):
+        if '/' not in zone:
+            return None
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            tz = ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            return None
+    base = datetime.fromtimestamp(now, tz=tz)
+    if match['month'] is None:
+        candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+        if candidate.timestamp() <= now:
+            candidate += timedelta(days=1)
+        return candidate.timestamp()
+    month = match['month'].lower()
+    if month not in RESET_MONTHS:
+        return None
+    month, day = RESET_MONTHS.index(month) + 1, int(match['day'])
+    for year in (base.year, base.year + 1):
+        try:
+            candidate = datetime(year, month, day, hour, minute, tzinfo=tz)
+        except ValueError:
+            continue
+        if candidate.timestamp() > now:
+            return candidate.timestamp()
+    return None
+
+
+def parse_reset_time(text, now, cue=None):
+    if not cue:
+        epoch = re.search(r'\|(\d{10})\b', text)
+        return float(epoch[1]) if epoch and int(epoch[1]) >= 1700000000 else None
+    text = text[cue.end():]
+    match = re.match(
+        r'(?:in|after)\s+((?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])(?:\s*(?:,|and)?\s*)?)+)',
+        text, re.I)
+    if match:
+        units = {'h': 3600, 'm': 60, 's': 1}
+        seconds = sum(int(amount) * units[unit[0].lower()]
+                      for amount, unit in re.findall(r'(\d+)\s*([hms])', match[1], re.I))
+        return now + seconds if seconds else None
+    text = re.sub(r'^after\s+', '', text, flags=re.I)
+    match = RESET_ISO.match(text)
+    if match:
+        raw = match[0].replace('Z', '+00:00')
+        if re.search(r'[+-]\d{4}$', raw):
+            raw = raw[:-2] + ':' + raw[-2:]
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            return None
+    match = RESET_UTC.match(text)
+    if match:
+        try:
+            return datetime.fromisoformat('%sT%02d:%s:%s+00:00' %
+                                          (match[1], int(match[2]), match[3], match[4] or '00')).timestamp()
+        except ValueError:
+            return None
+    epoch = re.match(r'(\d{10})\b', text)
+    if epoch and int(epoch[1]) >= 1700000000:
+        return float(epoch[1])
+    return parse_reset_clock(text, now)
+
+
+def detect_limit(lines, row=None, now=None):
+    now = limit_now() if now is None else now
+    custom = None
+    if row and row.get('limit'):
+        try:
+            custom = re.compile(row['limit'], re.I)
+        except re.error:
+            pass
+    for index in range(len(lines) - 1, -1, -1):
+        text = lines[index]
+        if USAGE_LIMIT.search(text):
+            kind = 'limit'
+        elif OVERLOAD.search(text):
+            kind = 'overload'
+        elif custom and custom.search(text):
+            kind = 'limit'
+        else:
+            continue
+        reset_at = None
+        for cue in RESET_CUE.finditer(text):
+            reset_at = parse_reset_time(text, now, cue)
+            if reset_at is not None:
+                break
+        if reset_at is None:
+            reset_at = parse_reset_time(text, now, None)
+        if reset_at is None and index + 1 < len(lines):
+            following = lines[index + 1].lstrip()
+            cue = RESET_CUE.match(following)
+            if cue:
+                reset_at = parse_reset_time(following, now, cue)
+        return {'kind': kind, 'reset_at': reset_at,
+                'too_long': reset_at is not None and (reset_at - now) > LIMIT_MAX_WAIT_SECONDS}
+    return None
+
+
+def limit_refusal(run, info, from_start=False, code=None):
+    what = 'provider overload' if info.get('kind') == 'overload' else 'usage limit'
+    reset_iso = format_reset(info['reset_at']) if info.get('reset_at') is not None else None
+    wake_iso = format_reset(info['wake_at']) if info.get('wake_at') is not None else None
+    if from_start:
+        exit_part = ' (exit %s)' % ('unknown' if code is None else code)
+        if reset_iso:
+            err = 'run %s: the first turn hit a %s; resets at %s%s' % (run, what, reset_iso, exit_part)
+            if info.get('too_long'):
+                nxt = 'reset is more than 6 hours away; start again after %s' % reset_iso
+            else:
+                base = 'wait until after %s, then start again' % reset_iso
+                full = "%s; %s has the turn's output" % (base, log_path(run))
+                nxt = full if len(full) <= 300 else base
+        else:
+            err = 'run %s: the first turn hit %s%s' % (run, what, exit_part)
+            base = 'wait a minute and start again'
+            full = "%s; %s has the turn's output" % (base, log_path(run))
+            nxt = full if len(full) <= 300 else base
+        return err, nxt
+    if info.get('waiting'):
+        if reset_iso:
+            return ('run %s is waiting out a %s; resets at %s' % (run, what, reset_iso),
+                    'the run resumes on its own after %s (around %s); no wake needed' % (reset_iso, wake_iso or reset_iso))
+        return ('run %s is waiting out %s until %s' % (run, what, wake_iso),
+                'the run resumes on its own at %s; no wake needed' % wake_iso)
+    if info.get('too_long') and reset_iso:
+        return ('run %s hit a %s; resets at %s (more than 6 hours away)' % (run, what, reset_iso),
+                'wake the run after %s' % reset_iso)
+    return ('run %s hit a %s' % (run, what), 'wait and wake the run again')
+
+
+def limit_stop_requested(run):
+    if STOP_SIGNALED:
+        return True
+    try:
+        return bool(saved(run).get('stopped'))
+    except (OSError, ValueError, Refused):
+        return False
+
+
+def limit_sleep(seconds, run):
+    end_at = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end_at:
+        if limit_stop_requested(run):
+            return False
+        time.sleep(min(0.2, max(0.01, end_at - time.monotonic())))
+    return not limit_stop_requested(run)
+
+
+def check_limit_before_wake(run):
+    info = read_limit_state(run)
+    if not info:
+        return
+    if info.get('waiting'):
+        sup, sup_since = info.get('supervisor'), info.get('supervisor_since')
+        if sup is not None and sup_since is not None and since(sup) == sup_since:
+            raise Refused(*limit_refusal(run, info, from_start=False))
+        clear_limit_state(run)
+        return
+    if info.get('too_long') and info.get('reset_at') is not None:
+        if limit_now() < info['reset_at']:
+            raise Refused(*limit_refusal(run, info, from_start=False))
+        clear_limit_state(run)
+
+
+def next_resume_after_limit(run, output_from, exit_code, counts):
+    if exit_code in (None, 0) or limit_stop_requested(run):
+        return None
+    try:
+        state = saved(run)
+    except (OSError, ValueError, Refused):
+        return None
+    if state.get('starting') or state.get('stopped'):
+        return None
+    info = detect_limit(turn_tail_lines(run, output_from), state.get('row'))
+    if info is None:
+        return None
+    now = limit_now()
+    if info['too_long']:
+        write_limit_state(run, dict(info, waiting=False, supervisor=os.getpid(), supervisor_since=since(os.getpid())))
+        return None
+    if info['reset_at'] is not None:
+        if counts['limit'] >= 1:
+            clear_limit_state(run)
+            return None
+        counts['limit'] += 1
+        wake_at = max(now, info['reset_at']) + LIMIT_BUFFER_SECONDS + limit_jitter()
+        wait_s = max(0.0, wake_at - now)
+    elif info['kind'] == 'overload':
+        if counts['overload'] >= len(OVERLOAD_WAITS):
+            clear_limit_state(run)
+            return None
+        wait_s = float(OVERLOAD_WAITS[counts['overload']])
+        counts['overload'] += 1
+        wake_at = now + wait_s
+    else:
+        if counts['limit'] >= 1:
+            clear_limit_state(run)
+            return None
+        counts['limit'] += 1
+        wait_s = float(OVERLOAD_WAITS[0])
+        wake_at = now + wait_s
+    write_limit_state(run, dict(info, waiting=True, wake_at=wake_at,
+                                supervisor=os.getpid(), supervisor_since=since(os.getpid())))
+    try:
+        log = open_log(run)
+        try:
+            os.write(log, ('driver: %s; waiting until %s to resume on the same model\n'
+                           % (info['kind'], format_reset(wake_at))).encode())
+        finally:
+            os.close(log)
+    except OSError:
+        pass
+    if not limit_sleep(wait_s, run):
+        clear_limit_state(run)
+        return None
+    try:
+        lock_fd = os.open(os.path.join(STATE, run + '.lock'), os.O_RDONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            state = saved(run)
+            if STOP_SIGNALED or state.get('stopped'):
+                return None
+            if state.get('row') and state.get('session') is None:
+                state['session'] = reported_session(run, state['row']['session'], state['turns'][0])
+                if state['session'] is None:
+                    return None
+            return resume_turn(run, state)
+        finally:
+            clear_limit_state(run)
+            os.close(lock_fd)
+    except (OSError, ValueError, Refused):
+        return None
+
+
+def resume_turn(run, state):
+    cmd, overlay = command(state, True)
+    overlay = agent_environment(run, state['request']['harness'], overlay)
+    try:
+        log = open_log(run)
+        output_from = os.fstat(log).st_size
+    except OSError:
+        log, output_from = subprocess.DEVNULL, 0
+    try:
+        harness = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                   cwd=work(run), env=dict(os.environ, **overlay))
+    finally:
+        if log != subprocess.DEVNULL:
+            os.close(log)
+    turn = {'pid': harness.pid, 'since': since(harness.pid), 'supervisor': os.getpid(),
+            'supervisor_since': since(os.getpid()), 'output_from': output_from}
+    try:
+        saved(run, dict(state, turns=state['turns'] + [turn]))
+    except OSError:
+        harness.kill()
+        harness.wait()
+        raise
+    return harness, output_from
+
+
+def _on_stop_signal(_sig, _frame):
+    global STOP_SIGNALED
+    STOP_SIGNALED = True
+
+
 def supervise(cmd):
     # SECURITY: the row's env and effort setting go to the harness only; the supervisor and its process tools keep
     # the driver's own environment.
+    run = os.environ['OPENWIZ_RUN']
     overlay = json.loads(os.environ.pop('OPENWIZ_TURN_ENV', '{}'))
+    output_from = int(os.environ.pop('OPENWIZ_OUTPUT_FROM', '0') or '0')
     if LINUX and ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         print(json.dumps({'error': 'this host cannot keep a turn\'s processes together'}), flush=True)
         return
     try:
         harness = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
-                                   cwd=work(os.environ['OPENWIZ_RUN']), env=dict(os.environ, **overlay))
+                                   cwd=work(run), env=dict(os.environ, **overlay))
     except OSError as e:
         print(json.dumps({'error': e.strerror}), flush=True)
         return
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, _on_stop_signal)
     print(json.dumps({'pid': harness.pid, 'since': since(harness.pid)}), flush=True)
     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     if not LINUX:
         os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
-        return look_after_the_turn_on_macos(os.environ['OPENWIZ_RUN'], harness.pid, log_path(os.environ['OPENWIZ_RUN']))
+    counts = {'limit': 0, 'overload': 0}
     while True:
-        try:
-            pid, status = os.wait()
-        except ChildProcessError:
+        exit_code = None
+        if not LINUX:
+            look_after_the_turn_on_macos(run, harness.pid, log_path(run))
+            try:
+                with open(exit_file(run, harness.pid)) as f:
+                    exit_code = int(f.read())
+            except (OSError, ValueError):
+                exit_code = None
+        else:
+            while True:
+                try:
+                    pid, status = os.wait()
+                except ChildProcessError:
+                    break
+                if pid == harness.pid:
+                    exit_code = os.waitstatus_to_exitcode(status)
+                saved_exit(pid, status, harness.pid)
+        resumed = next_resume_after_limit(run, output_from, exit_code, counts)
+        if not resumed:
             return
-        saved_exit(pid, status, harness.pid)
+        harness, output_from = resumed
 
 
 def saved_exit(pid, status, harness):
@@ -653,17 +1250,83 @@ def exited(run, turn):
         time.sleep(0.05)
 
 
+CGROUP, PROC_CGROUP = '/sys/fs/cgroup', '/proc/self/cgroup'
+OOM_FIRST = 500
+CPU_VARIABLES = ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS')
+
+
+def cpu_quota():
+    try:
+        with open(PROC_CGROUP) as f:
+            lines = [entry.rstrip('\n').split(':', 2) for entry in f]
+    except OSError:
+        return None
+    found = []
+    for _, controllers, path in (entry for entry in lines if len(entry) == 3):
+        v2 = controllers == ''
+        if not v2 and 'cpu' not in controllers.split(','):
+            continue
+        parts = [p for p in path.split('/') if p and p not in ('.', '..')]
+        for depth in range(len(parts), -1, -1):
+            folder = os.path.join(CGROUP, *([] if v2 else [controllers]) + parts[:depth])
+            try:
+                if v2:
+                    with open(os.path.join(folder, 'cpu.max')) as f:
+                        quota, period = f.read().split()
+                else:
+                    with open(os.path.join(folder, 'cpu.cfs_quota_us')) as f, \
+                            open(os.path.join(folder, 'cpu.cfs_period_us')) as g:
+                        quota, period = f.read().strip(), g.read().strip()
+                if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+                    found.append(math.ceil(int(quota) / int(period)))
+            except (OSError, ValueError):
+                continue
+    return min(found) if found else None
+
+
+def shells_go_first(path, previous):
+    lines = ['# OpenWiz local driver: this turn\'s shells go first under memory pressure, never the harness.',
+             '{ read -r adj < /proc/self/oom_score_adj && [ "$adj" -lt %d ] && echo %d > /proc/self/oom_score_adj; } '
+             '2>/dev/null' % (OOM_FIRST, OOM_FIRST)]
+    lines.append('. %s' % shlex.quote(previous) if previous and previous != path else ':')
+    new = path + '.new'
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(new, 0o600)
+    os.replace(new, path)
+    return path
+
+
+def agent_environment(run, harness, overlay):
+    if not LINUX:
+        return overlay
+    owner = dict(os.environ, **overlay)
+    added = {'BASH_ENV': shells_go_first(os.path.join(STATE, run + '.bash-env'), owner.get('BASH_ENV'))}
+    if harness == 'claude':
+        added['CLAUDE_ENV_FILE'] = shells_go_first(os.path.join(STATE, run + '.claude-env'),
+                                                   owner.get('CLAUDE_ENV_FILE'))
+    cpus = cpu_quota()
+    if cpus:
+        added.update({name: str(cpus) for name in CPU_VARIABLES if name not in owner})
+    return dict(overlay, **added)
+
+
 def launch(state, run, woken):
     req = state['request']
     cmd, extra = command(state, woken)
+    try:
+        extra = agent_environment(run, req['harness'], extra)
+    except OSError as e:
+        raise Refused('could not write this turn\'s shell helper: %s' % e.strerror, WRITABLE)
     try:
         log = open_log(run)
         output_from = os.fstat(log).st_size
     except OSError:
         log, output_from = subprocess.DEVNULL, 0
     try:
-        sup = subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--turn'] + cmd,
-                               env=dict(os.environ, OPENWIZ_RUN=run, OPENWIZ_TURN_ENV=json.dumps(extra)),
+        sup = subprocess.Popen([sys.executable, '-I', SELF, '--turn'] + cmd,
+                               env=dict(os.environ, OPENWIZ_RUN=run, OPENWIZ_TURN_ENV=json.dumps(extra),
+                                        OPENWIZ_OUTPUT_FROM=str(output_from)),
                                start_new_session=True,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
         with sup.stdout:
@@ -690,7 +1353,9 @@ def running(turn):
 
 
 def end(turns, run):
-    kept = [(t['supervisor'], t['supervisor_since']) for t in turns if t and t['supervisor_since'] is not None]
+    kept = list(dict.fromkeys((t['supervisor'], t['supervisor_since']) for t in turns if t and t['supervisor_since'] is not None))
+    if lsof_failed_in(run, kept):
+        LSOF_COULD_NOT_CHECK.append(run)
     for sig, wait in ((signal.SIGTERM, GRACE), (signal.SIGKILL, 2)):
         sent, deadline = set(), time.monotonic() + wait
         while time.monotonic() < deadline:
@@ -698,7 +1363,10 @@ def end(turns, run):
             if not kept:
                 return
             if not LINUX:
-                for p in set(members({s for s, _ in kept}, recorded_by(run, kept), writing_to(log_path(run)))) - sent:
+                targets = set(members({s for s, _ in kept}, recorded_by(run, kept), writing_to(log_path(run))))
+                if not targets:
+                    targets = {s for s, _ in kept}
+                for p in targets - sent:
                     try:
                         os.kill(p, sig)
                         sent.add(p)
@@ -706,13 +1374,15 @@ def end(turns, run):
                         pass
                 time.sleep(0.1)
                 continue
+            under = set().union(*(descendants(s) for s, _ in kept))
+            idle = {s for s, _ in kept if not descendants(s)}
             pinned = {}
-            for p in set().union(*(descendants(s) for s, _ in kept)) - sent:
+            for p in (under | idle) - sent:
                 try:
                     pinned[p] = os.pidfd_open(p)
                 except OSError:
                     pass
-            under = set().union(*(descendants(s) for s, _ in kept))
+            under = set().union(*(descendants(s) for s, _ in kept)) | {s for s, t in kept if since(s) == t and not descendants(s)}
             for p, fd in pinned.items():
                 try:
                     if p in under:
@@ -757,7 +1427,7 @@ def signed_out_by_row(row, log):
     return any(p.search(text) for p in patterns for text in log.splitlines())
 
 
-def ended_at_once(run, turn, row=None):
+def ended_at_once(run, turn, row=None, precheck_output=None):
     deadline = time.monotonic() + SETTLE
     while running(turn) and time.monotonic() < deadline:
         time.sleep(0.1)
@@ -765,21 +1435,31 @@ def ended_at_once(run, turn, row=None):
         return
     code = exited(run, turn)
     try:
-        with open(log_path(run), errors='replace') as f:
-            log = f.read()
+        if precheck_output:
+            with open(log_path(run), 'rb') as f:
+                kept = f.read()
+            with io.TextIOWrapper(io.BytesIO(kept[:precheck_output[0]] + kept[precheck_output[1]:]),
+                                  errors='replace') as f:
+                log = f.read()
+        else:
+            with open(log_path(run), errors='replace') as f:
+                log = f.read()
     except OSError:
         log = ''
     signed_out = SIGNED_OUT.search(log) or signed_out_by_row(row, turn_output(run, turn))
+    if not signed_out and not REFUSAL.search(log) and code != 0:
+        limit_info = detect_limit(turn_tail_lines(run, turn.get('output_from', 0)), row)
+        if limit_info:
+            end([turn], run)
+            raise Refused(*limit_refusal(run, limit_info, from_start=True, code=code))
     why = ('the harness is not signed in' if signed_out else
            'the harness refused a tool' if REFUSAL.search(log) else None if code == 0 else 'the harness failed')
     if why is None:
         return
     end([turn], run)
     if signed_out and row and 'login_command' in row:
-        fix = 'sign in yourself with `%s` on this machine, then start again; %s has the turn\'s output' % (
-            row['login_command'], log_path(run))
-        fix = fix if len(fix) <= 300 else 'sign in yourself with `%s` on this machine, then start again' % (
-            row['login_command'])
+        fix = '%s; %s has the turn\'s output' % (not_signed_in(row), log_path(run))
+        fix = fix if len(fix) <= 300 else not_signed_in(row)
     else:
         fix = 'read %s, fix what it says there, then start again' % log_path(run)
     raise Refused('run %s: the first turn ended at once: %s (exit %s)' % (run, why, 'unknown' if code is None else code),
@@ -843,6 +1523,7 @@ def answer(cmd):
                               'again' % APPROVALS)
             state['mode'] = approved
             saved(run, state)
+            precheck(run, state)
         except OSError:
             raise Refused('the driver cannot save run %s in its state folder; nothing was started' % run, WRITABLE)
         except Refused:
@@ -858,7 +1539,7 @@ def answer(cmd):
         except OSError:
             unsaved(run, turn, 'start')
         try:
-            ended_at_once(run, turn, row)
+            ended_at_once(run, turn, row, state.get('precheck_output'))
         except Refused:
             stopped(run, dict(state, turns=[turn]))
             raise
@@ -877,7 +1558,18 @@ def answer(cmd):
                 kept = True
             except OSError:
                 kept = False
+            note = row_stop(run, state)
+            if note:
+                STOP_NOTES.append('driver: ' + note)
             end(state['turns'], run)
+            if note:
+                STOP_NOTES[-1] += "; the driver still ended the run's process tree"
+            for name in (lsof_failed_record(run, t['supervisor']) for t in state['turns'] if t):
+                try:
+                    os.remove(name)
+                except OSError:
+                    pass
+            clear_limit_state(run)
             if not kept:
                 raise Refused('run %s has ended, but the driver could not save that it is stopped' % run,
                               WRITABLE + ', then stop it again')
@@ -886,6 +1578,7 @@ def answer(cmd):
             raise Refused('run %s is stopped' % run, 'start a new run')
         if state.get('starting'):
             raise Refused('run %s never finished starting' % run, 'stop it, then start a new run')
+        check_limit_before_wake(run)
         found = state.get('row') and state['session'] is None
         if found:
             state['session'] = reported_session(run, state['row']['session'], state['turns'][0])
@@ -920,6 +1613,8 @@ def main():
         out, code = {'error': 'the driver failed: ' + type(e).__name__, 'next': 'read its code, fix it, retry'}, 1
     if LSOF_COULD_NOT_CHECK:
         print(NO_LSOF, file=sys.stderr)
+    for note in STOP_NOTES:
+        print(note, file=sys.stderr)
     print(json.dumps(out))
     sys.exit(code)
 

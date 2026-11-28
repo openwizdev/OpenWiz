@@ -1,0 +1,6 @@
+OpenWiz head: 373caec6a8d5eda45101679d26cd3004a1dd9a84
+$ cargo test --locked -j 2 -p openwiz-tests --test checks fixture_scan::fixtures_contain_only_synthetic_values -- --exact
+test fixture_scan::fixtures_contain_only_synthetic_values ... FAILED
+tests/fixtures/plugin-distribution-pins/cases.json: $[0]: key "accepted" is not a recorded key
+tests/fixtures/plugin-distribution-pins/check.mjs: token "node:assert/strict" is not synthetic
+exit 101
