@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_review_bundle_has_both_viewports (__main__.RoomTargets.test_review_bundle_has_both_viewports)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  In test_review_bundle_has_both_viewports:
+    self.assertTrue((ROOT / f"{name}.png").is_file(), f"{name} target missing")
+AssertionError: False is not true : desktop target missing
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (failures=1)
