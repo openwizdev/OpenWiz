@@ -1,0 +1,50 @@
+# Red: python3 adapters/sprites/test_driver.py SkillInstall, at the red commit (driver unchanged); synthetic paths only
+FFFF.
+======================================================================
+FAIL: test_a_commit_with_another_tree_is_refused_before_the_installer_runs (__main__.SkillInstall.test_a_commit_with_another_tree_is_refused_before_the_installer_runs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/sprites/test_driver.py", line 706, in test_a_commit_with_another_tree_is_refused_before_the_installer_runs
+    self.assertEqual(refused and refused.args[0], self.LINE)
+AssertionError: 'the pinned WizSkills skills (0.5.0), clau[107 chars]tree' != 'fetch integrity refused: Sprites skill in[13 chars]l.sh'
+- the pinned WizSkills skills (0.5.0), claude and openwiz-push could not be installed in Sprite openwiz-sp-0123456789ab: its commit is not the pinned tree
++ fetch integrity refused: Sprites skill install: install.sh
+
+
+======================================================================
+FAIL: test_a_tag_on_another_commit_is_refused_before_the_installer_runs (__main__.SkillInstall.test_a_tag_on_another_commit_is_refused_before_the_installer_runs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/sprites/test_driver.py", line 700, in test_a_tag_on_another_commit_is_refused_before_the_installer_runs
+    self.assertEqual(refused and refused.args[0], self.LINE)
+AssertionError: 'the pinned WizSkills skills (0.5.0), clau[106 chars]mmit' != 'fetch integrity refused: Sprites skill in[13 chars]l.sh'
+- the pinned WizSkills skills (0.5.0), claude and openwiz-push could not be installed in Sprite openwiz-sp-0123456789ab: its tag is not the pinned commit
++ fetch integrity refused: Sprites skill install: install.sh
+
+
+======================================================================
+FAIL: test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran (__main__.SkillInstall.test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran) (key='WIZ_INSTALLED_COMMIT')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/sprites/test_driver.py", line 715, in test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran
+    self.assertEqual(refused and refused.args[0], self.LINE)
+AssertionError: 'the pinned WizSkills skills (0.5.0), clau[117 chars] one' != 'fetch integrity refused: Sprites skill in[13 chars]l.sh'
+- the pinned WizSkills skills (0.5.0), claude and openwiz-push could not be installed in Sprite openwiz-sp-0123456789ab: the installed release is not the pinned one
++ fetch integrity refused: Sprites skill install: install.sh
+
+
+======================================================================
+FAIL: test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran (__main__.SkillInstall.test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran) (key='WIZ_INSTALLED_TREE')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/sprites/test_driver.py", line 715, in test_an_installed_checkout_that_is_not_the_pin_is_refused_after_the_installer_ran
+    self.assertEqual(refused and refused.args[0], self.LINE)
+AssertionError: 'the pinned WizSkills skills (0.5.0), clau[117 chars] one' != 'fetch integrity refused: Sprites skill in[13 chars]l.sh'
+- the pinned WizSkills skills (0.5.0), claude and openwiz-push could not be installed in Sprite openwiz-sp-0123456789ab: the installed release is not the pinned one
++ fetch integrity refused: Sprites skill install: install.sh
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.105s
+
+FAILED (failures=4)

@@ -1,0 +1,3 @@
+Synthetic fixture format red run
+
+fixtures_contain_only_synthetic_values failed on unrecorded metadata keys, unmarked synthetic digests, and the proof and red-log text.
