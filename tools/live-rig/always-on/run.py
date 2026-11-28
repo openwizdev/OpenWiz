@@ -431,15 +431,29 @@ def load(path):
         return {}
 
 
+def write(path, text):
+    # DATA LOSS: a write that fails part way (a full disk, an unserialisable value) must leave the old file and no temp
+    # beside it, so the new contents go to a temp in the same folder and replace the file only once complete on disk.
+    fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', dir=os.path.dirname(path) or '.')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            text(f) if callable(text) else f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def save(path, value):
-    with open(path + '.new', 'w') as f:
-        json.dump(value, f, indent=1)
-    os.replace(path + '.new', path)
+    write(path, lambda f: json.dump(value, f, indent=1))
 
 
 def self_test():
-    # Offline proof of the state files' failure paths (no network, no live call): a failed write keeps the old
-    # file, and a --post-last that can't read its receipt or can't post keeps last.json, so retrying works.
     failures = []
 
     def check(name, ok, why):
@@ -558,8 +572,19 @@ def main(argv):
         if last.get('privacy') is not True:
             print('run.py: the last receipt did not pass the privacy check, so it is not posted')
             return 1
-        with open(last['receipt']) as f:
-            url = post(a, f.read())
+        # DATA LOSS: a receipt that can't be read, or a post that fails, must change nothing, so --post-last can retry.
+        try:
+            with open(last['receipt']) as f:
+                body = f.read()
+        except (OSError, KeyError, TypeError) as e:
+            print('run.py: the last receipt could not be read (%s), so nothing is posted; last.json is kept'
+                  % redact(getattr(e, 'strerror', None) or type(e).__name__))
+            return 1
+        try:
+            url = post(a, body)
+        except Blocked as e:
+            print('run.py: %s; last.json is kept, so --post-last can try again' % e)
+            return 1
         save(last_path, dict(last, url=url))
         save(posted_path, {'signature': last['signature'], 'at': time.time(), 'url': url})
         print('run.py: posted %s' % url)
@@ -569,8 +594,7 @@ def main(argv):
     body = run.body
     when = run.started.strftime('%Y%m%dT%H%M%SZ')
     receipt = os.path.join(home, 'receipts', when + '.md')
-    with open(receipt, 'w') as f:
-        f.write(body)
+    write(receipt, body)
     signature, posted = run.signature(), load(posted_path)
     due = signature != posted.get('signature') or time.time() - posted.get('at', 0) >= DAY - 900
     url = None
