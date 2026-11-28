@@ -128,6 +128,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
     let matrix = [
         ("settings.show", "--json"),
         ("settings.set", "--by --json"),
+        ("settings.restore", "--force --json"),
         ("help", "--json"),
         ("help.agent", "--agent"),
         ("ls", "-l -a --hidden --limit --offset --json --help"),
@@ -371,6 +372,14 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 }
                 continue;
             }
+            "settings.restore" => {
+                for flag in command["flags"].as_array().unwrap() {
+                    let output =
+                        Sandbox::new().run(&["settings", "restore", flag.as_str().unwrap()]);
+                    assert_eq!(output.status.code(), Some(3));
+                }
+                continue;
+            }
             "init" | "init.apply" => continue,
             "github.token" => {
                 for flag in command["flags"].as_array().unwrap() {
@@ -530,6 +539,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
         [
             "settings.show",
             "settings.set",
+            "settings.restore",
             "help",
             "help.agent",
             "ls",

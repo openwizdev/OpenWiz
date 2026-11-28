@@ -27,6 +27,9 @@ pub(crate) fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
     if args.first().is_some_and(|arg| arg == "set") {
         return run_set(args, stdout, stderr);
     }
+    if args.first().is_some_and(|arg| arg == "restore") {
+        return run_restore(args, stdout, stderr);
+    }
     let request = Request {
         json: Request::for_command("settings", args).json,
         command: "settings.show",
@@ -285,12 +288,12 @@ fn set(args: &[String]) -> Result<Value, SetError> {
         doc["changed_by"] = json!(by.as_str());
         let result = json!({"schema": SCHEMA, "kind": "changed", "version": version,
                             "changes": [{"path": path, "old": old, "new": value}]});
-        Ok((doc, result))
+        Ok((doc, vec![path.clone()], result))
     })
 }
 
 pub(crate) fn write_settings<T>(
-    change: impl FnOnce(Option<Value>) -> Result<(Value, T), SetError>,
+    change: impl FnOnce(Option<Value>) -> Result<(Value, Vec<String>, T), SetError>,
 ) -> Result<T, SetError> {
     let directory = at::openat(
         CWD,
@@ -313,10 +316,21 @@ pub(crate) fn write_settings<T>(
     if !lock.metadata().is_ok_and(|meta| meta.is_file()) || lock.lock().is_err() {
         return Err(SetError::Read("Cannot lock settings."));
     }
-    let current = read_json_at(&directory, SETTINGS_NAME)?;
-    let (proposed, result) = change(current.clone())?;
+    let before_bytes = read_bytes_at(&directory, SETTINGS_NAME)?;
+    let current = before_bytes
+        .as_deref()
+        .map(|bytes| {
+            crate::json_once::parse(bytes, false)
+                .map_err(|_| SetError::Read("Invalid settings JSON."))
+        })
+        .transpose()?;
+    let (proposed, paths, result) = change(current.clone())?;
+    let version = proposed["version"].as_u64().unwrap_or(0);
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let encoded =
+        encode_settings(&proposed).map_err(|_| SetError::Read("Cannot encode settings file."))?;
     let adapters = adapter_directory();
-    settings::write_checked(
+    let outcome = settings::write_checked(
         current.as_ref(),
         &proposed,
         || {
@@ -330,13 +344,39 @@ pub(crate) fn write_settings<T>(
                 .as_ref()
                 .is_some_and(|root| driver_is_installed(root, driver))
         },
-        || publish_settings(&directory, &proposed),
-    )
-    .map_err(|failure| match failure {
+        || publish_bytes(&directory, &encoded),
+        |plan| backup_settings(plan, &encoded),
+        (version, &path_refs),
+    );
+    if let Err(settings::WriteError::Backup(_)) = &outcome {
+        if let Some(previous) = before_bytes.as_deref() {
+            let _ = publish_bytes(&directory, previous);
+        } else {
+            let _ = at::unlinkat(&directory, SETTINGS_NAME, AtFlags::empty());
+        }
+    }
+    outcome.map_err(|failure| match failure {
         settings::WriteError::Refused(reason) => SetError::Refused(reason),
         settings::WriteError::Publish(_) => SetError::Read("Cannot write settings file."),
+        settings::WriteError::Backup(_) => SetError::Read("Cannot commit settings backup."),
     })?;
     Ok(result)
+}
+
+fn read_bytes_at(
+    directory: impl std::os::fd::AsFd,
+    name: &str,
+) -> Result<Option<Vec<u8>>, SetError> {
+    let mut file = match at::openat(directory, name, SAFE_OPEN, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(SetError::Read("Cannot read settings file.")),
+    };
+    let mut bytes = Vec::new();
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) || file.read_to_end(&mut bytes).is_err() {
+        return Err(SetError::Read("Cannot read settings file."));
+    }
+    Ok(Some(bytes))
 }
 
 fn read_json_at(directory: impl std::os::fd::AsFd, name: &str) -> Result<Option<Value>, SetError> {
@@ -380,7 +420,13 @@ fn driver_is_installed(root: &std::path::Path, name: &str) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn publish_settings(directory: &impl std::os::fd::AsFd, document: &Value) -> io::Result<()> {
+fn encode_settings(document: &Value) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(document)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn publish_bytes(directory: &impl std::os::fd::AsFd, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (name, mut file) = loop {
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -397,8 +443,7 @@ fn publish_settings(directory: &impl std::os::fd::AsFd, document: &Value) -> io:
         }
     };
     let result = (|| {
-        serde_json::to_writer_pretty(&mut file, document)?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         at::renameat(directory, name.as_str(), directory, SETTINGS_NAME)?;
         Ok(())
@@ -407,4 +452,270 @@ fn publish_settings(directory: &impl std::os::fd::AsFd, document: &Value) -> io:
         let _ = at::unlinkat(directory, name.as_str(), AtFlags::empty());
     }
     result
+}
+
+const RESTORE_USAGE: &str = "Expected settings restore [--force] [--json].";
+const OWNER_DIR: Mode = Mode::from_raw_mode(0o700);
+
+fn git_command(dir: &std::path::Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let path =
+        std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
+    std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "user.name=OpenWiz",
+            "-c",
+            "user.email=openwiz@users.noreply.github.com",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    let out = git_command(dir, args)?;
+    if !out.status.success() {
+        return Err(io::Error::other("git command failed"));
+    }
+    Ok(out.stdout)
+}
+
+struct WorktreeGuard {
+    repo: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        if let Some(target) = self.path.to_str() {
+            let _ = git_command(&self.repo, &["worktree", "remove", "--force", target]);
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn backup_settings(plan: &settings::BackupPlan, bytes: &[u8]) -> io::Result<()> {
+    let repo = std::env::current_dir()?;
+    if !repo.join(".git").exists() {
+        return Ok(());
+    }
+    let full_ref = format!("refs/heads/{}", plan.branch);
+    let head_ref = git_command(&repo, &["symbolic-ref", "--quiet", "HEAD"])?;
+    if head_ref.status.success() && String::from_utf8_lossy(&head_ref.stdout).trim() == full_ref {
+        return Err(io::Error::other("backup branch is currently checked out"));
+    }
+    let verify = git_command(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{full_ref}^{{commit}}"),
+        ],
+    )?;
+    let prior_commit = if verify.status.success() {
+        Some(String::from_utf8_lossy(&verify.stdout).trim().to_owned())
+    } else if verify.stderr.is_empty() {
+        None
+    } else {
+        return Err(io::Error::other("cannot read backup branch"));
+    };
+    static WT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let wt_path = loop {
+        let seq = WT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            std::env::temp_dir().join(format!("openwiz-settings-wt-{}-{seq}", std::process::id()));
+        if !candidate.exists() {
+            break candidate;
+        }
+    };
+    let wt_str = wt_path
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid worktree path"))?;
+    let _guard = WorktreeGuard {
+        repo: repo.clone(),
+        path: wt_path.clone(),
+    };
+    if let Some(ref old_sha) = prior_commit {
+        git_ok(&repo, &["worktree", "add", "--detach", wt_str, old_sha])?;
+        for entry in fs::read_dir(&wt_path)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+    } else {
+        git_ok(
+            &repo,
+            &["worktree", "add", "--detach", "--no-checkout", wt_str],
+        )?;
+        git_ok(&wt_path, &["checkout", "--orphan", plan.branch])?;
+        git_ok(&wt_path, &["read-tree", "--empty"])?;
+    }
+    let target = wt_path.join(plan.file);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, bytes)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+    if prior_commit.is_some() {
+        git_ok(&wt_path, &["add", "-A"])?;
+    }
+    git_ok(&wt_path, &["add", "-f", "--", plan.file])?;
+    git_ok(
+        &wt_path,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-m",
+            &plan.message,
+        ],
+    )?;
+    if let Some(ref old_sha) = prior_commit {
+        let new_sha = String::from_utf8_lossy(&git_ok(&wt_path, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        git_ok(&repo, &["update-ref", &full_ref, &new_sha, old_sha])?;
+    }
+    Ok(())
+}
+
+fn run_restore(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let request = Request {
+        json: args.iter().skip(1).any(|flag| flag == "--json"),
+        command: "settings.restore",
+    };
+    response::run(&request, stdout, stderr, |stdout, stderr| {
+        let (answer, exit) = match restore(args) {
+            Ok(version) => (
+                json!({"schema": SCHEMA, "kind": "restored", "version": version}),
+                0,
+            ),
+            Err(SetError::Missing) if request.json => {
+                (json!({"schema": SCHEMA, "kind": "missing"}), 3)
+            }
+            Err(SetError::Refused(reason)) if request.json => {
+                let _ = writeln!(stderr, "openwiz: {reason}");
+                (
+                    json!({"schema": SCHEMA, "kind": "refused", "reason": reason}),
+                    5,
+                )
+            }
+            Err(failure) => {
+                let (reason, exit) = match failure {
+                    SetError::Missing => ("Settings backup is missing.", 3),
+                    SetError::Usage(reason) => (reason, 2),
+                    SetError::Read(reason) => (reason, 1),
+                    SetError::Refused(reason) => (reason, 5),
+                };
+                let _ = writeln!(stderr, "openwiz: {reason}");
+                return exit;
+            }
+        };
+        let result = if request.json {
+            writeln!(stdout, "{answer}")
+        } else {
+            writeln!(stdout, "version {}", answer["version"])
+        };
+        if result.and_then(|()| stdout.flush()).is_err() {
+            return 1;
+        }
+        exit
+    })
+}
+
+fn restore(args: &[String]) -> Result<u64, SetError> {
+    let mut force = false;
+    let mut json = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--force" && !force {
+            force = true;
+        } else if arg == "--json" && !json {
+            json = true;
+        } else {
+            return Err(SetError::Usage(RESTORE_USAGE));
+        }
+    }
+    let repo =
+        std::env::current_dir().map_err(|_| SetError::Read("Cannot determine home directory."))?;
+    if !repo.join(".git").exists() {
+        return Err(SetError::Missing);
+    }
+    let full_ref = format!("refs/heads/{}", settings::BACKUP_BRANCH);
+    let verify = git_command(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{full_ref}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| SetError::Read("Cannot read settings backup branch."))?;
+    if !verify.status.success() {
+        return if verify.stderr.is_empty() {
+            Err(SetError::Missing)
+        } else {
+            Err(SetError::Read("Cannot read settings backup branch."))
+        };
+    }
+    let spec = format!("{full_ref}:{}", settings::BACKUP_FILE);
+    let exists_in_branch = git_command(&repo, &["cat-file", "-e", &spec])
+        .map_err(|_| SetError::Read("Cannot read settings backup branch."))?;
+    if !exists_in_branch.status.success() {
+        return Err(SetError::Missing);
+    }
+    let bytes = git_ok(&repo, &["show", &spec])
+        .map_err(|_| SetError::Read("Cannot read settings backup file."))?;
+    let doc = crate::json_once::parse(&bytes, false)
+        .map_err(|_| SetError::Read("Invalid settings JSON."))?;
+    let _ = at::mkdirat(CWD, ".openwiz", OWNER_DIR);
+    let directory = at::openat(
+        CWD,
+        ".openwiz",
+        SAFE_OPEN | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|_| SetError::Read("Cannot open the settings directory."))?;
+    let lock = at::openat(
+        &directory,
+        "settings.lock",
+        SAFE_OPEN | OFlags::RDWR | OFlags::CREATE,
+        OWNER_FILE,
+    )
+    .map(File::from)
+    .map_err(|_| SetError::Read("Cannot open the settings lock."))?;
+    if !lock.metadata().is_ok_and(|meta| meta.is_file()) || lock.lock().is_err() {
+        return Err(SetError::Read("Cannot lock settings."));
+    }
+    let exists = match at::openat(&directory, SETTINGS_NAME, SAFE_OPEN, Mode::empty()) {
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
+        Err(_) => return Err(SetError::Read("Cannot inspect existing settings file.")),
+    };
+    if exists && !force {
+        return Err(SetError::Refused(
+            "Settings file already exists; pass --force to replace it.",
+        ));
+    }
+    let version = settings::check_restore(&doc, exists, force).map_err(SetError::Read)?;
+    publish_bytes(&directory, &bytes).map_err(|_| SetError::Read("Cannot write settings file."))?;
+    Ok(version)
 }

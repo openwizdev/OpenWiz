@@ -135,7 +135,15 @@ fn settings_set_commits_only_settings_file_on_backup_branch_without_pushing() {
 
     let out1 = run_cli(
         &home,
-        &["settings", "set", "telemetry", "true", "--by", "Wiz chat", "--json"],
+        &[
+            "settings",
+            "set",
+            "telemetry",
+            "true",
+            "--by",
+            "Wiz chat",
+            "--json",
+        ],
         None,
     );
     assert_eq!(schema_answer(&out1, 0)["version"], 2);
@@ -174,11 +182,19 @@ fn settings_set_commits_only_settings_file_on_backup_branch_without_pushing() {
     );
     assert_eq!(parent_files, ".openwiz/settings.json\n");
     assert_eq!(
-        run_git(&home.0, &["show", "openwiz/settings~1:.openwiz/settings.json"]).stdout,
+        run_git(
+            &home.0,
+            &["show", "openwiz/settings~1:.openwiz/settings.json"]
+        )
+        .stdout,
         bytes_v2
     );
     assert_eq!(
-        run_git(&home.0, &["show", "openwiz/settings:.openwiz/settings.json"]).stdout,
+        run_git(
+            &home.0,
+            &["show", "openwiz/settings:.openwiz/settings.json"]
+        )
+        .stdout,
         bytes_v3
     );
     assert_eq!(git_stdout(&home.0, &["rev-parse", "main"]), main_before);
@@ -186,7 +202,10 @@ fn settings_set_commits_only_settings_file_on_backup_branch_without_pushing() {
         git_stdout(&home.0, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "main"
     );
-    assert_eq!(fs::read(home.0.join("README.md")).unwrap(), b"synthetic home\n");
+    assert_eq!(
+        fs::read(home.0.join("README.md")).unwrap(),
+        b"synthetic home\n"
+    );
     assert_eq!(
         fs::read(home.0.join("notes.txt")).unwrap(),
         b"untracked owner note\n"
@@ -195,7 +214,10 @@ fn settings_set_commits_only_settings_file_on_backup_branch_without_pushing() {
     assert!(!remote_refs.contains("openwiz/settings"));
     let worktrees = git_stdout(&home.0, &["worktree", "list", "--porcelain"]);
     assert_eq!(
-        worktrees.lines().filter(|l| l.starts_with("worktree ")).count(),
+        worktrees
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count(),
         1
     );
 }
@@ -206,7 +228,15 @@ fn settings_restore_rebuilds_identical_file_and_requires_force_over_existing() {
     let (home, _remote) = git_home(Some(&first));
     let out = run_cli(
         &home,
-        &["settings", "set", "telemetry", "true", "--by", "Wiz chat", "--json"],
+        &[
+            "settings",
+            "set",
+            "telemetry",
+            "true",
+            "--by",
+            "Wiz chat",
+            "--json",
+        ],
         None,
     );
     assert_eq!(schema_answer(&out, 0)["version"], 2);
@@ -218,7 +248,10 @@ fn settings_restore_rebuilds_identical_file_and_requires_force_over_existing() {
         schema_answer(&restored, 0),
         json!({"schema": "openwiz.settings-cli.v1", "kind": "restored", "version": 2})
     );
-    assert_eq!(fs::read(home.0.join(".openwiz/settings.json")).unwrap(), saved);
+    assert_eq!(
+        fs::read(home.0.join(".openwiz/settings.json")).unwrap(),
+        saved
+    );
 
     fs::write(home.0.join(".openwiz/settings.json"), b"{\"local\":true}\n").unwrap();
     let refused = run_cli(&home, &["settings", "restore", "--json"], None);
@@ -232,7 +265,10 @@ fn settings_restore_rebuilds_identical_file_and_requires_force_over_existing() {
     let forced = run_cli(&home, &["settings", "restore", "--force"], None);
     assert_eq!(forced.status.code(), Some(0));
     assert_eq!(forced.stdout, b"version 2\n");
-    assert_eq!(fs::read(home.0.join(".openwiz/settings.json")).unwrap(), saved);
+    assert_eq!(
+        fs::read(home.0.join(".openwiz/settings.json")).unwrap(),
+        saved
+    );
 
     let (empty_home, _r2) = git_home(None);
     let missing = run_cli(&empty_home, &["settings", "restore", "--json"], None);
@@ -263,17 +299,36 @@ fn settings_backup_failure_keeps_existing_data_and_retries_safely() {
 
     let failed = run_cli(
         &home,
-        &["settings", "set", "telemetry", "true", "--by", "Wiz chat", "--json"],
+        &[
+            "settings",
+            "set",
+            "telemetry",
+            "true",
+            "--by",
+            "Wiz chat",
+            "--json",
+        ],
         Some(&trap),
     );
     assert_eq!(schema_answer(&failed, 1)["error"]["kind"], "read_failed");
-    assert_eq!(fs::read(home.0.join(".openwiz/settings.json")).unwrap(), before);
+    assert_eq!(
+        fs::read(home.0.join(".openwiz/settings.json")).unwrap(),
+        before
+    );
     let refs = git_stdout(&home.0, &["for-each-ref", "--format=%(refname)"]);
     assert!(!refs.contains("openwiz/settings"));
 
     let retried = run_cli(
         &home,
-        &["settings", "set", "telemetry", "true", "--by", "Wiz chat", "--json"],
+        &[
+            "settings",
+            "set",
+            "telemetry",
+            "true",
+            "--by",
+            "Wiz chat",
+            "--json",
+        ],
         None,
     );
     assert_eq!(schema_answer(&retried, 0)["version"], 2);

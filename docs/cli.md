@@ -40,6 +40,20 @@ contract. It checks new or changed model picks and accounts against the saved
 offered-models snapshot, and new or changed driver entries against the installed
 drivers. It refuses an invalid change with exit 5 and leaves the file byte for
 byte unchanged. A successful save reports the old and new value and keeps the
-ten most recent earlier versions. See the
+ten most recent earlier versions. In a Git home repository, each saved write
+also makes one local commit of `.openwiz/settings.json` alone on the
+`openwiz/settings` branch (through a separate worktree, without pushing or
+touching the default branch or checkout) with message
+`settings v<N>: <paths>`. See the
 [settings command contract](../contracts/settings-cli.v1.md) for exit codes and
 JSON answers.
+
+## `openwiz settings restore`
+
+From the home checkout, run `openwiz settings restore [--force] [--json]`
+to rebuild `.openwiz/settings.json` from the tip of the local
+`openwiz/settings` branch. Without `--force`, it refuses with exit 5 if
+`.openwiz/settings.json` already exists and leaves the file unchanged. It exits
+3 when no `openwiz/settings` backup exists, 1 on an unreadable or invalid
+backup, and 2 for invalid arguments. See the
+[settings command contract](../contracts/settings-cli.v1.md) for JSON answers.
