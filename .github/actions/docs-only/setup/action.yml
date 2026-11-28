@@ -10,6 +10,30 @@ inputs:
   node-version:
     required: true
     description: The workflow Node pin
+  rust-components:
+    required: false
+    default: 'rustfmt,clippy'
+    description: Comma-separated Rust components to install with the pinned toolchain
+  with-node:
+    required: false
+    default: 'true'
+    description: Whether to install the pinned Node version
+  with-python:
+    required: false
+    default: 'true'
+    description: Whether to install the pinned Python version
+  with-zsh:
+    required: false
+    default: 'true'
+    description: Whether to install zsh when missing
+  with-wizskills:
+    required: false
+    default: 'true'
+    description: Whether to install the pinned WizSkills
+outputs:
+  cache-hit:
+    description: Whether the Cargo cache restored an exact key match
+    value: ${{ steps.cargo-cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -33,6 +57,7 @@ runs:
           echo "target/tmp: on a tmpfs, one device"
         fi
     - name: Restore the Cargo cache
+      id: cargo-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -42,21 +67,17 @@ runs:
         restore-keys: |
           ${{ inputs.cache }}-${{ runner.os }}-${{ inputs.rust-version }}-${{ hashFiles('Cargo.lock') }}-
           ${{ inputs.cache }}-${{ runner.os }}-${{ inputs.rust-version }}-
-    - name: Python
-      shell: bash
-      run: sh "$GITHUB_ACTION_PATH/../python.sh"
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    - if: inputs.with-node == 'true'
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false
-    - name: Rust and zsh
+    - name: Pinned tools
       shell: bash
       env:
         PIN: ${{ inputs.rust-version }}
-      run: |
-        rustup toolchain install "$PIN" --profile minimal --component rustfmt,clippy --no-self-update
-        rustup default "$PIN"
-        command -v zsh >/dev/null || { sudo apt-get update -q && sudo apt-get install -y zsh; }
-    - name: The pinned WizSkills
-      shell: bash
-      run: python3 -I tools/wizskills/install.py
+        RUST_COMPONENTS: ${{ inputs.rust-components }}
+        WITH_PYTHON: ${{ inputs.with-python }}
+        WITH_ZSH: ${{ inputs.with-zsh }}
+        WITH_WIZSKILLS: ${{ inputs.with-wizskills }}
+      run: bash "$GITHUB_ACTION_PATH/prepare-tools.sh"
