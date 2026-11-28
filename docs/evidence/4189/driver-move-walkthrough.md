@@ -20,3 +20,17 @@ receipts. They cannot tell a reviewer whether an original verdict carries.
 Manual walkthrough failed at the carry-over assertion. With no move
 checklist, the reviewer had no documented steps to establish which two
 trees to compare or which head made a verdict eligible.
+
+## After
+
+A temporary Git repository held two source heads and three destination
+heads. The destination moved the executable to the root and added a
+packaging file. Comparing `git ls-tree -r` entries gave these results:
+
+- Current verdict and identical driver entries: carry.
+- Current verdict and changed driver blob: re-check.
+- Older verdict and identical driver entries: fresh driver review.
+
+The handoff example identifies the same existing listing at both ends,
+links the pending live check and binds the future receipt to the exact
+destination release and kit. This walkthrough used synthetic data.
