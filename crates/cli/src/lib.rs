@@ -10,6 +10,7 @@ pub mod loops;
 pub mod models;
 pub mod response;
 pub mod state;
+pub mod update;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -273,6 +274,9 @@ pub fn run(
 ) -> i32 {
     if args.first().is_some_and(|a| a == "github") {
         return github_token::run(&args[1..], github_token::Context::system(), stdout, stderr);
+    }
+    if args.first().is_some_and(|a| a == "update") {
+        return update::run(&args[1..], &update::Context::system(), stdout, stderr);
     }
     let command = match parse(args) {
         Ok(command) => command,

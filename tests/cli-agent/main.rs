@@ -39,6 +39,7 @@ mod review;
 #[path = "../../contracts/fixtures/roster/roster_contract.rs"]
 mod roster_contract;
 mod ui;
+mod update;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
