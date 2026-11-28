@@ -77,6 +77,19 @@ class FetcherCopy(unittest.TestCase):
             subprocess.run(['true'])
         socket.getaddrinfo('localhost', self.copy.address[1])
 
+    def test_guard_refuses_reverse_lookups_beyond_localhost(self):
+        for call, arg in ((socket.gethostbyaddr, '192.0.2.1'), (socket.gethostbyaddr, 'example.com'),
+                          (socket.getnameinfo, ('192.0.2.1', 80)), (socket.getnameinfo, ('2001:db8::1', 80, 0, 0))):
+            with self.subTest(call=call.__name__, arg=arg):
+                try:
+                    call(arg) if call is socket.gethostbyaddr else call(arg, 0)
+                    refused = None
+                except OSError as error:
+                    refused = error
+                self.assertIsInstance(refused, PermissionError)
+        numeric = socket.NI_NUMERICHOST | socket.NI_NUMERICSERV
+        self.assertEqual(socket.getnameinfo(('127.0.0.1', 80), numeric), ('127.0.0.1', '80'))
+
     def test_packages_are_synthetic(self):
         for package in server.load()['packages']:
             self.assertTrue(package['name'].startswith('driver-'))
