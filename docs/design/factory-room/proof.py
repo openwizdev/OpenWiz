@@ -1,4 +1,3 @@
-"""Check that the visual review has both targets and their text alternative."""
 from pathlib import Path
 import unittest
 
