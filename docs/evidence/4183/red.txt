@@ -1,0 +1,6 @@
+FAIL enable command: expected --by with Wiz chat as one argument, expected the JSON boolean true
+FAIL turn-off instruction: expected --by with Wiz chat as one argument, expected the JSON boolean false
+PASS cleanup examples
+PASS kit examples
+PASS step arguments, order and exits
+exit 1
