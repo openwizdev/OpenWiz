@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile
+import importlib.machinery, importlib.util, json, os, shlex, shutil, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 FAKE = os.path.join(HERE, 'fake')
-LIB = os.path.abspath(os.path.join(HERE, '..', '..', 'fixtures'))
-DRIVER = os.path.join(HERE, '..', '..', 'driver')
+LOCAL = os.path.abspath(os.path.join(HERE, '..', '..'))
+ROOT = os.path.abspath(os.path.join(LOCAL, '..', '..'))
+LIB = os.path.join(LOCAL, 'fixtures')
+DRIVER = os.path.join(LOCAL, 'driver')
+KIT_FILES = ('kernel/driver-kit/kit.py', 'kernel/driver-kit/schema.json', 'kernel/records-kit/check.py',
+             'kernel/records.v1.md', 'kernel/driver-kit/hostkey.py', 'kernel/driver-kit/hosts.json')
 START_PROMPT = 'Build the ticket: example/site#7, with the build-ticket skill. Keep one status note there.'
 WAKE_PROMPT = ('You were woken: take up example/site#7 again, with the build-ticket skill. '
                'Edit your own status note there; post no second one.')
@@ -87,6 +91,57 @@ def reads_sign_in(bad):
             bad.append("the driver's first-turn check read %s as signed out" % why)
 
 
+def installed_start(bad):
+    # The installed driver finds rows beside itself, so stage only what the release selector ships.
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(LOCAL, 'release.json')) as f:
+            extra = json.load(f)['extra_files']
+        runtime = os.path.join(tmp, 'runtime')
+        for rel in ['adapters/local/driver', 'adapters/local/schema.json',
+                    *('adapters/local/' + name for name in extra), *KIT_FILES]:
+            dst = os.path.join(runtime, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(os.path.join(ROOT, rel), dst)
+            os.chmod(dst, 0o700 if rel == 'adapters/local/driver' else 0o600)
+        binary, state = os.path.join(tmp, 'bin'), os.path.join(tmp, 'state')
+        agents = os.path.join(tmp, 'repos', 'example', 'site', 'docs', 'agents')
+        for folder in (binary, state, agents):
+            os.makedirs(folder, mode=0o700)
+        program = os.path.join(binary, 'agent')
+        with open(program, 'w') as f:
+            f.write('#!/bin/sh\nexec %s -I %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(FAKE)))
+        os.chmod(program, 0o700)
+        os.symlink(os.path.join(LIB, 'gh'), os.path.join(binary, 'gh'))
+        with open(os.path.join(agents, 'fleet.md'), 'w') as f:
+            f.write('# Fleet\n\n| Setting | Value |\n| --- | --- |\n| Harness permission mode | `force` |\n')
+        with open(os.open(os.path.join(state, 'approvals.json'), os.O_WRONLY | os.O_CREAT, 0o600), 'w') as f:
+            json.dump({'example/site': {'cursor-agent': 'force'}}, f)
+        tracker = os.path.join(tmp, 'tracker.json')
+        with open(tracker, 'w') as f:
+            json.dump({'record_authors': ['Example-Bot[bot]'], 'comments': []}, f)
+        env = dict(os.environ, PATH=os.pathsep.join((binary, os.environ.get('PATH', ''))), KIT_TRACKER=tracker,
+                   FAKE_REPOS=os.path.join(tmp, 'repos'), OPENWIZ_LOCAL_STATE=state, OPENWIZ_LOCAL_SETTLE='1',
+                   FAKE_CLI_LIB=LIB, FAKE_CLI_RECORD=os.path.join(tmp, 'calls'), FAKE_CLI_RECORD_ONLY='1',
+                   PYTHONDONTWRITEBYTECODE='1')
+        env.pop('FAKE_CLI_SIGNED_OUT', None)
+        staged = os.path.join(runtime, 'adapters', 'local', 'driver')
+        request = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': 'cursor-agent',
+                   'model': 'synthetic-1'}
+        started = subprocess.run([staged, 'start'], input=json.dumps(request), env=env, capture_output=True,
+                                 text=True, timeout=60)
+        try:
+            out = json.loads(started.stdout)
+        except ValueError:
+            out = {}
+        if started.returncode != 0 or not isinstance(out.get('run'), str):
+            said = 'harness cursor-agent is not one this driver runs' in started.stdout + started.stderr
+            bad.append('a start from the installed runtime exited %d%s' % (
+                started.returncode, ': the driver said the harness is not one it runs' if said else ''))
+        else:
+            subprocess.run([staged, 'stop'], input=json.dumps({'run': out['run']}), env=env, capture_output=True,
+                           text=True, timeout=60)
+
+
 def main():
     bad = []
     with tempfile.TemporaryDirectory() as folder:
@@ -100,6 +155,7 @@ def main():
         bad.append('--help did not name the parameters reference')
     allows(bad)
     reads_sign_in(bad)
+    installed_start(bad)
     for line in bad:
         print('fail: ' + line)
     print('test_row.py: %d refusals checked, %d failed' % (len(REFUSED), len(bad)))
