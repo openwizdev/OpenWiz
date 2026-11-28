@@ -926,7 +926,8 @@ class Kit:
                 return 'fail', "effort: its can lists effort, but its README has no Effort: line naming the flag"
             hosts = self.key_hosts()
             if hosts:
-                kind, v, posted, reached = self.effort_on_host(hosts[0], dict(request, effort=a.effort))
+                kind, v, posted, reached = self.effort_on_host(
+                    hosts[0], dict(request, repository=PROBE_REPO, effort=a.effort))
                 self.setting = None
                 if kind == 'refused' and posted:
                     return 'fail', "effort: start refused %s with the refusal text after it sent the kit's fake %s " \
