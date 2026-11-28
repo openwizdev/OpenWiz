@@ -166,7 +166,7 @@ class EndToEnd(unittest.TestCase):
 
     def rig(self, *extra):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = lc.main(['--config', self.config] + list(extra))
         return code, out.getvalue()
 
@@ -232,6 +232,38 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn('could not run', self.posted()[0])
         self.assertIn('not a clean git checkout', self.posted()[0])
+
+    def test_an_unreadable_receipt_state_stops_the_run_until_restored(self):
+        self.kit_says(PASS_ALL)
+        self.assertEqual(self.rig()[0], 0)
+        paths = [os.path.join(self.state, name) for name in ('state.json', 'last-receipt.md', 'history.jsonl')]
+        original = [self.read_bytes(path) for path in paths]
+        with open(paths[0], 'wb') as f:
+            f.write(b'{"signature":')
+        calls = self.calls()
+        result = None
+        try:
+            result = self.rig()
+        finally:
+            self.assertEqual(len(self.calls()), len(calls), 'an unreadable state must stop before GitHub calls')
+        self.assertEqual(result[0], 2, result[1])
+        self.assertIn('could not read receipt state', result[1])
+        self.assertEqual([self.read_bytes(path) for path in paths], [b'{"signature":', *original[1:]])
+        self.assertEqual(len(self.posted()), 1)
+
+        with open(paths[0], 'wb') as f:
+            f.write(original[0])
+        code, out = self.rig()
+        self.assertEqual(code, 0, out)
+        self.assertIn('no receipt: unchanged', out)
+        self.assertEqual(len(self.posted()), 1)
+        self.assertEqual(self.read_bytes(paths[0]), original[0])
+        self.assertTrue(self.read_bytes(paths[2]).startswith(original[2]))
+
+    @staticmethod
+    def read_bytes(path):
+        with open(path, 'rb') as f:
+            return f.read()
 
     def test_a_second_run_waits_for_nothing_while_one_holds_the_lock(self):
         self.kit_says(PASS_ALL)
