@@ -104,8 +104,8 @@ class Driver(unittest.TestCase):
     def posts(self):
         return [p for m, p in self.host.calls() if m != 'GET']
 
-    def kit(self, harness='claude-code'):
-        p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site', '--ticket', '7',
+    def kit(self, harness='claude-code', repo='example/site'):
+        p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', repo, '--ticket', '7',
                             '--harness', harness, '--model', 'synthetic-model-1', '--tracker', self.tracker,
                             '--wait', '8'], env=self.env, capture_output=True, text=True, timeout=300)
         return p.returncode, p.stdout.splitlines(), p.stderr
@@ -121,6 +121,17 @@ class Driver(unittest.TestCase):
         want[1] = "pass start: the run posted builder status note 2; effort: medium reached the kit's fake tembo host"
         self.assertEqual((out, err), (want, ''))
         self.assertEqual(code, 0)
+
+    def test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list(self):
+        self.use(repositories=[fake.repo('00000000-0000-4000-8000-0000000000a4', 'example', 'throwaway', 'github',
+                                         'https://github.com/example/throwaway')])
+        code, out, err = self.kit('codex', 'example/throwaway')
+        want = list(KIT_PASS)
+        want[1] = "pass start: the run posted builder status note 2; effort: medium reached the kit's fake tembo host"
+        self.assertEqual((out, err), (want, ''))
+        self.assertEqual(code, 0)
+        self.assertEqual([s['request']['codeRepositoryIds'] for s in self.host.sessions.values()],
+                         [['00000000-0000-4000-8000-0000000000a4']])
 
     def test_every_request_reaches_the_host_with_the_key_header_only(self):
         run = self.started()

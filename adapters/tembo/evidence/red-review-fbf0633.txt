@@ -1,0 +1,21 @@
+Red run for review finding R1 at fbf0633 (the kit's effort probe sends the caller's repository to its own fake host).
+$ env -u OPENWIZ_GITHUB_APP_KEY python3 -I adapters/tembo/test_driver.py Driver.test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list
+F
+======================================================================
+FAIL: test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list (__main__.Driver.test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/runner/OpenWiz/adapters/tembo/test_driver.py", line 131, in test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list
+    self.assertEqual((out, err), (want, ''))
+AssertionError: Tuples differ: (['pa[57 chars]v1', 'fail start: Tembo has no connected repos[349 chars], '') != (['pa[57 chars]v1', "pass start: the run posted builder statu[330 chars], '')
+
+First differing element 0:
+['pas[56 chars]v1', 'fail start: Tembo has no connected repos[344 chars]der']
+['pas[56 chars]v1', "pass start: the run posted builder statu[325 chars]der']
+
+Diff is 744 characters long. Set self.maxDiff to None to see it.
+
+----------------------------------------------------------------------
+Ran 1 test in 2.004s
+
+FAILED (failures=1)
