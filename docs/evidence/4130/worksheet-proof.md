@@ -36,3 +36,18 @@ raw account, machine, process and session records.
 Walked the cases against the base tree. Step 1 failed its acceptance check:
 there was no worksheet to record the starting selection, consent and
 running-fleet observations. Steps 2 through 5 had no evidence fields either.
+
+## Green
+
+| Case | Walkthrough result |
+| --- | --- |
+| Patch consent and continuity | The decline leaves 0.2.0 selected. The later yes selects healthy 0.2.1. The original launch progresses with the same start and pins, and a new launch reads 0.2.1. |
+| Health failure | The worksheet can record the failed 0.2.2 kernel and verified 0.2.1 fallback. 09:12:00 minus the 09:10:00 switch is 120 seconds. |
+| Pulled release | The worksheet can distinguish the pulled 0.2.3 from its verified 0.2.1 successor, and has space for the fix-forward outcome. 09:24:00 minus the 09:21:00 authorization is 180 seconds. Discovery is a separate field. |
+| Automatic patch and minor prompt | The owner setting enables 0.2.4 with no prompt. Withholding approval for 0.3.0 leaves 0.2.4 selected. |
+| Missing roadmap observation | Step 5 and the overall outcome are incomplete. The owner can share versions, elapsed time and public issue links while keeping raw evidence private. |
+
+Both completed rollback intervals are inside the five-minute window.
+A restoration at 301 seconds fails, and one without a completion time is
+incomplete. The sample includes neither a claimed roadmap observation nor a
+live-check result.
