@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, subprocess, sys, tempfile
+import importlib.util, os, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,4 +56,25 @@ with tempfile.TemporaryDirectory(prefix='opencode-row-') as folder:
         check('the fake takes ' + what, p.returncode == 0)
 p = subprocess.run([sys.executable, FAKE, '--help'], env=env, capture_output=True, text=True, timeout=30)
 check('the fake\'s --help names only the two run forms', p.returncode == 0 and p.stdout.count('opencode run ') == 2)
+
+def model_reaches_both_turns(model):
+    spec = importlib.util.spec_from_file_location('row_runner', os.path.join(HERE, '..', '..', 'test_harnesses.py'))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    with runner.ThrowawayMachine(os.path.join(HERE, '..'), 'opencode', 'opencode', FAKE, 'auto') as machine:
+        kit = subprocess.run([sys.executable, '-I', os.path.join(runner.KIT_DIR, 'kit.py'), '--driver',
+                              machine.driver_path, '--repo', 'example/site', '--ticket', '7', '--harness', 'opencode',
+                              '--model', model, '--tracker', machine.tracker, '--wait', '15'], env=machine.env,
+                             capture_output=True, text=True, timeout=300)
+        turns = {t['turn']: t['argv'] for t in machine.records()}
+    for line in kit.stdout.splitlines():
+        if not line.startswith('pass '):
+            print('  kit with %s: %s' % (model, line))
+    return kit.returncode == 0 and sorted(turns) == ['first', 'woken'] and \
+        all(argv[argv.index('--model') + 1] == model for argv in turns.values())
+
+
+for what, model in (('provider/model', M), ('provider/vendor/model', 'example/vendor/synthetic-1')):
+    check('a start with a %s model reaches opencode on the start and the wake turn, unchanged' % what,
+          model_reaches_both_turns(model))
 sys.exit(1 if failures else 0)
