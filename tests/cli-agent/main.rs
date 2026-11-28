@@ -38,6 +38,7 @@ mod results;
 mod review;
 #[path = "../../contracts/fixtures/roster/roster_contract.rs"]
 mod roster_contract;
+mod settings;
 mod ui;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -123,6 +124,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
     // Literal expectations from the existing command parsers/spec, not from the
     // catalogue builder. Forms that forbid write flags have their own rows.
     let matrix = [
+        ("settings.show", "--json"),
         ("help", "--json"),
         ("help.agent", "--agent"),
         ("ls", "-l -a --hidden --limit --offset --json --help"),
@@ -223,6 +225,20 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 "fleet" => {
                     openwiz_cli::fleet::parse(&os).unwrap();
                 }
+                "settings" => assert_eq!(
+                    Sandbox::new()
+                        .run_os(
+                            &example
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|arg| OsString::from(arg.as_str().unwrap()))
+                                .collect::<Vec<_>>()
+                        )
+                        .status
+                        .code(),
+                    Some(3)
+                ),
                 "loop" | "models" | "fleets" => {}
                 // The packaged Python parser is exercised by the existing
                 // package-proof stage after CI provisions Python.
@@ -334,6 +350,13 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
             // real processes below, using only trap sources or absent config.
             "fleets" | "models" | "models.show" | "models.list" | "models.set" | "loop.off"
             | "loop.on" | "loop.validate" | "loop.export" | "loop.plan" | "loop.apply" => continue,
+            "settings.show" => {
+                for flag in command["flags"].as_array().unwrap() {
+                    let output = Sandbox::new().run(&["settings", "show", flag.as_str().unwrap()]);
+                    assert_eq!(output.status.code(), Some(3));
+                }
+                continue;
+            }
             "init" | "init.apply" => continue,
             "github.token" => {
                 for flag in command["flags"].as_array().unwrap() {
@@ -491,6 +514,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
     assert_eq!(
         actual,
         [
+            "settings.show",
             "help",
             "help.agent",
             "ls",

@@ -1,0 +1,4 @@
+cargo test --locked -p openwiz-tests --test cli-agent settings_show_refuses_positional_arrays_for_objects
+Replacing the synthetic key row with a positional array produced exit 101.
+Expected read_failed (1) and unchanged settings bytes.
+test result: FAILED. 0 passed; 1 failed.

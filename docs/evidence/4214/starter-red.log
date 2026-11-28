@@ -1,0 +1,40 @@
+$ cargo +1.99.1 test -p openwiz-core loops::starter::tests
+
+running 3 tests
+test loops::starter::tests::explicit_starters_preserve_the_exact_harness_name ... FAILED
+test loops::starter::tests::refusals_use_fixed_diagnostics ... FAILED
+test loops::starter::tests::missing_and_malformed_starters_are_refused ... FAILED
+
+failures:
+
+---- loops::starter::tests::explicit_starters_preserve_the_exact_harness_name stdout ----
+
+thread 'loops::starter::tests::explicit_starters_preserve_the_exact_harness_name' panicked at crates/core/src/loops/starter.rs:51:13:
+assertion `left == right` failed
+  left: Err(Missing)
+ right: Ok(T3)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- loops::starter::tests::refusals_use_fixed_diagnostics stdout ----
+
+thread 'loops::starter::tests::refusals_use_fixed_diagnostics' panicked at crates/core/src/loops/starter.rs:93:13:
+assertion `left == right` failed
+  left: "starter is required"
+ right: "starter must be t3 or harness:<name>"
+
+---- loops::starter::tests::missing_and_malformed_starters_are_refused stdout ----
+
+thread 'loops::starter::tests::missing_and_malformed_starters_are_refused' panicked at crates/core/src/loops/starter.rs:71:13:
+assertion `left == right` failed: Some("")
+  left: Err(Missing)
+ right: Err(Invalid)
+
+
+failures:
+    loops::starter::tests::explicit_starters_preserve_the_exact_harness_name
+    loops::starter::tests::missing_and_malformed_starters_are_refused
+    loops::starter::tests::refusals_use_fixed_diagnostics
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p openwiz-core --lib`

@@ -62,7 +62,7 @@ the documented route's; the setup never observes them.
 2. Previews, then confirms, the one registration, for the person's own account
    (add `--organization` for an organisation they own):
 
-   ```sh
+   ```sh no-run: needs a local OpenWiz checkout and a real GitHub App registration
    python3 -I tools/github-app/setup.py --agent-for <login>
    python3 -I tools/github-app/setup.py --agent-for <login> --yes --operation <the id it printed>
    ```

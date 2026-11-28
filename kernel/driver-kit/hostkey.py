@@ -5,6 +5,7 @@
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import urllib.parse
@@ -23,6 +24,11 @@ scrub_tls_environment()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(HERE, 'hosts.json')
+INSTALLED = os.path.normpath(os.path.join(HERE, '..', '..', 'drivers'))
+APPROVAL = 'approval.json'
+RECORD = 'key-host.json'
+APPROVAL_FIELDS = ('repository', 'publisher', 'version', 'sha256')
+RECORD_LIMIT = 1 << 16
 OVERRIDE = 'OPENWIZ_HOSTKEY_TEST_ORIGIN'
 KEY_PATH = '/.openwiz/hostkey-test-key'
 TOOLS = {'linux': ['/usr/bin/secret-tool', 'lookup', 'service'],
@@ -79,6 +85,80 @@ def registry(path=REGISTRY):
     return hosts
 
 
+def private_directory(path):
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.getuid() and not meta.st_mode & 0o077
+
+
+def private_json(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_uid != os.getuid()
+                or meta.st_nlink != 1 or meta.st_size > RECORD_LIMIT):
+            raise ValueError('not a private regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            raw = f.read(RECORD_LIMIT + 1)
+    finally:
+        os.close(fd)
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique, parse_constant=_no_constant)
+
+
+def closed_strings(value, fields, patterns=None):
+    return isinstance(value, dict) and set(value) == set(fields) and all(
+        isinstance(value[k], str) and (patterns is None or patterns[k].fullmatch(value[k])) for k in fields)
+
+
+def installed_hosts(kernel, folder=INSTALLED):
+    found, faults = {}, {}
+    if not private_directory(folder):
+        return found, faults
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found, faults
+    for name in names:
+        where = os.path.join(folder, name)
+        if not (len(name) <= 40 and NAME.fullmatch(name)) or not private_directory(where):
+            continue
+        try:
+            os.lstat(os.path.join(where, RECORD))
+            approval = private_json(os.path.join(where, APPROVAL))
+        except (OSError, ValueError, Refused):
+            continue
+        if not closed_strings(approval, APPROVAL_FIELDS):
+            continue
+        invalid = Refused('host is not usable: its approved key host for %s is not valid' % name,
+                          'reinstall the driver, or remove its folder from the drivers folder')
+        try:
+            record = private_json(os.path.join(where, RECORD))
+        except (OSError, ValueError, Refused):
+            faults[name] = invalid
+            continue
+        entry = record.get('key_host') if isinstance(record, dict) else None
+        if (not isinstance(record, dict) or set(record) != {'approval', 'key_host'}
+                or not closed_strings(record['approval'], APPROVAL_FIELDS)
+                or not closed_strings(entry, ('origin', 'variable', 'keychain'), ENTRY)):
+            faults[name] = invalid
+        elif record['approval'] != approval:
+            faults[name] = Refused('host is not usable: its approved key host for %s does not match its installed '
+                                   'approval' % name, 'reinstall the driver with `openwiz update`')
+        else:
+            found[name] = dict(entry, header='authorization-bearer')
+    for name, entry in sorted(found.items()):
+        others = list(kernel.values()) + [e for n, e in found.items() if n != name]
+        if name in kernel or any(entry[k] == o[k] for o in others for k in ('variable', 'keychain')):
+            faults[name] = Refused('host is not usable: the approved key host for %s is already used by another host '
+                                   '(its name, variable or keychain entry)' % name,
+                                   'remove the driver, or ask its author for different names')
+    for name in faults:
+        found.pop(name, None)
+    return found, faults
+
+
 def path_fault(path):
     if not isinstance(path, str):
         return 'path is not a string'
@@ -113,7 +193,7 @@ def _escapes_ok(path):
     return not re.search(r'%(?![0-9A-Fa-f]{2})', path)
 
 
-def read_request(text, hosts):
+def read_request(text, hosts, faults=None):
     try:
         req = json.loads(text, object_pairs_hook=_unique, parse_constant=_no_constant)
     except ValueError:
@@ -122,6 +202,8 @@ def read_request(text, hosts):
         raise Refused('the input needs exactly host, method, path and an optional body', SCHEMA)
     if not isinstance(req['host'], str):
         raise Refused('host is not a string', SCHEMA)
+    if faults and req['host'] in faults:
+        raise faults[req['host']]
     if req['host'] not in hosts:
         raise Refused('host is not in kernel/driver-kit/hosts.json',
                       'use a registered host name; adding a host is a reviewed change to hosts.json')
@@ -291,6 +373,8 @@ def run(stdin, environ):
         raise Refused('native TLS loaded before the helper cleared its environment', 'report it to OpenWiz')
     override = test_origin(environ)
     hosts = registry()
+    approved, faults = installed_hosts(hosts)
+    hosts = dict(hosts, **{n: e for n, e in approved.items() if n not in hosts})
     data = stdin.read(LIMIT + 1)
     if len(data) > LIMIT:
         raise Refused('the input is larger than 1 MiB', SCHEMA)
@@ -298,7 +382,7 @@ def run(stdin, environ):
         text = data.decode('utf-8')
     except UnicodeDecodeError:
         raise Refused('the input is not one JSON object', SCHEMA)
-    req = read_request(text, hosts)
+    req = read_request(text, hosts, faults)
     entry = hosts[req['host']]
     origin = override or entry['origin']
     target = urllib.parse.urlsplit(origin + req['path'])

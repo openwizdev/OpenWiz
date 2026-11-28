@@ -6,11 +6,16 @@ mod fuzz_area1;
 pub mod ghost;
 pub mod github_token;
 pub mod init;
+mod json_once;
 pub mod loop_files;
 pub mod loops;
 pub mod models;
+pub mod persona;
 pub mod response;
+mod settings;
 pub mod state;
+pub mod usage_args;
+pub mod usage_history;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -272,6 +277,9 @@ pub fn run(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    if args.first().is_some_and(|a| a == "settings") {
+        return settings::run(&args[1..], stdout, stderr);
+    }
     if args.first().is_some_and(|a| a == "github") {
         return github_token::run(&args[1..], github_token::Context::system(), stdout, stderr);
     }

@@ -287,7 +287,10 @@ fn real_cli_uses_install_operator_and_refuses_unconfigured_or_caller_identity() 
             refused.stderr,
             b"openwiz: loop repository or project identity is not verified\n"
         );
-        assert!(refused.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(error["schema"], "openwiz.cli-error.v1");
+        assert_eq!(error["command"], "loop.on");
+        assert_eq!(error["error"]["kind"], "read_failed");
         assert_eq!(fs::read(&switch_state).unwrap(), saved);
     }
     fs::write(&git_config, &valid).unwrap();
