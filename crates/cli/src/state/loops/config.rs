@@ -149,27 +149,20 @@ pub(crate) fn origin_matches_config(config: &str, repository: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::DirBuilderExt;
+    use super::origin_matches_config;
 
     #[test]
     fn origin_matches_rejects_short_remote_header_without_panicking() {
-        let root = std::env::temp_dir().join(format!("ow-config-remote-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root.join(".git"))
-            .unwrap();
         for malformed in [
             "[remote \"]\n",
             "[REMOTE \"]\n",
             "[remote \"\"]\n",
             "[remote \"]\nurl = https://github.com/synthetic-owner/synthetic-repo.git\n",
         ] {
-            fs::write(root.join(".git/config"), malformed).unwrap();
-            assert!(!origin_matches(&root, "synthetic-owner/synthetic-repo"));
+            assert!(!origin_matches_config(
+                malformed,
+                "synthetic-owner/synthetic-repo"
+            ));
         }
-        let _ = fs::remove_dir_all(&root);
     }
 }
