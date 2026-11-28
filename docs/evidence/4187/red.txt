@@ -1,0 +1,17 @@
+running 1 test
+test tests::follows_the_line_with_inclusive_margin_edges ... FAILED
+
+failures:
+
+---- tests::follows_the_line_with_inclusive_margin_edges stdout ----
+
+thread 'tests::follows_the_line_with_inclusive_margin_edges' panicked at crates/core/src/usage_pace.rs:38:13:
+assertion `left == right` failed: pace at (46.0, 200)
+  left: OnPace
+ right: Ahead
+
+
+failures:
+    tests::follows_the_line_with_inclusive_margin_edges
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telemetry in Settings</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #0f1219;
+    --rail: #1b202b;
+    --card: #181d26;
+    --border: #353d4b;
+    --text: #f4f5fa;
+    --muted: #c1c7d5;
+    --accent: #a6afff;
+    --meter: #8ceab8;
+    font: 16px/1.3 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--page); color: var(--text); }
+  .rail {
+    position: fixed; inset: 0 auto 0 0; width: 72px; padding: 12px 8px;
+    background: var(--rail); border-right: 1px solid var(--border);
+    display: flex; align-items: center; flex-direction: column; gap: 12px;
+  }
+  .rail span {
+    display: grid; place-items: center; width: 52px; height: 49px;
+    font-size: 26px; border-radius: 11px;
+  }
+  .rail [aria-current] { color: #141b44; background: var(--accent); }
+  main { width: min(750px, calc(100% - 120px)); margin: 14px 24px 16px 96px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 42px; line-height: 1.08; margin-bottom: 12px; }
+  h2 { font-size: 22px; line-height: 1.15; margin-bottom: 6px; }
+  section { margin-bottom: 9px; padding: 10px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 11px; }
+  .ask-field { display: flex; gap: 10px; }
+  .ask-field span:first-child { flex: 1; border: 1px solid var(--accent); border-radius: 8px; }
+  .ask-field span:last-child { background: var(--accent); color: #141b44; border-radius: 8px; padding: 5px 14px; font-size: 19px; }
+  .examples { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 7px; }
+  .examples span { padding: 2px 8px; font-size: 14px; background: #262d3a; border: 1px solid var(--border); border-radius: 6px; }
+  .row {
+    min-height: 32px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    gap: 6px 12px; align-items: center; padding: 3px 0;
+  }
+  .row + .row { border-top: 1px solid var(--border); }
+  .value {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 3px 9px; border: 1px solid var(--accent); border-radius: 7px; font-weight: 650;
+  }
+  .value::after { content: "⌄"; color: var(--muted); }
+  .meter-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+  .meter { flex: 1; min-width: 28px; height: 8px; background: #39414f; border-radius: 8px; }
+  .meter i { display: block; width: var(--fill); height: 100%; border-radius: inherit; background: var(--meter); }
+  .muted, footer { color: var(--muted); font-size: 14px; }
+  .telemetry {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center; gap: 12px; min-height: 64px;
+  }
+  .telemetry h2 { margin-bottom: 3px; }
+  .telemetry button {
+    min-height: 44px; padding: 0; border: 0; background: transparent;
+    color: var(--text); font: inherit; font-weight: 650;
+    display: flex; align-items: center; gap: 9px;
+  }
+  .track { width: 38px; height: 22px; padding: 3px; border: 1px solid #727b8d; border-radius: 20px; background: #313948; }
+  .track::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); }
+  .unavailable { color: var(--muted); border: 1px solid #626b7d; border-radius: 7px; padding: 5px 9px; font-size: 14px; }
+  footer { padding: 2px 2px 0; }
+  @media (max-width: 620px) {
+    .rail { width: 37px; padding: 8px 4px; gap: 7px; }
+    .rail span { width: 28px; height: 30px; font-size: 18px; border-radius: 6px; }
+    main { width: calc(100% - 56px); margin: 7px 10px 12px 46px; }
+    h1 { font-size: 28px; margin-bottom: 9px; }
+    h2 { font-size: 18px; }
+    section { padding: 7px 8px; margin-bottom: 7px; border-radius: 7px; }
+    .ask-field span:last-child { padding: 2px 8px; }
+    .examples { display: grid; gap: 0; margin-top: 3px; }
+    .examples span { border: 0; background: none; padding: 3px 0; border-radius: 0; font-size: 13px; }
+    .examples span + span { border-top: 1px solid var(--border); }
+    .examples span::before { content: "›"; color: var(--accent); padding-right: 9px; }
+    .roles .row { display: block; position: relative; padding: 3px 16px 4px 1px; }
+    .roles .row > span:first-child { display: block; font-size: 12px; }
+    .roles .value { font-size: 14px; }
+    .roles .value::after { position: absolute; right: 1px; font-size: 17px; content: "›"; }
+    .value { padding: 0; border: 0; }
+    .row { min-height: 27px; font-size: 13px; grid-template-columns: 1fr 1.7fr; }
+    .meter-line, .muted, footer { font-size: 12px; }
+    .telemetry { gap: 7px; min-height: 60px; }
+    .unavailable { padding: 4px 6px; font-size: 13px; }
+  }
+</style>
+<aside class="rail" aria-label="WizBar views">
+  <span aria-hidden="true">⌂</span>
+  <span aria-hidden="true">▤</span>
+  <span aria-hidden="true">⌁</span>
+  <span aria-label="Settings" aria-current="page">⚙</span>
+</aside>
+<main>
+  <h1>Settings</h1>
+  <section>
+    <h2>Ask Wiz to change anything</h2>
+    <div class="ask-field" aria-hidden="true"><span></span><span>➤</span></div>
+    <div class="examples"><span>Use the example overflow host</span><span>Use medium reviewer effort</span></div>
+  </section>
+  <section class="roles">
+    <h2>Who does what</h2>
+    <div class="row"><span>Orchestrator</span><span class="value">Example model · high · sample</span></div>
+    <div class="row"><span>Builder</span><span class="value">Demo model · medium · trial</span></div>
+    <div class="row"><span>Fixer</span><span class="value">Follows builder</span></div>
+    <div class="row"><span>Reviewer</span><span class="value">Example model · medium · sample</span></div>
+    <div class="row"><span>Small builder</span><span class="value">Follows builder</span></div>
+  </section>
+  <section>
+    <h2>Where agents run</h2>
+    <div class="row"><strong>Home</strong><span class="value">Example host · 2 / 4 busy</span></div>
+    <div class="row"><strong>When full</strong><span class="value">Example overflow</span></div>
+  </section>
+  <section>
+    <h2>Usage</h2>
+    <div class="row"><strong>Demo lane</strong><div class="meter-line"><span class="meter"><i style="--fill: 42%"></i></span>42% · On pace</div></div>
+    <div class="row"><strong>Sample lane</strong><div class="meter-line"><span class="meter"><i style="--fill: 27%"></i></span>27% · On pace</div></div>
+  </section>
+  <section class="telemetry" aria-labelledby="telemetry-label">
+    <div>
+      <h2 id="telemetry-label">Telemetry</h2>
+      <p class="muted" id="telemetry-description">Share data about this factory.</p>
+    </div>
+    <button type="button" role="switch" aria-checked="false" aria-labelledby="telemetry-label"><span class="track" aria-hidden="true"></span>Off</button>
+    <span class="unavailable" hidden>Unavailable</span>
+  </section>
+  <section>
+    <h2>Accounts and keys</h2>
+    <p class="muted">Reserved accounts stay out of role pickers.</p>
+    <div class="row"><strong>Persona</strong><span class="value">Example persona</span></div>
+  </section>
+  <footer>Tap a row or ask Wiz · Undo keeps 10 versions</footer>
+</main>
+<script>
+  if (new URLSearchParams(location.search).get("state") === "unavailable") {
+    const telemetry = document.querySelector(".telemetry");
+    telemetry.querySelector("button").hidden = true;
+    telemetry.querySelector(".unavailable").hidden = false;
+    document.querySelector("#telemetry-description").textContent = "Settings could not be read.";
+  }
+</script>
+</html>

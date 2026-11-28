@@ -11,3 +11,4 @@ pub mod new_thread;
 pub mod ops;
 pub mod prompt;
 pub mod source;
+pub mod usage_pace;

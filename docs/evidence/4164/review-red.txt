@@ -1,0 +1,35 @@
+Review regression proofs on e823e0a with the new tests and original renderer.
+
+$ cargo +1.99.1 test -p openwiz-cli --lib persona -- --test-threads=1
+json_persona_framing_is_labelled_on_every_surface: assertion failed.
+  Message greeting, error style, help docs tone and sign-off appeared as
+  unmarked lines alongside the original facts and command.
+  Example error output: "Next: syn-status\nsyn-status: ready\nNext: syn-check\nNext: syn-status"
+rejected_json_displays_a_fixed_unknown_field_diagnostic: assertion failed.
+  Actual diagnostics: ["unnamed persona style field syn-field\nname",
+  "unnamed persona style field speech.syn-field\nname"]
+  Expected: ["unnamed persona style field", "unnamed persona style field"]
+rendering_preserves_fixture_bytes_whitespace_quoting_and_order: assertion
+  failed at the expected framing bytes for the multiline fixture.
+unlabelled_candidate_framing_falls_back: assertion failed.
+  All four candidates (before, after, continuation, empty source) returned
+  Styled; each expected PlainFallback with the original source bytes.
+test result: FAILED. 3 passed; 4 failed.
+Exit 101.
+
+Scratch fallback proof: changed the plain renderer to expand two spaces before
+the synthetic count to four. The old assertion passed. The independent
+assertion failed against the same mutation.
+$ cargo +1.99.1 test -p openwiz-cli --lib fallback_to_plain_when_bytes_order_or_framing_safety_break
+assertion `left == right` failed: field facts
+test result: FAILED. 0 passed; 1 failed.
+Exit 101.
+
+Scratch fixture proof: added one persona fixture that inserts an unknown
+synthetic field. The original test failed before parsing any case.
+$ cargo +1.99.1 test -p openwiz-cli --lib broken_persona_fixtures_unnamed_fields_and_duplicate_keys_are_refused
+assertion `left == right` failed
+  left: 24
+ right: 23
+test result: FAILED. 0 passed; 1 failed.
+Exit 101.

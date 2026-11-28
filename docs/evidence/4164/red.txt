@@ -1,0 +1,29 @@
+command: cargo test -p openwiz-cli --lib persona -- --test-threads=1
+
+running 4 tests
+test persona::tests::broken_persona_fixtures_unnamed_fields_and_duplicate_keys_are_refused ... FAILED
+test persona::tests::fallback_to_plain_when_bytes_order_or_framing_safety_break ... FAILED
+test persona::tests::rendering_preserves_fixture_bytes_whitespace_quoting_and_order ... FAILED
+test persona::tests::valid_persona_fixture_and_all_families_validate ... FAILED
+
+failures:
+
+---- persona::tests::broken_persona_fixtures_unnamed_fields_and_duplicate_keys_are_refused stdout ----
+must refuse: version is fixed: Rendered { text: "syn-status: ready\nNext: syn-check\n", mode: PlainFallback }
+
+---- persona::tests::fallback_to_plain_when_bytes_order_or_framing_safety_break stdout ----
+assertion `left == right` failed: field facts
+  left: Styled
+ right: PlainFallback
+
+---- persona::tests::rendering_preserves_fixture_bytes_whitespace_quoting_and_order stdout ----
+assertion `left == right` failed
+  left: PlainFallback
+ right: Styled
+
+---- persona::tests::valid_persona_fixture_and_all_families_validate stdout ----
+assertion `left == right` failed
+  left: ""
+ right: "syn-quill-relay"
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 25 filtered out

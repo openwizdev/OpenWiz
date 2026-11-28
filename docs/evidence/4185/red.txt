@@ -1,0 +1,5 @@
+AssertionError: B7 asset proof:
+mobile.png: missing 390px target
+mobile.png: missing README link
+desktop.png: missing 1440px target
+desktop.png: missing README link
