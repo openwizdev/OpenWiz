@@ -148,6 +148,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             "init.apply",
             "--repository --state-dir --json --yes --operation",
         ),
+        ("update.check", "--check --json --help"),
     ];
     let commands = catalogue["commands"].as_array().unwrap();
     assert_eq!(commands.len(), matrix.len());
@@ -192,7 +193,9 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             let target = schema
                 .pointer(fragment)
                 .unwrap_or_else(|| panic!("unresolved {}", result["reference"]));
-            if result["schema"] == "local loop switch event" {
+            if result["schema"] == "local loop switch event"
+                || result["schema"] == "openwiz.update.v1"
+            {
                 assert!(
                     target["properties"].get("schema").is_none(),
                     "unchanged event has no schema field"
@@ -229,6 +232,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 // package-proof stage after CI provisions Python.
                 "init" => {}
                 "github" => drop(openwiz_cli::github_token::parse(&args[1..]).unwrap()),
+                "update" => drop(openwiz_cli::update::parse(&args[1..]).unwrap()),
                 other => panic!("unexpected shipped command {other}"),
             }
         }
@@ -343,6 +347,23 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                     let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
                     assert!(
                         openwiz_cli::github_token::parse(&args).is_ok(),
+                        "advertised flag rejected: {args:?}"
+                    );
+                }
+                continue;
+            }
+            "update.check" => {
+                for flag in command["flags"].as_array().unwrap() {
+                    let flag = flag.as_str().unwrap();
+                    let args = if flag == "--help" {
+                        vec!["--help".to_owned()]
+                    } else if flag == "--check" {
+                        vec!["--check".to_owned()]
+                    } else {
+                        vec!["--check".to_owned(), flag.to_owned()]
+                    };
+                    assert!(
+                        openwiz_cli::update::parse(&args).is_ok(),
                         "advertised flag rejected: {args:?}"
                     );
                 }
@@ -512,7 +533,8 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "loop.apply",
             "github.token",
             "init",
-            "init.apply"
+            "init.apply",
+            "update.check"
         ]
     );
     assert!(

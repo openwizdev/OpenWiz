@@ -9,6 +9,12 @@ OpenWiz's command line is for agents, scripts and people alike: explicit command
 - Explicit commands never prompt or wait for a terminal.
 - `openwiz` with no arguments prints the help (`openwiz --help`) in a terminal. Piped, it is a usage error (exit 2), as is `openwiz ui`.
 
+## Updates
+
+- `openwiz update --check [--json]` reads the latest published OpenWiz release on GitHub without signing in and checks its release record, target `.sha256`, manifest, `SHA256SUMS` and archive members in read-only mode ([`contracts/update.v1.md`](../contracts/update.v1.md)).
+- With `--json`, it prints one report with `{current, latest, verified, reason, changelog_line}`. An unverified, equal or older release is never offered.
+- `--check` writes nothing on the machine and starts no timer, service or scheduled job.
+
 ## Experimental
 
 `tools/memo` is not an `openwiz` command and is not in `help --agent`. Any harness can run `python3 -I tools/memo/memo.py`. See [MeMo](memo.md).

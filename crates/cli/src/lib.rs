@@ -87,7 +87,7 @@ Usage:
   openwiz models list [--save] [--json]
   openwiz models set <role> <provider> <model> <effort> [--json] [--host NAME]
   openwiz models set <small-builder|fixer> follows-builder [--json] [--host NAME]
-{fleets_usage}{fleet_usage}{tick_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}  openwiz help --agent
+{fleets_usage}{fleet_usage}{tick_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}{update_usage}  openwiz help --agent
   openwiz help
   openwiz --help
 
@@ -157,6 +157,7 @@ prints no JSON error. Diagnostics may appear on stderr either way.
         init_usage = init::USAGE,
         github_usage = github_token::USAGE,
         github_help = github_token::HELP,
+        update_usage = update::USAGE,
         fleets_usage = fleets::USAGE,
         fleet_usage = fleet::USAGE,
         tick_usage = fleet::tick::USAGE,

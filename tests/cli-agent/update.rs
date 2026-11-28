@@ -155,7 +155,8 @@ fn valid_release(version: &str, body: &str) -> FixtureRelease {
     }))
     .unwrap();
     let sha_line = format!("{manifest_sha}  {manifest_name}\n").into_bytes();
-    let sums = format!("{manifest_sha}  {manifest_name}\n{archive_sha}  {archive_name}\n").into_bytes();
+    let sums =
+        format!("{manifest_sha}  {manifest_name}\n{archive_sha}  {archive_name}\n").into_bytes();
 
     let mut responses = BTreeMap::new();
     responses.insert(LATEST_URL.to_owned(), Ok(release_record));
@@ -174,7 +175,11 @@ fn valid_release(version: &str, body: &str) -> FixtureRelease {
     }
 }
 
-fn run_check(current: &str, responses: BTreeMap<String, Result<Vec<u8>, FetchError>>, json_mode: bool) -> (i32, String, String) {
+fn run_check(
+    current: &str,
+    responses: BTreeMap<String, Result<Vec<u8>, FetchError>>,
+    json_mode: bool,
+) -> (i32, String, String) {
     let ctx = Context {
         current: current.to_owned(),
         target: TARGET.to_owned(),
@@ -274,7 +279,10 @@ fn verified_newer_release_reports_verified_true_with_changelog_line_and_writes_n
     assert_eq!(tcode, 0, "stderr: {terr}");
     assert!(terr.is_empty());
     assert!(text.contains("0.1.10"), "{text}");
-    assert!(text.contains("OpenWiz 0.1.10 reports verified updates."), "{text}");
+    assert!(
+        text.contains("OpenWiz 0.1.10 reports verified updates."),
+        "{text}"
+    );
     assert!(text.contains("openwiz update --yes"), "{text}");
 }
 
@@ -294,7 +302,10 @@ fn bad_checksum_reports_checksum_invalid_and_never_offers() {
     assert!(report["changelog_line"].is_null());
 
     let (_, text, _) = run_check("0.1.9", bad_sha.responses, false);
-    assert!(!text.contains("--yes"), "unverified release offered: {text}");
+    assert!(
+        !text.contains("--yes"),
+        "unverified release offered: {text}"
+    );
 
     let mut bad_sums = valid_release("0.1.10", "OpenWiz 0.1.10 adds verified updates.");
     bad_sums.responses.insert(
