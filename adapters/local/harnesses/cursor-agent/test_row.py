@@ -92,7 +92,6 @@ def reads_sign_in(bad):
 
 
 def installed_start(bad):
-    # The installed driver finds rows beside itself, so stage only what the release selector ships.
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(LOCAL, 'release.json')) as f:
             extra = json.load(f)['extra_files']
