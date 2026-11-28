@@ -1,0 +1,5 @@
+Claim: both target pictures are decodable and discoverable from the design page.
+A missing or broken PNG, image reference, or implementation link would make the target harder to use. The Settings and WizBar behavior tests exercise the implementation and cannot detect broken design documentation.
+
+$ sh docs/evidence/4169/check-targets.sh
+FAIL: missing or unreadable PNG: persona-settings.png
