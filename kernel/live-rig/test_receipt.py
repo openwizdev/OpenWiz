@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import importlib.machinery
 import importlib.util
 import json
@@ -650,5 +651,35 @@ class WizMarket(unittest.TestCase):
             shutil.rmtree(reg)
 
 
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = []
+    def collect(item):
+        if isinstance(item, unittest.TestSuite):
+            for sub in item:
+                collect(sub)
+        else:
+            names.append(item.id().removeprefix('__main__.'))
+    collect(suite)
+    workers = min(4, len(names))
+    buckets = [names[i::workers] for i in range(workers)]
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+    def run_bucket(bucket):
+        return subprocess.run([sys.executable, '-I', __file__, '-v', *bucket], env=env, capture_output=True, text=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_bucket, buckets))
+    failed = 0
+    for proc in results:
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            failed = proc.returncode
+    return failed
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main(verbosity=2)

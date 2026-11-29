@@ -4,7 +4,7 @@ V1 requires the vendor record at the path the driver ticket reads. A comment alo
 
 Run from the repository root.
 
-```sh
+```sh no-run: needs the OpenWiz checkout and its driver evidence files
 record=docs/drivers/api-checks/claude-code-cloud.md
 if ! test -s "$record"; then
   printf '%s\n' "FAIL V1: $record is missing or empty."

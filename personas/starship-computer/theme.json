@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "starship-computer",
+  "light": {"background": "#F3F6FC", "surface": "#FFFFFF", "text": "#172641", "muted": "#4B5D77", "accent": "#254D98", "border": "#BCC8DD"},
+  "dark": {"background": "#111827", "surface": "#1B2A43", "text": "#EEF3FD", "muted": "#AABAD4", "accent": "#9BBEFF", "border": "#435570"},
+  "sounds": {
+    "needs_you": {"waveform": "triangle", "frequency_hz": 523, "duration_ms": 105, "gain": 0.045},
+    "status": {"waveform": "sine", "frequency_hz": 440, "duration_ms": 55, "gain": 0.025}
+  },
+  "room": {"palette": ["#111827", "#435570", "#9BBEFF"], "lighting": "Cool console lights against a low-lit bridge.", "mood": ["focused", "cool"]}
+}

@@ -1,0 +1,5 @@
+cargo test --locked -p openwiz-tests --test cli-agent settings_show
+settings_show_reads_every_contract_fixture_without_writing: expected success (0), got usage (2).
+settings_show_path_missing_and_failed_log_read_retry: expected missing (3), got usage (2).
+settings_show_is_in_agent_help: expected one catalogue entry, found zero.
+test result: FAILED. 0 passed; 3 failed.

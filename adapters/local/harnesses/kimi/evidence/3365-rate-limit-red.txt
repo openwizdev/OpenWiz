@@ -1,0 +1,7 @@
+$ python3 -I adapters/local/harnesses/kimi/test_row.py
+fail: rate limit with a message: the driver did not recognize the first-turn failure as a row usage limit
+fail: rate limit with a message: the wake failure did not trigger exactly one automatic retry
+fail: rate limit without a message: the driver did not recognize the first-turn failure as a row usage limit
+fail: rate limit without a message: the wake failure did not trigger exactly one automatic retry
+fail
+exit 1

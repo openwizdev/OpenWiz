@@ -1,0 +1,65 @@
+test_queue_only_at_899_and_900_seconds (__main__.DecisionTests.test_queue_only_at_899_and_900_seconds) ... FAIL
+test_signal_priority_and_unlimited_billing (__main__.DecisionTests.test_signal_priority_and_unlimited_billing) ... FAIL
+
+======================================================================
+FAIL: test_queue_only_at_899_and_900_seconds (__main__.DecisionTests.test_queue_only_at_899_and_900_seconds)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/ci-route/test_routing_rule.py", line 75, in test_queue_only_at_899_and_900_seconds
+    self.assert_decision(case)
+  File "tools/ci-route/test_routing_rule.py", line 44, in assert_decision
+    self.assertEqual(actual, {
+AssertionError: {'state': 'normal', 'variables': {'OPENWIZ_RUNS_ON':[101 chars]None} != {'state': 'all-jog', 'variables': {'OPENWIZ_RUNS_ON'[192 chars]None}
+- {'reason': None,
+-  'record': None,
++ {'reason': 'jobs queued for a limit',
++  'record': '2026-12-14T09:30:00Z ci-routing normal -> all-jog: jobs queued for '
++            'a limit',
+   'refusal': None,
+-  'state': 'normal',
+?            ----
+
++  'state': 'all-jog',
+?              +++++
+
+   'variables': {'OPENWIZ_PRIVATE_RUNS_ON': 'jog-4vcpu',
+-                'OPENWIZ_RUNS_ON': 'ubuntu-24.04'}}
+?                                     -----------
+
++                'OPENWIZ_RUNS_ON': 'jog-4vcpu'}}
+?                                    ++++++++
+
+
+======================================================================
+FAIL: test_signal_priority_and_unlimited_billing (__main__.DecisionTests.test_signal_priority_and_unlimited_billing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/ci-route/test_routing_rule.py", line 84, in test_signal_priority_and_unlimited_billing
+    self.assert_decision(case)
+  File "tools/ci-route/test_routing_rule.py", line 44, in assert_decision
+    self.assertEqual(actual, {
+AssertionError: {'state': 'normal', 'variables': {'OPENWIZ_RUNS_ON':[101 chars]None} != {'state': 'all-jog', 'variables': {'OPENWIZ_RUNS_ON'[194 chars]None}
+- {'reason': None,
+-  'record': None,
++ {'reason': 'included minutes used up',
++  'record': '2026-12-14T09:30:00Z ci-routing normal -> all-jog: included '
++            'minutes used up',
+   'refusal': None,
+-  'state': 'normal',
+?            ----
+
++  'state': 'all-jog',
+?              +++++
+
+   'variables': {'OPENWIZ_PRIVATE_RUNS_ON': 'jog-4vcpu',
+-                'OPENWIZ_RUNS_ON': 'ubuntu-24.04'}}
+?                                     -----------
+
++                'OPENWIZ_RUNS_ON': 'jog-4vcpu'}}
+?                                    ++++++++
+
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=2)

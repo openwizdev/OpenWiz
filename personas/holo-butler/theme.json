@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "holo-butler",
+  "light": {"background": "#F4F8F7", "surface": "#FFFFFF", "text": "#162B2A", "muted": "#4B625F", "accent": "#216756", "border": "#BBCDC9"},
+  "dark": {"background": "#101F1E", "surface": "#19302D", "text": "#EAFAF4", "muted": "#AAC5BD", "accent": "#8BE1C5", "border": "#425E57"},
+  "sounds": {
+    "needs_you": {"waveform": "sine", "frequency_hz": 392, "duration_ms": 120, "gain": 0.055},
+    "status": {"waveform": "sine", "frequency_hz": 330, "duration_ms": 65, "gain": 0.03}
+  },
+  "room": {"palette": ["#19302D", "#8BE1C5", "#D5DFD9"], "lighting": "Soft mint reflections over smoky glass.", "mood": ["quiet", "composed"]}
+}

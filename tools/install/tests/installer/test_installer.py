@@ -61,7 +61,7 @@ class Installer(test_install.Bundles):
     def setUp(self):
         super().setUp()
         self.server = HTTPServer(('127.0.0.1', 0), Host)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         base = 'http://127.0.0.1:%d/openwizdev/OpenWiz/releases' % self.server.server_port

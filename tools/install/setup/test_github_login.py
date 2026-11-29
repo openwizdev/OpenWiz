@@ -314,14 +314,19 @@ class ForeignHost(Recording):
     def test_signed_out_rate_limited_ip_still_offers_browser_sign_in(self):
         self.prepare()
         rate_limit = 'gh: API rate limit exceeded for 192.0.2.1. (HTTP 403)'
-        self.update_scenario(
-            account=None,
-            failure=rate_limit,
-            auth_status_out='You are not logged into any GitHub hosts. To log in, run: gh auth login',
-        )
-        preview = self.tool('sign-in')
-        self.assertEqual(preview['code'], 'login_needed')
-        self.assertEqual(self.sign_ins(), [])
+        for status_out in (
+            'You are not logged into any GitHub hosts. To log in, run: gh auth login',
+            'You are not logged into any accounts on github.com',
+        ):
+            with self.subTest(status_out=status_out):
+                self.update_scenario(
+                    account=None,
+                    failure=rate_limit,
+                    auth_status_out=status_out,
+                )
+                preview = self.tool('sign-in')
+                self.assertEqual(preview['code'], 'login_needed')
+                self.assertEqual(self.sign_ins(), [])
         self.update_scenario(
             account='synthetic-owner',
             failure=rate_limit,

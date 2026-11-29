@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -138,6 +139,30 @@ def seal(token, answer_key):
     return base64.b64encode(sealed).decode("ascii")
 
 
+def log_key_use():
+    path = os.environ.get("OPENWIZ_KEY_USE_LOG")
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+            line = f"github-app {at}\n".encode("ascii")
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def mint(api, request, setting):
     repositories, permissions = request["repositories"], request["permissions"]
     owners = {name.split("/")[0].lower() for name in repositories}
@@ -172,6 +197,7 @@ def mint(api, request, setting):
         result = app.post(api["base"], f"/app/installations/{held.pop()}/access_tokens",
                           {"repositories": [name.split("/")[1] for name in repositories],
                            "permissions": permissions}, jwt)
+        log_key_use()
     except Refused:
         raise
     except urllib.error.HTTPError:
