@@ -1,4 +1,10 @@
 {
+  "conductor": {
+    "origin": "https://api.conductor.build",
+    "variable": "CONDUCTOR_API_KEY",
+    "keychain": "openwiz-conductor",
+    "header": "authorization-bearer"
+  },
   "cursor-cloud": {
     "origin": "https://api.cursor.com",
     "variable": "CURSOR_API_KEY",
@@ -15,6 +21,12 @@
     "origin": "https://api.capy.ai",
     "variable": "CAPY_API_KEY",
     "keychain": "openwiz-capy",
+    "header": "authorization-bearer"
+  },
+  "ona": {
+    "origin": "https://app.ona.com",
+    "variable": "ONA_API_KEY",
+    "keychain": "openwiz-ona",
     "header": "authorization-bearer"
   },
   "openhands": {

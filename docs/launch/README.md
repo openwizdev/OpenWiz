@@ -20,7 +20,7 @@ Use OpenWiz's site (`openwiz.dev`), repositories under `github.com/openwizdev/`,
 
 ## Check a kit
 
-```sh
+```sh no-run: needs a checkout with the launch checker and the release changelog
 python3 -I tools/launch/check_posts.py docs/launch/0.2.0 --changelog /path/to/release-changelog.md
 python3 -I tools/launch/test_check_posts.py
 ```

@@ -10,9 +10,13 @@ import urllib.parse
 KEY_PATH = '/.openwiz/hostkey-test-key'
 
 
+GITHUB = {'type': 'github', 'displayName': 'GitHub', 'integrationId': '00000000-0000-4000-8000-000000000001'}
+
+
 def repo(rid, owner, name, kind, url):
-    return {'id': rid, 'owner': owner, 'name': name, 'url': url,
-            'provider': {'type': kind, 'displayName': 'synthetic', 'integrationId': '00000000-0000-4000-8000-0000000000e1'}}
+    provider = GITHUB if kind == 'github' else {
+        'type': kind, 'displayName': 'synthetic', 'integrationId': '00000000-0000-4000-8000-0000000000e1'}
+    return {'id': rid, 'owner': owner, 'name': name, 'url': url, 'provider': provider}
 
 
 REPOSITORIES = [
@@ -120,7 +124,7 @@ class FakeTembo:
             term = q.get('search', [''])[0].lower()
             items = [r for r in self.repositories if term in (r['owner'] + '/' + r['name']).lower()]
             limit, cursor = int(q.get('limit', ['50'])[0]), q.get('cursor', [None])[0]
-            at = next(i + 1 for i, r in enumerate(items) if r['id'] == cursor) if cursor else 0
+            at = next((i + 1 for i, r in enumerate(items) if r['id'] == cursor), len(items)) if cursor else 0
             page = items[at:at + limit]
             more = at + limit < len(items)
             return 200, {'items': page, 'nextCursor': page[-1]['id'] if more else None}

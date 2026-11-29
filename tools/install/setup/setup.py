@@ -119,7 +119,7 @@ def github_com(path):
 
 
 UNAUTHENTICATED = re.compile(rb'gh: [^\n]* \(HTTP 401\)\n?')
-SIGNED_OUT_STATUS = re.compile(rb'not logged into (?:any GitHub hosts|github\.com)', re.IGNORECASE)
+SIGNED_OUT_STATUS = re.compile(rb'not logged into (?:any GitHub hosts|(?:any accounts on )?github\.com)', re.IGNORECASE)
 
 
 def gh_signed_out(program):
@@ -612,17 +612,23 @@ def next_steps(results, state, project, openwiz, identity=None):
     def tool(path, *words):
         return '`' + ' '.join(['python3', '-I', shlex.quote(str(path)), *words, *where]) + '`'
 
-    def prepare(**changed):
+    def prepare(for_host=None, **changed):
+        target_host = host if for_host is None else for_host
         values = {'repository': 'OWNER/NAME', 'project': 'PRJ', 'operator': 'LOGIN', 'service_issue': 'N',
                   'answer_thread': 'THR', 'harness': 'HARNESS', 'model': 'MODEL', 'effort': 'EFFORT'}
         if project is not None:
             values.update({key: str(project[key]) for key in values})
         values.update(changed)
-        if host != 'cloud':
+        if target_host != 'cloud':
             del values['project'], values['answer_thread']
-            values['host'] = host
+            values['host'] = target_host
         return tool(HERE / 'setup.py', 'prepare', *[word for key, value in values.items() for word in (
             '--' + key.replace('_', '-'), shlex.quote(value))])
+
+    prepare_first = (
+        f'{prepare("local")} (or {prepare("cloud")} for CloudRoom)'
+        if project is None else prepare()
+    )
 
     repository = project['repository'] if project is not None else 'OWNER/NAME'
     again = tool(HERE / 'setup.py', 'check')
@@ -654,18 +660,18 @@ def next_steps(results, state, project, openwiz, identity=None):
         'cloudroom_unreadable': f'CloudRoom could not be read: open the CloudRoom app, sign in, then run {again} again.',
         'cloudroom_partial': f'CloudRoom answered only in part: wait a minute, then run {again} again.',
         'cloudroom_reachable': 'None: CloudRoom is reachable.',
-        'harness_unselected': f'Choose the harness, model and effort when you prepare the project: {prepare()}.',
+        'harness_unselected': f'Choose the harness, model and effort when you prepare the project: {prepare_first}.',
         'harness_unreadable': f"CloudRoom's models could not be read: sign in to CloudRoom with {tool(cloudroom, 'sign-in')}, then run {again} again.",
         'harness_unavailable': f'CloudRoom does not offer that harness, model and effort now: list what it offers with {models}, then prepare again with one of them: {prepare(harness="HARNESS", model="MODEL", effort="EFFORT")}.',
         'harness_listed': 'None: CloudRoom offers the chosen harness, model and effort.',
-        'identity_unselected': f"Prepare the project first: {prepare()}. Then this check reads your agents' GitHub login.",
+        'identity_unselected': f"Prepare the project first: {prepare_first}. Then this check reads your agents' GitHub login.",
         'identity_signed_out': f"Preview GitHub's browser sign-in with {tool(HERE / 'github_login.py', 'sign-in')}, then run it again with --yes.",
         'identity_unreadable': f'GitHub could not be read: check `gh auth status`, then run {again} again.',
         'identity_bot': f'{gh_login}, not as a bot or organisation, then run {again} again.',
         'identity_no_push': f'The signed-in GitHub account cannot push to {repository}: {gh_login[0].lower() + gh_login[1:]} with an account that can, or ask its owner for write access.',
         'identity_account_mismatch': f"gh is signed in as another account than the one you chose: switch back with `gh auth switch`, or record this account instead: preview {skip_app}, then confirm with --yes --operation and the id it prints.",
         'identity_verified': 'None: your agents can push with this GitHub login.',
-        'project_unprepared': f'Choose the project for your first fleet: {prepare()}, then confirm with --yes --operation and the id it prints.',
+        'project_unprepared': f'Choose the project for your first fleet: {prepare_first}, then confirm with --yes --operation and the id it prints.',
         'project_runtime_missing': f'The project is pinned to another OpenWiz build: prepare it again from this build with {prepare()}.',
         'project_unreadable': f'GitHub or CloudRoom could not be read for the project: check `gh auth status` and the CloudRoom sign-in, then run {again} again.',
         'project_issue_refused': f'That issue is not an open issue in {repository}: open one for service records, then prepare again with its number: {prepare(service_issue="N")}.',

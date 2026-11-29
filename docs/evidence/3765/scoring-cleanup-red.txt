@@ -1,0 +1,63 @@
+Command: python3 -I bench/factory/test_run.py FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable -v
+Exit status: 1
+Selected assertion output (synthetic fixtures):
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='pr list exits 1')
+First differing element 0:
+- ('unproved: not merged',
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='issue list exits 1')
+First differing element 0:
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='both lists exit 1')
+First differing element 0:
+- ('unproved: not merged',
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='invalid pr JSON')
+First differing element 0:
+- ('unproved: not merged',
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='invalid issue JSON shape')
+First differing element 0:
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='invalid pr metadata')
+First differing element 0:
+- ('unproved: not merged',
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='invalid issue metadata')
+First differing element 0:
+-  ['delete'],
++ ('unproved: read failed',
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAIL: test_score_keeps_repositories_when_github_data_is_unavailable (__main__.FactoryBenchRunnerTests.test_score_keeps_repositories_when_github_data_is_unavailable) (case='clone exits 1')
+First differing element 1:
+-  ['delete'],
++  [],
+-  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass deleted')
++  'cleanup: synthetic-owner/openwiz-bench-0.2.0-alpha-pass kept')
+FAILED (failures=8)

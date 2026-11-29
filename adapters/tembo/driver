@@ -90,11 +90,15 @@ def listed_repository(r):
 def on_github(r, owner, name):
     # External: Tembo lists every provider's repositories together; a GitHub row has provider type github and its
     # GitHub web address, https://docs.tembo.io/api/v1/repositories/list-repositories.md
-    url = urllib.parse.urlsplit(r['url'])
-    path = url.path.strip('/')
-    path = path[:-4] if path.endswith('.git') else path
+    try:
+        url = urllib.parse.urlsplit(r['url'])
+    except ValueError:
+        return False
+    path = url.path.rstrip('/')
+    path = path[:-4] if path.lower().endswith('.git') else path
     return r['provider']['type'].lower() == 'github' and url.scheme == 'https' \
-        and (url.hostname or '').lower() == 'github.com' and path.lower() == (owner + '/' + name).lower() \
+        and url.netloc.lower() == 'github.com' and not (url.query or url.fragment) \
+        and path.lower() == ('/' + owner + '/' + name).lower() \
         and is_str(r['owner']) and r['owner'].lower() == owner.lower() and r['name'].lower() == name.lower()
 
 
@@ -118,8 +122,8 @@ def repository(full):
             break
         seen.add(cursor)
     if len(set(found)) > 1:
-        raise Refused('Tembo has more than one connected repository ' + full,
-                      'keep one %s connected to Tembo (Settings, Integrations, GitHub), then start again' % full)
+        raise Refused('Tembo has more than one connected GitHub repository for ' + full,
+                      'leave only one GitHub integration connected to %s in Tembo, then start again' % full)
     if found:
         return found[0]
     raise Refused('Tembo has no connected repository ' + full,

@@ -1,0 +1,5 @@
+cargo test --locked -p openwiz-tests --test cli-agent settings_undo
+The existing-record undo and history assertions received exit 2 in place of exit 0.
+The out-of-retention and failed-read assertions received exit 2 in place of 5 and 1.
+The help catalogue contained neither new command.
+test result: FAILED. 0 passed; 5 failed.

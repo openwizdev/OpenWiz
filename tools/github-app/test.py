@@ -24,6 +24,19 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 os.environ["OPENWIZ_SYNTHETIC_GITHUB"] = "1"
+
+
+def _load_support():
+    if "test_support" in sys.modules:
+        return sys.modules["test_support"]
+    spec = importlib.util.spec_from_file_location("test_support", HERE / "test_support.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["test_support"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SUPPORT = _load_support()
 PERMISSIONS = {name: "read" for name in (
     "metadata", "contents", "issues", "pull_requests", "checks", "actions")}
 SERVICE = dict(PERMISSIONS, contents="write", issues="write", pull_requests="write")
@@ -160,8 +173,7 @@ def fake_github(pem):
             self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    thread = SUPPORT.start_server(server)
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls, behavior
     finally:
@@ -191,11 +203,9 @@ class KeyFixture(unittest.TestCase):
         for path in (self.state, self.state / "service"):
             path.chmod(0o700)
         self.key = self.app / "private-key.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
-                        "rsa_keygen_bits:2048", "-out", str(self.key)],
-                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.pem = SUPPORT.rsa_pem(2048)
+        self.key.write_bytes(self.pem)
         self.key.chmod(0o600)
-        self.pem = self.key.read_bytes()
         self.config = self.app / "app.json"
         self.config.write_text('{"app_id":1001}')
         self.config.chmod(0o600)
@@ -1920,7 +1930,93 @@ with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fi
             self.assertFalse("synthetic-context" in str(caught.exception), "a failure printed the output")
 
 
+class SuiteSpeedTests(unittest.TestCase):
+    def test_local_fake_servers_use_fast_shutdown_poll(self):
+        seen = []
+        real_serve = ThreadingHTTPServer.serve_forever
+
+        def record_serve(server, poll_interval=0.5):
+            seen.append(poll_interval)
+            return real_serve(server, poll_interval=poll_interval)
+
+        with mock.patch.object(ThreadingHTTPServer, "serve_forever", record_serve):
+            with fake_github(b"synthetic-pem"):
+                pass
+            sys.path.insert(0, str(HERE))
+            import test_pr_opener
+            with test_pr_opener.fake_github():
+                pass
+        self.assertEqual(len(seen), 2)
+        for interval in seen:
+            self.assertLessEqual(interval, 0.02)
+
+    def test_key_fixture_reuses_throwaway_key_across_tests(self):
+        real_run = subprocess.run
+        keygen_calls = []
+
+        def counting_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "genpkey" in cmd:
+                keygen_calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        first = KeyFixture()
+        second = KeyFixture()
+        with mock.patch.object(subprocess, "run", counting_run):
+            first.setUp()
+            self.addCleanup(first.doCleanups)
+            after_first = len(keygen_calls)
+            second.setUp()
+            self.addCleanup(second.doCleanups)
+        self.assertEqual(len(keygen_calls), after_first, "second KeyFixture.setUp must reuse cached key")
+        self.assertNotEqual(first.key, second.key)
+        self.assertEqual(first.key.read_bytes(), second.key.read_bytes())
+        self.assertEqual(second.key.stat().st_mode & 0o777, 0o600)
+
+    def test_parallel_runner_runs_every_test_and_surfaces_failures(self):
+        import io
+        import types
+
+        good = types.ModuleType("synthetic_good")
+
+        class GoodCase(unittest.TestCase):
+            def test_one(self):
+                self.assertEqual(1 + 1, 2)
+
+            def test_two(self):
+                self.assertTrue(True)
+
+        good.GoodCase = GoodCase
+        buf = io.StringIO()
+        ran, ok = SUPPORT.run_module_parallel(good, verbosity=1, workers=2, stream=buf)
+        self.assertEqual((ran, ok), (2, True))
+
+        bad = types.ModuleType("synthetic_bad")
+
+        class BadCase(unittest.TestCase):
+            def test_passes(self):
+                self.assertTrue(True)
+
+            def test_fails_subtest(self):
+                with self.subTest("planted"):
+                    self.assertEqual(1, 2)
+
+        bad.BadCase = BadCase
+        buf = io.StringIO()
+        ran, ok = SUPPORT.run_module_parallel(bad, verbosity=1, workers=2, stream=buf)
+        self.assertEqual((ran, ok), (2, False))
+        self.assertIn("FAIL:", buf.getvalue())
+
+    def test_no_suite_file_uses_bare_serve_forever_default_poll(self):
+        bare = re.compile(r"threading\.Thread\([^)]*target=(?:server|self)\.serve_forever")
+        for name in ("test.py", "test_pr_opener.py", "test_agent_token.py",
+                     "test_token_service.py", "test_app_select.py"):
+            text = (HERE / name).read_text(encoding="utf-8")
+            self.assertIsNone(bare.search(text), name)
+        self.assertLessEqual(SUPPORT.POLL_INTERVAL, 0.02)
+
+
 if __name__ == "__main__":
+    SUPPORT.rsa_pem(2048)
     sys.path.insert(0, str(HERE))
     from test_pr_opener import PrOpenerTests  # noqa: F401 -- discovered by unittest.main()
-    unittest.main(verbosity=2)
+    SUPPORT.run_main(sys.modules[__name__], verbosity=2)

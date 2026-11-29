@@ -1,0 +1,16 @@
+Merge of main: main already held an earlier copy of this driver, whose repository match refuses a GitHub
+address with a query, a fragment, a port or a user part. The merged driver keeps that.
+
+Red, the pre-merge driver on the new test:
+$ python3 -I adapters/tembo/test_driver.py Driver.test_start_matches_only_the_plain_github_address
+AssertionError: (0, {'run': '<synthetic run id>'}) != (1, {'error': 'Tembo has no connected repository example/site', ...}) : https://github.com/example/site?x=1
+Ran 1 test
+FAILED (failures=1)
+
+Green, the merged driver:
+$ python3 -I adapters/tembo/test_driver.py Driver.test_start_matches_only_the_plain_github_address
+Ran 1 test
+OK
+$ python3 -I adapters/tembo/test_driver.py
+Ran 34 tests
+OK

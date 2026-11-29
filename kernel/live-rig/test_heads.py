@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import collections.abc
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import importlib.machinery
 import importlib.util
@@ -69,35 +70,110 @@ def read(path):
         return f.read()
 
 
+GH_SYNC_WRAPPER = """#!%(python)s -I
+import json, os, sys, time
+
+REAL = %(real)r
+raw = sys.argv[1:]
+args = raw[:-2] if raw[-2:-1] == ['--hostname'] else raw
+if args[:2] == ['api', 'graphql']:
+    fields = dict(a.partition('=')[::2] for a in args[3::2])
+    if 'docs/agents/fleet.md' not in fields.get('query', '') and fields.get('number') == os.environ.get('HEADS_KIT_TICKET'):
+        tracker = os.environ.get('KIT_TRACKER')
+        state_dir = os.environ.get('OPENWIZ_TEMPLATE_STATE')
+        if tracker and state_dir and os.path.isdir(state_dir):
+            newest = 0
+            for name in os.listdir(state_dir):
+                if not name.endswith('.json'):
+                    continue
+                path = os.path.join(state_dir, name)
+                try:
+                    st = os.stat(path)
+                    with open(path) as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                turns = data.get('turns') or []
+                last = turns[-1] if turns else None
+                active = isinstance(last, dict) or (isinstance(last, int) and last > 0)
+                if not data.get('stopped') and active and st.st_mtime_ns > newest:
+                    newest = st.st_mtime_ns
+            if newest > 0:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        if os.stat(tracker).st_mtime_ns >= newest:
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
+os.execv(sys.executable, [sys.executable, '-I', REAL] + raw)
+"""
+
+
 class Heads(unittest.TestCase):
-    def setUp(self):
-        self.folder = tempfile.mkdtemp()
-        self.checkout = os.path.join(self.folder, 'checkout')
+    @classmethod
+    def write_gh_wrapper(cls, folder):
+        path = os.path.join(folder, 'gh')
+        with open(path, 'w') as f:
+            f.write(GH_SYNC_WRAPPER % {'python': sys.executable, 'real': os.path.join(FIX, 'bin', 'gh')})
+        os.chmod(path, 0o700)
+        return path
+
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir = tempfile.mkdtemp(prefix='heads-template-')
+        cls._template_checkout = os.path.join(cls._template_dir, 'checkout')
         for path in CHECKOUT:
             if os.path.exists(os.path.join(ROOT, path)):
-                copy(os.path.join(ROOT, path), os.path.join(self.checkout, path))
-        copy(os.path.join(FIX, 'listings.json'), os.path.join(self.checkout, 'kernel', 'live-rig', 'listings.json'))
-        copy(os.path.join(FIX, 'fleet.md'), os.path.join(self.checkout, 'docs', 'agents', 'fleet.md'))
-        self.hosts = os.path.join(self.checkout, 'kernel', 'live-rig', 'vps', 'hosts')
-        shutil.copytree(os.path.join(FIX, 'hosts'), self.hosts)
-        git(self.checkout, 'init', '-q', '-b', 'main')
-        git(self.checkout, 'add', '-A')
-        git(self.checkout, 'commit', '-q', '-m', 'fixture checkout')
-        self.kit_head = git(self.checkout, 'rev-parse', 'HEAD')
-        remote = os.path.join(self.folder, 'fake-remote.git')
-        git(self.folder, 'init', '-q', '--bare', remote)
-        git(remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
-        git(self.checkout, 'push', '-q', remote, 'main')
-        work = os.path.join(self.folder, 'work')
-        git(self.folder, 'clone', '-q', remote, work)
+                copy(os.path.join(ROOT, path), os.path.join(cls._template_checkout, path))
+        copy(os.path.join(FIX, 'listings.json'), os.path.join(cls._template_checkout, 'kernel', 'live-rig', 'listings.json'))
+        copy(os.path.join(FIX, 'fleet.md'), os.path.join(cls._template_checkout, 'docs', 'agents', 'fleet.md'))
+        shutil.copytree(os.path.join(FIX, 'hosts'), os.path.join(cls._template_checkout, 'kernel', 'live-rig', 'vps', 'hosts'))
+        git(cls._template_checkout, 'init', '-q', '-b', 'main')
+        git(cls._template_checkout, 'add', '-A')
+        git(cls._template_checkout, 'commit', '-q', '-m', 'fixture checkout')
+        cls._template_kit_head = git(cls._template_checkout, 'rev-parse', 'HEAD')
+        cls._template_remote = os.path.join(cls._template_dir, 'fake-remote.git')
+        git(cls._template_dir, 'init', '-q', '--bare', cls._template_remote)
+        git(cls._template_remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        git(cls._template_checkout, 'push', '-q', cls._template_remote, 'main')
+        work = os.path.join(cls._template_dir, 'work')
+        git(cls._template_dir, 'clone', '-q', cls._template_remote, work)
         for dst, src in DRIVER_PR_HEAD.items():
             copy(src, os.path.join(work, dst))
         git(work, 'add', '-A')
         git(work, 'commit', '-q', '-m', 'driver PR head')
-        self.head = git(work, 'rev-parse', 'HEAD')
+        cls._template_head = git(work, 'rev-parse', 'HEAD')
         git(work, 'push', '-q', 'origin', 'HEAD:refs/pull/201/head')
         shutil.rmtree(work)
-        git(self.checkout, 'remote', 'add', 'origin', remote)
+        git(cls._template_checkout, 'remote', 'add', 'origin', cls._template_remote)
+        cls._stubs = os.path.join(cls._template_dir, 'stubs')
+        os.makedirs(cls._stubs)
+        for name in AGENT_CLIS:
+            with open(os.path.join(cls._stubs, name), 'w') as f:
+                f.write('#!/bin/sh\necho "%s: refused, the heads tests never start an agent CLI" >&2\nexit 1\n' % name)
+            os.chmod(os.path.join(cls._stubs, name), 0o700)
+        cls.write_gh_wrapper(cls._stubs)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._template_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.checkout = os.path.join(self.folder, 'checkout')
+        shutil.copytree(self._template_checkout, self.checkout, symlinks=True)
+        remote = os.path.join(self.folder, 'fake-remote.git')
+        shutil.copytree(self._template_remote, remote, symlinks=True)
+        cfg = os.path.join(self.checkout, '.git', 'config')
+        with open(cfg) as f:
+            text = f.read()
+        with open(cfg, 'w') as f:
+            f.write(text.replace(self._template_remote, remote))
+        self.hosts = os.path.join(self.checkout, 'kernel', 'live-rig', 'vps', 'hosts')
+        self.kit_head = self._template_kit_head
+        self.head = self._template_head
         self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', self.head], cwd=self.checkout,
                                            stderr=subprocess.DEVNULL).returncode, 0)
 
@@ -123,16 +199,11 @@ class Heads(unittest.TestCase):
                 '104': [lead(41, LINE % (204, self.head))],
                 '105': [lead(51, LINE % (205, self.head))],
                 '106': [lead(61, LINE % (206, self.head))]}, f)
-        stubs = tempfile.mkdtemp(dir=self.folder)
-        for name in AGENT_CLIS:
-            with open(os.path.join(stubs, name), 'w') as f:
-                f.write('#!/bin/sh\necho "%s: refused, the heads tests never start an agent CLI" >&2\nexit 1\n' % name)
-            os.chmod(os.path.join(stubs, name), 0o700)
-        path = os.pathsep.join([stubs, os.path.join(FIX, 'bin'),
+        path = os.pathsep.join([self._stubs, os.path.join(FIX, 'bin'),
                                 os.path.join(self.checkout, 'kernel', 'driver-kit', 'fixtures'), os.environ['PATH']])
         self.assertEqual({shutil.which(name, path=path) for name in AGENT_CLIS},
-                         {os.path.join(stubs, name) for name in AGENT_CLIS})
-        self.assertEqual(shutil.which('gh', path=path), os.path.join(FIX, 'bin', 'gh'))
+                         {os.path.join(self._stubs, name) for name in AGENT_CLIS})
+        self.assertEqual(shutil.which('gh', path=path), os.path.join(self._stubs, 'gh'))
         self.mark = secrets.token_hex(8)
         env = {k: v for k, v in os.environ.items() if k != 'OPENWIZ_GITHUB_APP_KEY'}
         self.env = dict(env, PATH=path, KIT_TRACKER=tracker, HEADS_TEST=self.mark, HEADS_GH_LOG=self.gh_log,
@@ -497,5 +568,37 @@ class Heads(unittest.TestCase):
             'Pane': {'id': 'DW7L', 'ticket': 2001, 'pr': 2029, 'listing': 'pane'}})
 
 
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = []
+    def collect(item):
+        if isinstance(item, unittest.TestSuite):
+            for sub in item:
+                collect(sub)
+        else:
+            names.append(item.id().removeprefix('__main__.'))
+    collect(suite)
+    slow = ('four_of_five', 'post_reaches', 'post_retried')
+    ordered = [n for n in names if any(k in n for k in slow)] + [n for n in names if not any(k in n for k in slow)]
+    workers = min(4, len(ordered))
+    buckets = [ordered[i::workers] for i in range(workers)]
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+    def run_bucket(bucket):
+        return subprocess.run([sys.executable, '-I', __file__, '-v', *bucket], env=env, capture_output=True, text=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_bucket, buckets))
+    failed = 0
+    for proc in results:
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            failed = proc.returncode
+    return failed
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main(verbosity=2)

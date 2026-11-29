@@ -47,7 +47,7 @@ class Help(unittest.TestCase):
         env = dict(os.environ, COLUMNS='200')
         for path, args, stream, code, words in HELP:
             with self.subTest(path=path):
-                run = subprocess.run([sys.executable, str(ROOT / path), *args], cwd=ROOT, env=env,
+                run = subprocess.run([sys.executable, '-I', str(ROOT / path), *args], cwd=ROOT, env=env,
                                      capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.returncode, code, run.stderr[-2000:])
                 self.assertIn(words, ' '.join(getattr(run, stream).split()))

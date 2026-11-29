@@ -40,6 +40,14 @@ KIT_FILES = (
     'openwiz-build.txt',
 )
 APPROVAL_FIELDS = ('repository', 'publisher', 'version', 'sha256')
+KEY_HOST = {
+    'origin': re.compile(r'https://[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+'),
+    'variable': re.compile(r'[A-Z][A-Z0-9_]{0,63}'),
+    'keychain': re.compile(r'[a-z0-9]+(?:[.-][a-z0-9]+)*'),
+}
+KEY_HOST_FILE = 'key-host.json'
+KEY_HOST_LIMIT = 1 << 16
+KERNEL_HOSTS = 'kernel/driver-kit/hosts.json'
 TRUST_FILE = 'approval-source'
 ASSET_HOSTS = frozenset({
     'github.com',
@@ -173,6 +181,21 @@ def package_shape(package):
         and isinstance(package['asset_url'], str) and ASSET_URL.fullmatch(package['asset_url'])
         and isinstance(package['sha256'], str) and SHA.fullmatch(package['sha256'])
         and isinstance(package['kit_commit'], str) and COMMIT.fullmatch(package['kit_commit']))
+
+
+def key_host_shape(value):
+    return isinstance(value, dict) and set(value) == set(KEY_HOST) and all(
+        isinstance(value[key], str) and pattern.fullmatch(value[key]) for key, pattern in KEY_HOST.items())
+
+
+def listing_key_host(body):
+    if 'key_host' not in body:
+        return None
+    if not key_host_shape(body['key_host']):
+        raise Refused('the key host block is malformed',
+                      'do not install this listing; its key_host must be origin, variable and keychain; '
+                      'nothing was installed')
+    return body['key_host']
 
 
 def guard(path):
@@ -461,7 +484,7 @@ def tag_commit(client, repository, version):
                   'do not install this package; its tag and commit disagree')
 
 
-def prepare(package, publisher, kind, client, kit_schema, receipt_date):
+def prepare(package, publisher, kind, client, kit_schema, receipt_date, key_host=None):
     if not package_shape(package) or not PUBLISHER.fullmatch(publisher):
         raise Refused('the package block is malformed',
                       'do not install this listing; its package block does not match the contract')
@@ -498,7 +521,7 @@ def prepare(package, publisher, kind, client, kit_schema, receipt_date):
         'name': package['driver'], 'publisher': publisher, 'version': package['version'],
         'repository': package['repository'], 'sha256': package['sha256'],
         'login': login, 'can': can, 'abilities': ability_text,
-        'receipt_date': receipt_date, 'kind': kind,
+        'receipt_date': receipt_date, 'kind': kind, 'key_host': key_host,
         'files': files,
     }
 
@@ -514,6 +537,12 @@ def show(checked, ask):
         'Login: ' + checked['login'],
         'Abilities: ' + checked['abilities'],
     ])
+    if checked['key_host']:
+        lines.extend([
+            'Key host: ' + checked['key_host']['origin'],
+            'Key names: variable %s, keychain entry %s' % (
+                checked['key_host']['variable'], checked['key_host']['keychain']),
+        ])
     if checked['receipt_date']:
         lines.append('Receipt: ' + checked['receipt_date'])
     if ask:
@@ -695,6 +724,9 @@ def install(root, kit, checked):
                 write_file(stage / name, checked['files'][name], int(mode, 8))
             write_file(stage / 'approval.json', approval, 0o600)
             write_file(stage / TRUST_FILE, (checked['kind'] + '\n').encode(), 0o600)
+            if checked['key_host']:
+                record = {'approval': {key: checked[key] for key in APPROVAL_FIELDS}, 'key_host': checked['key_host']}
+                write_file(stage / KEY_HOST_FILE, (json.dumps(record, indent=2) + '\n').encode(), 0o600)
             write_kit(root, kit, missing, rollback)
             if dest.exists():
                 os.rename(dest, backup)
@@ -854,7 +886,8 @@ def market_listing(client, commit, name):
         if date is None:
             raise Refused("this verified listing's receipt is not a reviewed receipt for the pinned commit",
                           'do not install it; the receipt must match the package and the kit run')
-    return body['package'], publisher, 'verified' if status == 'verified' else 'listed', date
+    key_host = listing_key_host(body)
+    return body['package'], publisher, 'verified' if status == 'verified' else 'listed', date, key_host
 
 
 def resolve(name, build, commit, client):
@@ -866,10 +899,10 @@ def resolve(name, build, commit, client):
                       'pass the recorded 40-character main commit; nothing was installed')
     guard(build / 'runtime')
     if core_driver(build, name):
-        return None, None, 'core', None
+        return None, None, 'core', None, None
     pin = load_pin(build, name)
     if pin is not None:
-        return (*pin, 'pin', None)
+        return (*pin, 'pin', None, None)
     return market_listing(client, commit, name)
 
 
@@ -886,14 +919,100 @@ def add(name, root, build, commit, answer, client):
     if found is None:
         raise Refused('no WizMarket listing matches this host',
                       'check the name, or the recorded WizMarket commit; nothing was installed')
-    package, publisher, kind, date = found
+    package, publisher, kind, date, key_host = found
     if kind == 'core':
         raise Refused('this host is a core driver in the selected build',
                       "use the build's copy; nothing was downloaded")
+    if kind == 'pin':
+        key_host = pinned_key_host(root, name)
     kit = build_kit(build)
-    checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date)
+    checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
+    refuse_key_host_clash(checked, kit, saved_key_hosts(root, replacing=name))
     gate(checked, answer, False)
     return place(root, kit, checked)
+
+
+def private_record(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_uid != os.getuid()
+                or meta.st_nlink != 1 or meta.st_size > KEY_HOST_LIMIT):
+            raise ValueError('not a private regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(KEY_HOST_LIMIT + 1)
+    finally:
+        os.close(fd)
+    return load_json(raw)
+
+
+def closed_strings(value, fields):
+    return isinstance(value, dict) and set(value) == set(fields) and all(isinstance(value[k], str) for k in fields)
+
+
+def saved_key_host(folder):
+    path = folder / KEY_HOST_FILE
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        record, approval = private_record(path), private_record(folder / 'approval.json')
+    except (OSError, UnicodeError, ValueError):
+        record = approval = None
+    if (not isinstance(record, dict) or set(record) != {'approval', 'key_host'}
+            or not closed_strings(record['approval'], APPROVAL_FIELDS) or not key_host_shape(record['key_host'])
+            or not closed_strings(approval, APPROVAL_FIELDS) or record['approval'] != approval):
+        raise Refused('the saved key host for %s could not be read' % folder.name,
+                      'add that driver again, or remove its folder; nothing was installed')
+    return record['key_host']
+
+
+def saved_key_hosts(root, replacing=None):
+    drivers = root / 'drivers'
+    if not drivers.exists() and not drivers.is_symlink():
+        return {}
+    if drivers.is_symlink() or not drivers.is_dir():
+        raise Refused('the drivers folder is a link',
+                      'use a real drivers directory you own; nothing was changed')
+    private(drivers)
+    saved = {}
+    for child in sorted(drivers.iterdir(), key=lambda item: item.name):
+        if child.name.startswith('.') or child.is_symlink() or not child.is_dir() or child.name == replacing:
+            continue
+        entry = saved_key_host(child)
+        if entry is not None:
+            saved[child.name] = entry
+    return saved
+
+
+def pinned_key_host(root, name):
+    folder = root / 'drivers' / name
+    if folder.is_symlink() or not folder.is_dir():
+        return None
+    try:
+        return saved_key_host(folder)
+    except Refused as refused:
+        raise Refused(refused.error, 'a pin carries no key host, so remove that driver\'s folder and add it again; '
+                      'nothing was installed')
+
+
+def refuse_key_host_clash(checked, kit, saved):
+    if not checked['key_host']:
+        return
+    try:
+        kernel = load_json(kit[KERNEL_HOSTS].decode('utf-8'))
+    except (UnicodeError, json.JSONDecodeError, ValueError):
+        kernel = None
+    if not isinstance(kernel, dict) or not all(
+            isinstance(entry, dict) and all(isinstance(entry.get(key), str) for key in ('variable', 'keychain'))
+            for entry in kernel.values()):
+        raise Refused("the selected build's key host registry is not valid",
+                      'reinstall OpenWiz; nothing was installed')
+    name = checked['name']
+    others = list(kernel.values()) + [entry for other, entry in saved.items() if other != name]
+    if name in kernel or any(checked['key_host'][key] == entry[key]
+                             for entry in others for key in ('variable', 'keychain')):
+        raise Refused('this key host is already used by another host (its name, variable or keychain entry)',
+                      'ask the driver author for different names, or remove the other driver; nothing was installed')
 
 
 def approvals(root):
@@ -936,8 +1055,9 @@ def approval_source(root, name):
     return None
 
 
-def decide(old, old_kind, package, publisher, kind):
-    same = old['repository'] == package['repository'] and old['publisher'] == publisher
+def decide(old, old_kind, package, publisher, kind, key_hosts=(None, None)):
+    same = (old['repository'] == package['repository'] and old['publisher'] == publisher
+            and key_hosts[0] == key_hosts[1])
     version = package['version']
     if same and old_kind == kind and old['version'] == version and old['sha256'] == package['sha256']:
         return 'unchanged'
@@ -952,23 +1072,32 @@ def decide(old, old_kind, package, publisher, kind):
 def update(root, build, commit, client):
     kit = None
     updated, unchanged, planned = [], [], []
+    saved = saved_key_hosts(root)
     for name, old in approvals(root):
         previous = {'name': name, 'version': old['version']}
         found = resolve(name, build, commit, client)
         if found is None or found[2] == 'core':
             unchanged.append(previous)
             continue
-        package, publisher, kind, date = found
+        package, publisher, kind, date, key_host = found
+        if kind == 'pin':
+            key_host = saved.get(name)
         if not package_shape(package):
             raise Refused('the package block is malformed',
                           'do not install this listing; its package block does not match the contract')
-        choice = decide(old, approval_source(root, name), package, publisher, kind)
+        choice = decide(old, approval_source(root, name), package, publisher, kind, (saved.get(name), key_host))
         if choice == 'unchanged':
             unchanged.append(previous)
             continue
         if kit is None:
             kit = build_kit(build)
-        checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date)
+        checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
+        current = dict(saved)
+        for item, _, _ in planned:
+            current.pop(item['name'], None)
+            if item['key_host']:
+                current[item['name']] = item['key_host']
+        refuse_key_host_clash(checked, kit, current)
         if choice == 'ask' and not gate(checked, None, True):
             unchanged.append(previous)
             continue

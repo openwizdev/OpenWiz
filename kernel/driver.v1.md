@@ -41,6 +41,26 @@ A start can carry the effort the user set for the role, as it carries the model.
 - **E3. It says so.** Right under its login line ([section 2](#the-login-line)), every driver's README has one `Effort:` line: `Effort: passed as <flag or setting>` or `Effort: the host can't set it (<why>)`. When it differs by harness, a short table of harness, flag or `can't (<why>)` follows. A driver that can't set effort for any harness leaves `effort` out of `can`. It is never sent the field, and refuses it under D1 as today.
 - **E4. Callers never drop it.** When the user set an effort for a role, a caller sends it only to a driver whose `can` lists `effort`. Through any other driver, it starts nothing. A refusal with the refusal text above also starts nothing. A caller never retries without the effort.
 
+### Optional usage
+
+`driver usage` reads one JSON object on stdin with one field, `accounts`, an
+array of the harness accounts assigned to this driver. Each entry has `label`
+and `harness`, and optionally `profile` with the harness config location in the
+`variable` and `folder` form given by
+[settings v1 `accounts`](../contracts/settings.v1.md#fields). Use an empty array
+when there are no harness accounts to read. A driver can report its own plan
+lanes alongside harness lanes. Stdin carries only the listed fields, never a
+credential.
+
+The driver answers with the [usage v1](../contracts/usage.v1.md) response object.
+It only reads meters through the signed-in tools under N1 to N3. The probe starts
+no agent, model turn, run, or sandbox, and writes nothing.
+
+A driver without `usage` answers with its usual D3 unknown-command error. Readers
+report `unavailable: the driver has no usage command`. The optional command adds
+no `can` entry. Its answer is defined by the usage schema, with the input defined
+above. The kit and driver schema files stay unchanged.
+
 ## 2. Logins
 
 OpenWiz never touches a login.
@@ -48,7 +68,7 @@ OpenWiz never touches a login.
 - **N1.** No input carries a login, token, key or password, and a driver refuses a field it doesn't know (D1).
 - **N2.** A driver uses the host's and the harness's own signed-in tools. It never reads a credential to pass it on: not in an argument, not into another variable of an environment, not in its output. An environment the agent inherits unchanged from the person who runs the driver is theirs, not the driver's.
 - **N3.** It holds no GitHub App key, and no token beyond its own run (GitHub identity G1).
-- **N4.** A host that can be driven only through an API that takes the user's key is reached only through the kit's key helper, `kernel/driver-kit/hostkey.py`. The helper alone reads the key, from the user's system keychain or from the environment variable the user set, and sends it only over HTTPS to the address registered for that host in `kernel/driver-kit/hosts.json`. The driver never names, reads, receives or prints the key, and never chooses the address. OpenWiz never stores a key.
+- **N4.** A host that can be driven only through an API that takes the user's key is reached only through the kit's key helper, `kernel/driver-kit/hostkey.py`. The helper alone reads the key, from the user's system keychain or from the environment variable the user set, and sends it only over HTTPS to the address registered for that host. The registry is the kernel's `kernel/driver-kit/hosts.json` plus the key host of each approved installed driver: the owner-only `key-host.json` beside the driver's `approval.json` in its `drivers/<name>/` folder, holding that approval's four fields and the `origin`, `variable` and `keychain` of the listing's `key_host` block the user said yes to. The helper uses an installed entry only when its approval fields equal `approval.json`'s, and refuses an unapproved or malformed one, and a name, variable or keychain entry that another host already uses. The driver never names, reads, receives or prints the key, and never chooses the address. OpenWiz never stores a key.
 
 ### The login line
 

@@ -1,0 +1,10 @@
+FAIL: test_unlisted_fixture_is_reported (__main__.Audit.test_unlisted_fixture_is_reported)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+    self.assertTrue(any("unlisted" in p and "tools/requests.sh:5" in p for p in problems), problems)
+AssertionError: False is not true : []
+
+----------------------------------------------------------------------
+Ran 1 test in 0.004s
+
+FAILED (failures=1)

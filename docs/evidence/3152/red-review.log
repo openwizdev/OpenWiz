@@ -1,0 +1,11 @@
+cargo test -p openwiz-cli --test ghost_bench
+test result: FAILED. 11 passed; 5 failed
+
+fixtures_bench_never_writes_the_opt_in_log: run 1 of bench --source fixtures changed the opt-in log
+sent_bench_never_writes_the_opt_in_log: run 1 of bench --source sent changed the opt-in log
+default_fixtures_are_bundled_not_read_from_the_build_checkout: bench.rs reads its default fixtures from the build checkout
+escaped_surrogate_pairs_are_valid_json_text: left true, right false for {"text":"ship it 🚀"}
+sent_bench_accepts_an_escaped_emoji_in_messages_and_skill: no skill file: exit 1, the replay file is not valid
+
+With the message's emoji written as a literal character and only the skill phrase escaped, the same test printed:
+sent_bench_accepts_an_escaped_emoji_in_messages_and_skill: with the skill file: exit 1, the skill file is not valid

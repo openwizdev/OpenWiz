@@ -14,7 +14,7 @@ Use **Pass** for an observed match, **Fail** for an observed violation, and **Un
 
 At execution time, enumerate all public organization repositories, including every page. Use GitHub's returned repository and default branch display names.
 
-```sh
+```sh no-run: needs an authenticated GitHub response for the live repository inventory
 gh api --paginate 'orgs/openwizdev/repos?type=public&per_page=100' \
   --jq '.[] | select(.visibility == "public") | [.full_name, .default_branch] | @tsv'
 ```
