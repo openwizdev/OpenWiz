@@ -216,7 +216,7 @@ class Driver(unittest.TestCase):
 
     def test_start_matches_only_the_plain_github_address(self):
         for url in ('https://github.com/example/site?x=1', 'https://github.com/example/site#x',
-                    'https://github.com:8443/example/site', 'https://x@github.com/example/site',
+                    'https://github.com:8443/example/site', 'https://user@github.com/example/site',
                     'https://github.com//example/site', 'https://[github.com/example/site'):
             self.use(repositories=[dict(fake.REPOSITORIES[1], url=url)])
             self.assertEqual(self.driver('start', START), (1, {
