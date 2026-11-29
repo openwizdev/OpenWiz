@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "drill-sergeant",
+  "light": {"background": "#F3F1E7", "surface": "#FCFBF5", "text": "#23281C", "muted": "#545A45", "accent": "#4F6420", "border": "#C9C7AE"},
+  "dark": {"background": "#181C13", "surface": "#252B1C", "text": "#EEF0DD", "muted": "#B4B99C", "accent": "#B5CC6A", "border": "#4B5338"},
+  "sounds": {
+    "needs_you": {"waveform": "triangle", "frequency_hz": 440, "duration_ms": 90, "gain": 0.05},
+    "status": {"waveform": "triangle", "frequency_hz": 330, "duration_ms": 50, "gain": 0.025}
+  },
+  "room": {"palette": ["#252B1C", "#B5CC6A", "#C9C7AE"], "lighting": "Crisp early daylight across a swept parade square.", "mood": ["brisk", "orderly"]}
+}

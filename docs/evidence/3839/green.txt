@@ -1,0 +1,27 @@
+# Green: the fetcher with the key-host confirmation, clash refusal, saved record, key-helper record rules and pin carry-over (synthetic fixtures, loopback only)
+
+$ python3 -I tools/install/drivers/test_fetch.py -v
+test_a_changed_key_host_needs_its_own_yes_on_update (__main__.FetchTests.test_a_changed_key_host_needs_its_own_yes_on_update) ... ok
+test_a_failed_read_or_write_keeps_the_installed_drivers_and_a_retry_succeeds (__main__.FetchTests.test_a_failed_read_or_write_keeps_the_installed_drivers_and_a_retry_succeeds) ... ok
+test_a_good_package_installs_only_after_yes (__main__.FetchTests.test_a_good_package_installs_only_after_yes) ... ok
+test_a_key_host_another_host_uses_is_refused_at_the_yes (__main__.FetchTests.test_a_key_host_another_host_uses_is_refused_at_the_yes) ... ok
+test_a_listed_driver_needs_its_own_yes (__main__.FetchTests.test_a_listed_driver_needs_its_own_yes) ... ok
+test_a_malformed_key_host_is_refused (__main__.FetchTests.test_a_malformed_key_host_is_refused) ... ok
+test_a_pin_keeps_the_approved_key_host_for_the_key_helper (__main__.FetchTests.test_a_pin_keeps_the_approved_key_host_for_the_key_helper) ... ok
+test_build_and_installed_kit_mismatches_are_refused (__main__.FetchTests.test_build_and_installed_kit_mismatches_are_refused) ... ok
+test_each_broken_fixture_is_refused_and_not_run (__main__.FetchTests.test_each_broken_fixture_is_refused_and_not_run) ... ok
+test_each_changed_driver_needs_a_separate_answer (__main__.FetchTests.test_each_changed_driver_needs_a_separate_answer) ... ok
+test_invalid_readme_is_refused_before_add_or_update (__main__.FetchTests.test_invalid_readme_is_refused_before_add_or_update) ... ok
+test_losing_verification_needs_its_own_yes_for_the_same_release (__main__.FetchTests.test_losing_verification_needs_its_own_yes_for_the_same_release) ... ok
+test_off_github_redirect_failed_receipt_and_missing_root_are_refused (__main__.FetchTests.test_off_github_redirect_failed_receipt_and_missing_root_are_refused) ... ok
+test_the_yes_shows_the_key_host_and_saves_it_for_the_key_helper (__main__.FetchTests.test_the_yes_shows_the_key_host_and_saves_it_for_the_key_helper) ... ok
+test_update_moves_the_same_publisher_and_asks_otherwise (__main__.FetchTests.test_update_moves_the_same_publisher_and_asks_otherwise) ... ok
+test_update_refuses_a_saved_key_host_the_key_helper_refuses_until_re_added (__main__.FetchTests.test_update_refuses_a_saved_key_host_the_key_helper_refuses_until_re_added) ... ok
+test_update_uses_core_and_pins_before_wizmarket (__main__.FetchTests.test_update_uses_core_and_pins_before_wizmarket) ... ok
+test_plain_utf8_readme_accepts_crlf (__main__.ReadmeTests.test_plain_utf8_readme_accepts_crlf) ... ok
+test_unsafe_confirmation_fields_are_refused (__main__.ReadmeTests.test_unsafe_confirmation_fields_are_refused) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 56.011s
+
+OK

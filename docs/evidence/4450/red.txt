@@ -1,0 +1,35 @@
+$ python3 -I docs/evidence/4450/proof_ci6.py  (before the fix)
+test_init_suite_uses_in_process_runner_and_keeps_cli_subprocess_check (__main__.ProofCI6.test_init_suite_uses_in_process_runner_and_keeps_cli_subprocess_check) ... FAIL
+test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) ... 
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/tests/installer/test_installer.py') ... FAIL
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/tests/public-release-security/baseline/test_baseline.py') ... FAIL
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/tests/public-release-security/test_candidate.py') ... FAIL
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/access/test_access.py') ... FAIL
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/drivers/test_fetch.py') ... FAIL
+  test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) (file='tools/install/tests/journey/test_journey.py') ... FAIL
+test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically (__main__.ProofCI6.test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically) ... 
+  test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically (__main__.ProofCI6.test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically) (suite='kernel/live-rig/test_rig.py') ... FAIL
+  test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically (__main__.ProofCI6.test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically) (suite='kernel/live-rig/test_heads.py') ... FAIL
+test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) ... 
+  test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) (parallel='kernel/live-rig/test_heads.py') ... FAIL
+  test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) (parallel='kernel/live-rig/test_rig.py') ... FAIL
+  test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) (parallel='kernel/live-rig/test_receipt.py') ... FAIL
+  test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) (parallel='tools/install/test_install.py') ... FAIL
+  test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) (parallel='tools/install/tests/installed-contracts/test_installed_contracts.py') ... FAIL
+AssertionError: 'via_subprocess' not found in ['self', 'expect', 'repository']
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/tests/installer/test_installer.py
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/tests/public-release-security/baseline/test_baseline.py
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/tests/public-release-security/test_candidate.py
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/access/test_access.py
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/drivers/test_fetch.py
+AssertionError: None is not an instance of <class 'ast.Dict'> : tools/install/tests/journey/test_journey.py
+AssertionError: False is not true : kernel/live-rig/test_rig.py lacks write_gh_wrapper
+AssertionError: False is not true : kernel/live-rig/test_heads.py lacks write_gh_wrapper
+AssertionError: False is not true : kernel/live-rig/test_heads.py
+AssertionError: False is not true : kernel/live-rig/test_rig.py
+AssertionError: False is not true : kernel/live-rig/test_receipt.py
+AssertionError: False is not true : tools/install/test_install.py
+AssertionError: False is not true : tools/install/tests/installed-contracts/test_installed_contracts.py
+Ran 4 tests in 0.217s
+FAILED (failures=14)
+exit=1

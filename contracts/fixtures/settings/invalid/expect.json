@@ -101,5 +101,11 @@
     "by": "schema",
     "at": "$.keys.devin.entry",
     "from": "full.json"
+  },
+  "unknown-updates.json": {
+    "rule": "updates_enum",
+    "by": "schema",
+    "at": "$.updates:",
+    "from": "full.json"
   }
 }

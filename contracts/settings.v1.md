@@ -115,7 +115,7 @@ owner's tap or words; "Itself" means `openwiz settings` on every write.
 | `channels.t3` | exactly `true`: T3 is the cockpit | `true` | none: fixed in v1 |
 | `channels.<channel>` | boolean, one per other channel | `false` | Owner |
 | `telemetry` | boolean | `false` | Owner |
-| `updates` | exactly `ask` | `ask` | none: fixed in v1 |
+| `updates` | `ask` or `auto-patches` | `ask` | owner, through `openwiz settings` |
 | `version` | integer from 1 | `1` | Itself |
 | `changed_at` | UTC time | the fill's time | Itself |
 | `changed_by` | `settings tab`, `Wiz chat` or `fill` | `fill` | Itself |
@@ -165,8 +165,11 @@ store. An `entry` never starts with `/` and no segment of it is `.` or
 **`channels`.** How the owner is told things. T3 is the cockpit; every
 other channel is opt-in and off in a new file.
 
-**`telemetry`** is off unless the owner opts in. **`updates`** is `ask`:
-Wiz offers a verified release and updates only on the owner's yes.
+**`telemetry`** is off unless the owner opts in. **`updates`** defaults to `ask`, so every update waits for the owner's yes.
+With `auto-patches`, verified patches and rollbacks apply automatically.
+A minor version always asks. Only the owner can set this value through
+`openwiz settings`. The `auto-patches.json` fixture shows the opt-in value,
+and `unknown-updates.json` shows a refused value.
 
 **`version`, `changed_at`, `changed_by`, `history`.** Each earlier version
 in `history` is that whole file but for its `schema` and `history`, so

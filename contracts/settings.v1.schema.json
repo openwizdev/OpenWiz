@@ -16,7 +16,7 @@
     "keys": {"$ref": "#/$defs/keys"},
     "channels": {"$ref": "#/$defs/channels"},
     "telemetry": {"type": "boolean"},
-    "updates": {"const": "ask"},
+    "updates": {"enum": ["ask", "auto-patches"]},
     "version": {"type": "integer", "minimum": 1},
     "changed_at": {"$ref": "#/$defs/utc"},
     "changed_by": {"$ref": "#/$defs/changed_by"},
@@ -222,7 +222,7 @@
         "keys": {"$ref": "#/$defs/keys"},
         "channels": {"$ref": "#/$defs/channels"},
         "telemetry": {"type": "boolean"},
-        "updates": {"const": "ask"},
+        "updates": {"enum": ["ask", "auto-patches"]},
         "version": {"type": "integer", "minimum": 1},
         "changed_at": {"$ref": "#/$defs/utc"},
         "changed_by": {"$ref": "#/$defs/changed_by"}

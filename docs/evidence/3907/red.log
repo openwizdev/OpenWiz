@@ -1,0 +1,17 @@
+Command: python3 -I docs/evidence/3907/check_packs.py
+Exit: 1
+AssertionError: 1 != 0 : drill-sergeant must pass the persona and theme schema
+AssertionError: 1 != 0 : hype-coach must pass the persona and theme schema
+AssertionError: 1 != 0 : zen-monk must pass the persona and theme schema
+AssertionError: Lists differ: ['drill-sergeant', 'hype-coach', 'zen-monk'] != []
+AssertionError: Lists differ: [] != ['persona.json', 'theme.json']
+AssertionError: 0 != 1 : drill-sergeant needs exactly one inventory row
+AssertionError: False is not true : drill-sergeant must ship a theme
+FAILED (failures=7)
+Ran 5 tests
+
+$ python3 -I docs/evidence/3907/check_packs.py   # R1 red, before the rename
+FAIL: test_names_avoid_brands_even_with_spacing_or_case_changed (__main__.CharacterPacks.test_names_avoid_brands_even_with_spacing_or_case_changed)
+AssertionError: 'rallybright' unexpectedly found in {'rallybright'} : hype-coach needs an original name
+Ran 6 tests in 0.205s
+FAILED (failures=1)

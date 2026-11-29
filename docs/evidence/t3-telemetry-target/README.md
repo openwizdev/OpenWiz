@@ -15,7 +15,7 @@ The [acceptance cases](cases.md) give the starting state, the origin of the inpu
 
 Run from the repository root. The browser command uses a local Chromium session through browser-harness and regenerates the four PNGs from [the static target](target.html).
 
-```sh
+```sh no-run: needs the browser harness and its capture script
 browser-harness < docs/evidence/t3-telemetry-target/tests/capture.py
 python3 -I docs/evidence/t3-telemetry-target/tests/check.py
 ```

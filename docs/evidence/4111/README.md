@@ -2,7 +2,7 @@
 
 `check_guide.py` is this ticket's documentation check. From the repository root:
 
-```sh
+```sh no-run: needs the evidence script and fixtures in an OpenWiz checkout
 python3 -I docs/evidence/4111/check_guide.py            # this checkout
 python3 -I docs/evidence/4111/check_guide.py <folder>   # another checkout
 python3 -I docs/evidence/4111/check_mutants.py          # each planted break must be caught

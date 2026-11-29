@@ -1,0 +1,11 @@
+$ python3 -I docs/evidence/4450/proof_ci6.py  (after the fix)
+test_init_suite_uses_in_process_runner_and_keeps_cli_subprocess_check (__main__.ProofCI6.test_init_suite_uses_in_process_runner_and_keeps_cli_subprocess_check) ... ok
+test_installer_http_servers_pass_fast_poll_interval (__main__.ProofCI6.test_installer_http_servers_pass_fast_poll_interval) ... ok
+test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically (__main__.ProofCI6.test_live_rig_gh_wrappers_sync_tracker_and_hold_deterministically) ... ok
+test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts (__main__.ProofCI6.test_parallel_suites_use_bounded_executors_and_preserve_exact_test_counts) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.365s
+
+OK
+exit=0

@@ -356,7 +356,7 @@ class Access(unittest.TestCase):
                 self.close_connection = True
         keys = json.dumps({'keys': self.provider.keys}).encode()
         server = HTTPServer(('127.0.0.1', 0), Truncated)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
         worker.start()
         cut = f'http://127.0.0.1:{server.server_port}'
         answers = {'nested': lambda: (200, b'[' * 100_000),
@@ -473,7 +473,7 @@ class Access(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b'Synthetic response')
         server = HTTPServer(('127.0.0.1', 0), Handler)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
         worker.start()
         base = f'http://127.0.0.1:{server.server_port}'
         try:

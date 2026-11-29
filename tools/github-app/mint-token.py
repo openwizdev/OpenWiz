@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from datetime import datetime, timezone
 import os
+from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app
 
 DESCRIPTION = """Mint one read-only installation token on the PC, downscoped to the selected repositories.

@@ -40,6 +40,7 @@ immutable release with its complete assets, from a commit already on public
 byte back. An interrupted write is never repeated.
 """
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'install'))
 from check import Refused, command, git_env, refuse_ranges, require, sha, unique
 import entry

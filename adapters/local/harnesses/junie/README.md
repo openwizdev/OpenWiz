@@ -60,4 +60,4 @@ So an owner who approves Junie approves a run that can run commands and edit fil
 
 ## Live check
 
-The row merges only after its live check records 5 of 5 on a real signed-in Junie (contract section 7).
+Live check: #2455 (records 5 of 5 on a real signed-in Junie; contract section 7).
