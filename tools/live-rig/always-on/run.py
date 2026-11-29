@@ -531,6 +531,64 @@ def self_test():
                   'exit %r, last.json %r, posted.json %r' % (got, load(last_path), load(posted_path)))
         finally:
             os.environ['PATH'] = old_path
+
+    # A relative or `~` --root must reach the run, its symlinks and last.json as one absolute path: skills() links
+    # into ~/.claude/skills from it, and the driver's state is read from inside the clone's own working folder.
+    class FakeRun:
+        seen = []
+
+        def __init__(self, a):
+            FakeRun.seen.append(a.root)
+            self.started, self.body, self.privacy = now(), 'synthetic receipt\n', None
+            self.facts = {'seconds': 0}
+
+        def go(self):
+            pass
+
+        def signature(self):
+            return 's'
+
+        def result(self):
+            return 'blocked: synthetic'
+
+    global Run
+    real_run, old_cwd, old_home, old_mask = Run, os.getcwd(), os.environ.get('HOME'), os.umask(0o022)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        os.makedirs(os.path.join(tmp, 'home'))
+        os.symlink(os.path.join(tmp, 'home'), os.path.join(tmp, 'linked'))
+        os.chdir(tmp)
+        os.environ['HOME'] = os.path.join(tmp, 'home')
+        Run = FakeRun
+        try:
+            for name, given, want in (('root-relative', 'relroot', os.path.join(tmp, 'relroot')),
+                                      ('root-home', '~/live', os.path.join(tmp, 'home', 'live')),
+                                      ('root-symlink', 'linked/live2', os.path.join(tmp, 'home', 'live2'))):
+                del FakeRun.seen[:]
+                base = ['--repo', 'example/demo', '--ticket', '1', '--harness', 'claude', '--model', 'synthetic-model',
+                        '--receipts', 'example/demo#1', '--no-post', '--root', given]
+                with open(os.devnull, 'w') as quiet:
+                    old_out, sys.stdout = sys.stdout, quiet
+                    try:
+                        main(base)
+                    finally:
+                        sys.stdout = old_out
+                receipt = load(os.path.join(want, 'openclaw', 'last.json')).get('receipt', '')
+                check(name, FakeRun.seen == [want] and receipt.startswith(want + os.sep) and
+                      not os.path.lexists(os.path.join(tmp, '~')),
+                      '--root %r reached the run as %r, last.json receipt %r, literal ./~ %s'
+                      % (given, FakeRun.seen, receipt, os.path.lexists(os.path.join(tmp, '~'))))
+            modes = {p: oct(os.stat(p).st_mode & 0o777) for p in (os.path.join(tmp, 'relroot'),
+                                                                   os.path.join(tmp, 'relroot', 'openclaw'))}
+            check('root-owner-only', set(modes.values()) == {'0o700'}, 'under umask 022 the folders were %r' % modes)
+        finally:
+            Run = real_run
+            os.chdir(old_cwd)
+            os.umask(old_mask)
+            if old_home is None:
+                os.environ.pop('HOME', None)
+            else:
+                os.environ['HOME'] = old_home
     print('self-test: %s' % ('ok' if not failures else 'failed: ' + ', '.join(failures)))
     return 1 if failures else 0
 
