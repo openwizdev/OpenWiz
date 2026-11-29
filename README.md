@@ -35,7 +35,7 @@ OpenWiz 0.1.0 ("OpenWiz 0.01") is the current release. Its commands are the [ins
 
 ### OpenWiz 0.1.1
 
-OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: a scheduled job on this computer, shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) already describes its steps.
+OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: on this computer it starts in your session, and on boat.dev (or on this computer, if you opt in) a local heartbeat, a scheduled job on this computer shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) already describes its steps.
 
 ## How it works
 
@@ -47,7 +47,7 @@ OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 t
 The kernel is small. Three parts:
 
 - **Records on GitHub.** Specs, tickets and one status note per agent live in your repo's issues. Anything that follows [the rules](kernel/records.v1.md) can read and write your factory. The [records kit](kernel/records-kit/README.md) checks them.
-- **Drivers.** A driver is a tiny program, in any language, that answers four commands: `version`, `start`, `wake`, `stop` ([driver v1](kernel/driver.v1.md)). Copy [the template](adapters/template/README.md) to plug in your own host. The release carries drivers for your computer or a VPS, CloudRoom and boat.dev.
+- **Drivers.** A driver is a tiny program, in any language, that answers four commands: `version`, `start`, `wake`, `stop` ([driver v1](kernel/driver.v1.md)). Copy [the template](adapters/template/README.md) to plug in your own host. The 0.1.0 release carries drivers for your computer or a VPS, CloudRoom and boat.dev; `adapters/` on `main` adds drivers for Capy, Conductor, Cursor cloud agents, Devin, Factory, Fly Sprites, GitHub Codespaces, Hermes, Ona, OpenClaw, OpenHands Cloud, Pane, SSH and Tembo.
 - **A test kit.** The [driver kit](kernel/driver-kit/README.md) checks a driver on its real host. A driver that passes can merge.
 
 OpenWiz never touches a login. Your agents use their own signed-in tools, and there is no server of ours.

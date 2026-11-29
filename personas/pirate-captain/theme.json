@@ -1,0 +1,46 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "pirate-captain",
+  "light": {
+    "background": "#EEF5F0",
+    "surface": "#FAFCF3",
+    "text": "#1D302C",
+    "muted": "#466359",
+    "accent": "#216458",
+    "border": "#ABCDC0"
+  },
+  "dark": {
+    "background": "#102723",
+    "surface": "#173730",
+    "text": "#EAF4E8",
+    "muted": "#B2CCBC",
+    "accent": "#82D7BC",
+    "border": "#40665A"
+  },
+  "sounds": {
+    "needs_you": {
+      "waveform": "sine",
+      "frequency_hz": 392,
+      "duration_ms": 120,
+      "gain": 0.04
+    },
+    "status": {
+      "waveform": "triangle",
+      "frequency_hz": 330,
+      "duration_ms": 70,
+      "gain": 0.02
+    }
+  },
+  "room": {
+    "palette": [
+      "#173730",
+      "#82D7BC",
+      "#B2CCBC"
+    ],
+    "lighting": "Pale lantern light across a chart table.",
+    "mood": [
+      "salt-air",
+      "brisk"
+    ]
+  }
+}

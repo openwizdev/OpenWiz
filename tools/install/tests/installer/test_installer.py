@@ -61,7 +61,7 @@ class Installer(test_install.Bundles):
     def setUp(self):
         super().setUp()
         self.server = HTTPServer(('127.0.0.1', 0), Host)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         base = 'http://127.0.0.1:%d/openwizdev/OpenWiz/releases' % self.server.server_port
@@ -389,6 +389,8 @@ class Path_(Installer):
         code, value = self.run_entry('link', '--root', str(self.base / 'nothing'), '--yes')
         self.assertEqual(code, 5)
         self.assertEqual(self.last_stderr.splitlines(), [entry.installer.INSTALL_HELP])
+        self.assertIn('no packaged install here', value['reason'])
+        self.assertNotIn('FileNotFoundError', value['reason'])
 
     def test_help_line_appears_on_refusals_only_and_keeps_json_stdout_clean(self):
         help_line = 'Stuck? Free 15-min setup help: https://openwiz.dev/help/'
@@ -404,6 +406,33 @@ class Path_(Installer):
         self.assertEqual(self.last_stderr.splitlines(), [help_line])
         code, value = self.run_entry('status', '--root', str(self.root))
         self.assertEqual((code, value['outcome'], self.last_stderr), (1, 'not installed', ''))
+
+    def test_link_and_skills_refuse_uninstalled_roots_without_leaking_file_not_found(self):
+        missing = self.base / 'missing-root'
+        empty = self.base / 'empty-root'
+        empty.mkdir(mode=0o700)
+        for root in (missing, empty):
+            for argv in (('link', '--root', str(root)),
+                         ('link', '--root', str(root), '--yes'),
+                         ('skills', '--root', str(root))):
+                with self.subTest(argv=argv):
+                    code, value = self.run_entry(*argv)
+                    self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                    self.assertIn('no packaged install here', value['reason'])
+                    self.assertNotIn('FileNotFoundError', value['reason'])
+        broken = self.base / 'broken-root'
+        os.symlink(self.base / 'nonexistent-target', broken)
+        for cmd in ('link', 'skills'):
+            with self.subTest(broken=cmd):
+                code, value = self.run_entry(cmd, '--root', str(broken))
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn('symlink or non-directory ancestor', value['reason'])
+        public_root = self.base / 'public-root'
+        public_root.mkdir(mode=0o755)
+        public_root.chmod(0o755)
+        code, value = self.run_entry('link', '--root', str(public_root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('path must be private', value['reason'])
 
 
 class EarlyChannel(Installer):

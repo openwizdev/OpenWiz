@@ -61,7 +61,7 @@ must reach its staging step before the tamper proof can exercise it.
 Set `marketplace_checkout` to a local checkout of the registry at the revision
 above with its lockfile dependencies prepared. Run from the OpenWiz root.
 
-```sh
+```sh no-run: needs Node and both repository checkouts
 node docs/evidence/4158/test_plugin_pins.mjs "$marketplace_checkout"
 ```
 

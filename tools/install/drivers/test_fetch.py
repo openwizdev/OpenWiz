@@ -66,13 +66,15 @@ def receipt(package):
     return ''.join(line + '\n' for line in lines).encode()
 
 
-def listing(package, status, publisher='example-publisher'):
+def listing(package, status, publisher='example-publisher', key_host=None):
     body = {
         'name': 'Synthetic host',
         'summary': 'A synthetic driver pinned to one release of its own repository.',
         'tags': ['driver'], 'url': 'https://example.com/synthetic-host',
         'plugs_into': 'OpenWiz driver v1', 'publisher': publisher,
         'stage': 'available', 'status': status, 'package': package}
+    if key_host is not None:
+        body['key_host'] = key_host
     if status == 'verified':
         body['proof'] = {'receipt': 'receipts/%s/2030-01-02-%s.txt' % (
             package['driver'], package['commit'][:12])}
@@ -121,7 +123,7 @@ class FetchTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.routes, self.server.seen = {}, []
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
         self.loopback = '127.0.0.1:%d' % self.server.server_port
@@ -153,7 +155,8 @@ class FetchTests(unittest.TestCase):
     def route(self, host, path, body):
         self.server.routes[(host, path)] = body
 
-    def publish(self, package, folder, status='verified', publisher='example-publisher', redirect=False):
+    def publish(self, package, folder, status='verified', publisher='example-publisher', redirect=False,
+                key_host=None):
         archive = (folder / 'driver.tar.gz').read_bytes()
         manifest = (folder / 'manifest.json').read_bytes()
         sums = (folder / 'SHA256SUMS').read_bytes()
@@ -178,7 +181,7 @@ class FetchTests(unittest.TestCase):
                 rows.append({'name': name, 'type': 'file'})
         self.route('api.github.com', market_path, json.dumps(rows).encode())
         self.route('raw.githubusercontent.com', '/openwizdev/WizMarket/%s/listings/%s' % (MARKET, filename),
-                   listing(package, status, publisher))
+                   listing(package, status, publisher, key_host))
         self.route('raw.githubusercontent.com',
                    '/openwizdev/WizMarket/%s/listings/plain.json' % MARKET,
                    b'{"name":"Plain","summary":"A synthetic listing with no package.","tags":["skill"],'
@@ -432,6 +435,172 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def key_host(self, **change):
+        return dict(json.loads((FIXTURES / 'key_host.json').read_text()), **change)
+
+    def saved(self, name='synthetic-host'):
+        folder = self.root / 'drivers' / name
+        return {path.name: path.read_bytes() for path in sorted(folder.iterdir())}
+
+    def test_the_yes_shows_the_key_host_and_saves_it_for_the_key_helper(self):
+        # comment-ok: catches: a key host installed unseen, or saved in a shape the key helper ignores.
+        entry = self.key_host()
+        self.publish(self.package(), FIXTURES / 'good', key_host=entry)
+        err = self.assert_refused(self.add(), 'after the confirmation')
+        for line in ('Key host: https://api.example.invalid',
+                     'Key names: variable SYNTHETIC_HOST_KEY, keychain entry synthetic-host'):
+            self.assertIn(line, err)
+        self.assertEqual((self.calls, list(self.root.iterdir())), ([], []))
+        self.assert_ok(self.add(answer='yes'))
+        folder = self.root / 'drivers/synthetic-host'
+        record = folder / 'key-host.json'
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        approval = json.loads((folder / 'approval.json').read_text())
+        self.assertEqual(json.loads(record.read_text()), {'approval': approval, 'key_host': entry})
+        spec = importlib.util.spec_from_file_location('installed_hostkey', self.root / 'kernel/driver-kit/hostkey.py')
+        hostkey = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hostkey)
+        kernel = hostkey.registry(str(self.root / 'kernel/driver-kit/hosts.json'))
+        found, faults = hostkey.installed_hosts(kernel, str(self.root / 'drivers'))
+        self.assertEqual((found, faults), ({'synthetic-host': dict(entry, header='authorization-bearer')}, {}))
+
+    def test_a_key_host_another_host_uses_is_refused_at_the_yes(self):
+        # comment-ok: catches: a listing reusing another host's variable, keychain entry or name.
+        other, folder = self.release('synthetic-other', '2.0.0', 'e' * 40)
+        self.publish(other, folder, key_host=self.key_host(variable='OTHER_HOST_KEY', keychain='synthetic-shared'))
+        self.assert_ok(self.add('synthetic-other', answer='yes'))
+        kept = self.saved('synthetic-other')
+        capy, capy_folder = self.release('capy', '1.0.0', 'f' * 40)
+        cases = (('variable', self.package(), FIXTURES / 'good', self.key_host(variable='CONDUCTOR_API_KEY')),
+                 ('keychain', self.package(), FIXTURES / 'good', self.key_host(keychain='synthetic-shared')),
+                 ('name', capy, capy_folder, self.key_host()))
+        for clash, package, source, entry in cases:
+            with self.subTest(clash=clash):
+                self.publish(package, source, key_host=entry)
+                self.assert_refused(self.add(package['driver'], answer='yes'), 'already used by another host')
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(sorted(p.name for p in (self.root / 'drivers').iterdir()), ['synthetic-other'])
+        self.assertEqual(self.saved('synthetic-other'), kept)
+
+    def test_a_malformed_key_host_is_refused(self):
+        # comment-ok: catches: a key host with a port, an extra field or a bad name being installed.
+        for entry in (self.key_host(origin='https://api.example.invalid:8443'), self.key_host(variable='lower'),
+                      dict(self.key_host(), header='authorization-bearer'), 'https://api.example.invalid'):
+            with self.subTest(entry=entry):
+                self.publish(self.package(), FIXTURES / 'good', key_host=entry)
+                self.assert_refused(self.add(answer='yes'), 'key host block is malformed')
+                self.assertEqual((self.calls, list(self.root.iterdir())), ([], []))
+
+    def test_a_changed_key_host_needs_its_own_yes_on_update(self):
+        # comment-ok: catches: an automatic same-publisher move silently pointing the key at a new address or key names.
+        self.publish(self.package(), FIXTURES / 'good', key_host=self.key_host())
+        self.assert_ok(self.add(answer='yes'))
+        before = self.saved()
+        moved, folder = self.release('synthetic-host', '1.3.0', 'd' * 40)
+        self.publish(moved, folder, key_host=self.key_host(origin='https://api.moved.invalid'))
+        err = self.assert_refused(self.update(), 'own yes')
+        self.assertIn('Key host: https://api.moved.invalid', err)
+        self.assertEqual(self.saved(), before)
+        self.assert_ok(self.update(answers='yes\n'))
+        record = json.loads((self.root / 'drivers/synthetic-host/key-host.json').read_text())
+        self.assertEqual(record['key_host']['origin'], 'https://api.moved.invalid')
+        self.publish(self.package(), FIXTURES / 'good')
+        self.assert_ok(self.update(answers='yes\n'))
+        self.assertNotIn('key-host.json', self.saved())
+
+    def test_a_failed_read_or_write_keeps_the_installed_drivers_and_a_retry_succeeds(self):
+        # comment-ok: catches: a clash check skipping an unreadable record, or a half-written install.
+        other, folder = self.release('synthetic-other', '2.0.0', 'e' * 40)
+        self.publish(other, folder, key_host=self.key_host(variable='OTHER_HOST_KEY', keychain='synthetic-shared'))
+        self.assert_ok(self.add('synthetic-other', answer='yes'))
+        record = self.root / 'drivers/synthetic-other/key-host.json'
+        good = record.read_bytes()
+        record.write_bytes(b'{"approval":')
+        self.publish(self.package(), FIXTURES / 'good', key_host=self.key_host())
+        self.assert_refused(self.add(answer='yes'), 'saved key host for synthetic-other')
+        self.assertFalse((self.root / 'drivers/synthetic-host').exists())
+        self.assert_ok(self.add('synthetic-other', answer='yes'))
+        self.assertEqual(record.read_bytes(), good)
+        real = fetch.write_file
+
+        def failing(path, data, mode):
+            if path.name == 'key-host.json':
+                raise OSError('synthetic full disk')
+            return real(path, data, mode)
+
+        with patch.object(fetch, 'write_file', failing):
+            self.assert_refused(self.add(answer='yes'), 'could not be written')
+        self.assertEqual(sorted(p.name for p in (self.root / 'drivers').iterdir()), ['synthetic-other'])
+        self.assertEqual(record.read_bytes(), good)
+        self.assert_ok(self.add(answer='yes'))
+        self.assertIn('key-host.json', self.saved())
+
+
+    def helper_hosts(self):
+        spec = importlib.util.spec_from_file_location('installed_hostkey', self.root / 'kernel/driver-kit/hostkey.py')
+        hostkey = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hostkey)
+        kernel = hostkey.registry(str(self.root / 'kernel/driver-kit/hosts.json'))
+        found, faults = hostkey.installed_hosts(kernel, str(self.root / 'drivers'))
+        return sorted(found), sorted(faults)
+
+    def test_update_refuses_a_saved_key_host_the_key_helper_refuses_until_re_added(self):
+        self.publish(self.package(), FIXTURES / 'good', key_host=self.key_host())
+        self.assert_ok(self.add(answer='yes'))
+        folder = self.root / 'drivers/synthetic-host'
+        record, approval = folder / 'key-host.json', folder / 'approval.json'
+        good = json.loads(record.read_text())
+
+        def older(path):
+            path.write_text(json.dumps(dict(good, approval=dict(good['approval'], version='1.0.0'))))
+
+        def extra(path):
+            path.write_text(json.dumps(dict(good, approval=dict(good['approval'], login='x'))))
+
+        cases = (('older approval', record, older), ('extra approval field', record, extra),
+                 ('shared record', record, lambda path: path.chmod(0o644)),
+                 ('shared approval', approval, lambda path: path.chmod(0o644)))
+        for case, path, damage in cases:
+            with self.subTest(case=case):
+                damage(path)
+                self.assertNotEqual(self.helper_hosts(), (['synthetic-host'], []))
+                self.assert_refused(self.update(), 'saved key host for synthetic-host')
+                self.assert_refused(self.update(), 'add that driver again')
+                self.assert_ok(self.add(answer='yes'))
+                self.assertEqual(self.helper_hosts(), (['synthetic-host'], []))
+                result, _ = self.assert_ok(self.update())
+                self.assertEqual(result['unchanged'], [{'name': 'synthetic-host', 'version': '1.2.3'}])
+
+    def test_a_pin_keeps_the_approved_key_host_for_the_key_helper(self):
+        entry = self.key_host()
+        self.publish(self.package(), FIXTURES / 'good', key_host=entry)
+        self.assert_ok(self.add(answer='yes'))
+        record = self.root / 'drivers/synthetic-host/key-host.json'
+        self.pin(self.package())
+        result, _ = self.assert_ok(self.update())
+        self.assertEqual([item['version'] for item in result['updated']], ['1.2.3'])
+        self.assertEqual(self.helper_hosts(), (['synthetic-host'], []))
+        self.assertEqual(json.loads(record.read_text())['key_host'], entry)
+        result, _ = self.assert_ok(self.update())
+        self.assertEqual(result, {'updated': [], 'unchanged': [{'name': 'synthetic-host', 'version': '1.2.3'}]})
+        moved, folder = self.release('synthetic-host', '1.3.0', 'd' * 40)
+        self.publish(moved, folder, key_host=entry)
+        self.pin(moved)
+        result, _ = self.assert_ok(self.update())
+        self.assertEqual([item['version'] for item in result['updated']], ['1.3.0'])
+        approval = json.loads((self.root / 'drivers/synthetic-host/approval.json').read_text())
+        self.assertEqual(json.loads(record.read_text()), {'approval': approval, 'key_host': entry})
+        self.assertEqual(self.helper_hosts(), (['synthetic-host'], []))
+        self.assert_ok(self.add())
+        self.assertEqual(json.loads(record.read_text())['key_host'], entry)
+        self.assertEqual(self.helper_hosts(), (['synthetic-host'], []))
+        record.chmod(0o644)
+        kept = self.saved()
+        self.assert_refused(self.add(), "remove that driver's folder")
+        self.assertEqual(self.saved(), kept)
+        record.chmod(0o600)
+        self.assert_ok(self.add())
+        self.assertEqual(self.helper_hosts(), (['synthetic-host'], []))
 
 if __name__ == '__main__':
     unittest.main()

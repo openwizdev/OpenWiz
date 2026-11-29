@@ -264,7 +264,7 @@ class AppBoundaries(unittest.TestCase):
         self.server = HTTPServer(('127.0.0.1', 0), GitHub)
         self.server.seen = []
         self.server.app = None
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.outputs = ''
         prepare = ['prepare', '--repository', REPO, '--project', 'prj_synthetic', '--operator', 'synthetic-owner',
                    '--service-issue', '7', '--answer-thread', 'thr_synthetic_answer', '--harness', 'claude-code',

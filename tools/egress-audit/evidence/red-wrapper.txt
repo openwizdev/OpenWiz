@@ -1,0 +1,37 @@
+FF
+======================================================================
+FAIL: test_nested_git_wrapper_refuses_unlisted_network_calls (__main__.Audit.test_nested_git_wrapper_refuses_unlisted_network_calls)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tools/egress-audit/test_audit.py", line 104, in test_nested_git_wrapper_refuses_unlisted_network_calls
+    self.assertEqual([(s.line, s.call) for s in sites], [
+AssertionError: Lists differ: [] != [(6, 'git ls-remote'), (7, 'git fetch'), (8, 'git push')]
+
+Second list contains 3 additional elements.
+First extra element 0:
+(6, 'git ls-remote')
+
+- []
++ [(6, 'git ls-remote'), (7, 'git fetch'), (8, 'git push')]
+
+======================================================================
+FAIL: test_gh_wrapper_resolves_in_its_defining_scope (__main__.Audit.test_gh_wrapper_resolves_in_its_defining_scope)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tools/egress-audit/test_audit.py", line 127, in test_gh_wrapper_resolves_in_its_defining_scope
+    self.assertEqual(sites, [(5, "gh api")])
+AssertionError: Lists differ: [] != [(5, 'gh api')]
+
+Second list contains 1 additional elements.
+First extra element 0:
+(5, 'gh api')
+
+- []
++ [(5, 'gh api')]
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.008s
+
+FAILED (failures=2)
+
+Exit status: 1
