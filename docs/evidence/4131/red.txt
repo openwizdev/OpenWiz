@@ -1,0 +1,18 @@
+$ python3 -I docs/evidence/4131/test_acceptance_matrix.py
+AssertionError: Items in the first set but not the second:
+'Sustained low frame rate'
+'Inspect'
+'WebGL loss'
+'Public controls'
+'Public unavailable'
+'Reduced motion'
+'WizBar'
+'Public data boundary'
+'Missing owner source'
+'Prioritize'
+'T3 Connect phone'
+'Public four counters'
+'Keyboard traversal'
+'T3 Code desktop' : required room cases are missing
+
+FAILED (failures=1)

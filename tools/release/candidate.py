@@ -40,6 +40,7 @@ immutable release with its complete assets, from a commit already on public
 byte back. An interrupted write is never repeated.
 """
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'install'))
 from check import Refused, command, git_env, refuse_ranges, require, sha, unique
 import entry
@@ -908,6 +909,12 @@ def verify_products(record, inputs, ctx):
                         or sorted(name for _, name in selection) != sorted(a['path'] for a in runtime)
                         or any(name != 'runtime/' + repo for repo, name in selection
                                if repo.startswith(RELEASED) or name.startswith(tuple('runtime/' + r for r in RELEASED)))):
+                    return ['unverified']
+                import build_products
+                names = dict(build_products.RUNTIME_NAMES)
+                by_name = {name: repo for repo, name in names.items()}
+                if any(names.get(repo, 'runtime/' + repo) != name or by_name.get(name, repo) != repo
+                       for repo, name in selection):
                     return ['unverified']
                 if 'install' not in installed:
                     installed['install'] = rl4.install_locked(ctx['work'], source, tempfile.mkdtemp(dir=scratch))

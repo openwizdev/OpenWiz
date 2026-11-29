@@ -1,0 +1,23 @@
+FAIL: test_named_http_connection_reports_each_request (__main__.Audit.test_named_http_connection_reports_each_request)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+    self.assertEqual(sites, [
+AssertionError: Lists differ: [(2, [25 chars]ion')] != [(2, [25 chars]ion'), (3, 'http.client.HTTPSConnection.reques[43 chars]st')]
+
+Second list contains 2 additional elements.
+First extra element 1:
+(3, 'http.client.HTTPSConnection.request')
+
+- [(2, 'http.client.HTTPSConnection')]
+?                                    ^
+
++ [(2, 'http.client.HTTPSConnection'),
+?                                    ^
+
++  (3, 'http.client.HTTPSConnection.request'),
++  (4, 'http.client.HTTPSConnection.request')]
+
+----------------------------------------------------------------------
+Ran 1 test in 0.004s
+
+FAILED (failures=1)

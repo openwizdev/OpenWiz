@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import base64
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -20,6 +23,12 @@ spec = importlib.util.spec_from_file_location('setup_onboard_check',
                                               ROOT / 'tools/install/tests/setup-onboard-contract/check.py')
 contract = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(contract)
+_init_spec = importlib.util.spec_from_file_location('openwiz_init', INIT)
+init_mod = importlib.util.module_from_spec(_init_spec)
+_init_spec.loader.exec_module(init_mod)
+_gh_spec = importlib.util.spec_from_file_location('openwiz_init_fake_gh', HERE / 'fake_gh.py')
+fake_gh_mod = importlib.util.module_from_spec(_gh_spec)
+_gh_spec.loader.exec_module(fake_gh_mod)
 
 CODE = 'synthetic-owner/synthetic-app'
 COMPANION = 'synthetic-owner/synthetic-app-brain'
@@ -76,11 +85,57 @@ class Init(unittest.TestCase):
         change(world)
         self.world_file.write_text(json.dumps(world))
 
-    def init(self, *args, expect=0, repository=CODE):
+    def _in_process_init(self, argv, env):
+        gh_bin = str(self.bin / 'gh')
+        real_run = subprocess.run
+
+        def dispatch(cmd, *a, **kw):
+            if cmd and cmd[0] == gh_bin:
+                if not os.path.isfile(gh_bin):
+                    raise FileNotFoundError(gh_bin)
+                raw_in = kw.get('input')
+                text_in = '' if raw_in is None else (raw_in.decode('utf-8') if isinstance(raw_in, bytes) else raw_in)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                fake_gh_mod.WORLD = str(self.world_file)
+                fake_gh_mod.INCLUDE = True
+                old_stdin = sys.stdin
+                sys.stdin = io.StringIO(text_in)
+                try:
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = fake_gh_mod.main(list(cmd[1:]))
+                finally:
+                    sys.stdin = old_stdin
+                return subprocess.CompletedProcess(cmd, rc, out_buf.getvalue().encode('utf-8'),
+                                                   err_buf.getvalue().encode('utf-8'))
+            return real_run(cmd, *a, **kw)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(init_mod.subprocess, 'run', side_effect=dispatch), \
+                contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                document, code = init_mod.main(list(argv)), 0
+            except init_mod.Exit as done:
+                document, code = done.document, done.code
+            except init_mod.store.Refused:
+                document, code = init_mod.error(10, 'store_unavailable',
+                                                'The private setup state is unusable.').document, 10
+            except (OSError, ValueError):
+                document, code = init_mod.error(
+                    1, 'read_failed', 'Init could not complete safely; nothing more was written.').document, 1
+        return subprocess.CompletedProcess(
+            [sys.executable, '-I', str(INIT), *argv], code,
+            json.dumps(document, sort_keys=True) + '\n', err_buf.getvalue())
+
+    def init(self, *args, expect=0, repository=CODE, via_subprocess=False):
         env = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.base / 'home'),
                'OPENWIZ_STATE_DIR': str(self.state), 'FAKE_GH_WORLD': str(self.world_file)}
-        result = subprocess.run([sys.executable, '-I', str(INIT), '--repository', repository, '--json', *args],
-                                env=env, capture_output=True, text=True, timeout=60)
+        argv = ['--repository', repository, '--json', *args]
+        if via_subprocess:
+            result = subprocess.run([sys.executable, '-I', str(INIT), *argv],
+                                    env=env, capture_output=True, text=True, timeout=60)
+        else:
+            result = self._in_process_init(argv, env)
         self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
         self.assertEqual(result.stderr, '')
         document = json.loads(result.stdout)
@@ -93,8 +148,8 @@ class Init(unittest.TestCase):
     def writes(self):
         return [call for call in self.read()['log'] if call[0] != 'GET']
 
-    def apply(self, preview, expect=0):
-        return self.init('--yes', '--operation', preview['operation_id'], expect=expect)
+    def apply(self, preview, expect=0, via_subprocess=False):
+        return self.init('--yes', '--operation', preview['operation_id'], expect=expect, via_subprocess=via_subprocess)
 
     def files(self, name, branch='openwiz/brain'):
         return self.read()['repos'][name.lower()]['branches'].get(branch, {})
@@ -103,11 +158,11 @@ class Init(unittest.TestCase):
         return json.loads((self.state / 'setup/state.json').read_text())
 
     def test_private_code_keeps_the_brain_in_repository_through_one_visible_proposal(self):
-        preview = self.init()
+        preview = self.init(via_subprocess=True)
         self.assertEqual((preview['outcome'], preview['brain']['location']), ('proposed', 'in_repository'))
         self.assertEqual(self.writes(), [], 'a preview writes nothing on GitHub')
         self.assertIn(CODE, preview['report_line'])
-        applied = self.apply(preview)
+        applied = self.apply(preview, via_subprocess=True)
         self.assertEqual(applied['outcome'], 'applied')
         self.assertEqual([e['kind'] for e in applied['effects']], ['create_label', 'open_pull_request'])
         self.assertEqual(applied['pull_requests'], [{'repository': CODE, 'number': 1, 'visible': True,

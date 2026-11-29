@@ -18,7 +18,7 @@ Run as the owner of the OpenWiz state directory (by default
 `~/.local/state/openwiz`), and pass its absolute path with `--state-dir` in every
 example below.
 
-```sh
+```sh no-run: needs the installed CLI and an approved GitHub App connection
 # 1. Preview: records the proposed connect_app operation and prints its effects and id.
 python3 tools/github-app/setup.py --state-dir "$HOME/.local/state/openwiz" --repo OWNER/NAME
 # 2. Confirm exactly that proposal.
@@ -35,7 +35,7 @@ python3 tools/github-app/setup.py --state-dir "$HOME/.local/state/openwiz" --rep
 3. GitHub returns to the local `/installed` page. Setup asks GitHub to confirm the
    installation belongs to this App and the selected repository's owner, then records the
    App and installation ids (never a token) in `<state>/setup/state.json`.
-4. Run the setup check (`tools/install/setup/setup.py check`); the setup page shows the
+4. Run the setup check (`tools/install/setup/setup.py check`); it prints the
    result. Registration and an installation alone never mark the App ready.
 
 The App's setup URL is this loopback port, so keep the same `--port` when reconnecting.
@@ -94,12 +94,8 @@ and the pinned runtime by itself. No source checkout is needed.
 ## The setup check
 
 `python3 tools/install/setup/setup.py check --state-dir STATE` checks each connection
-independently and records one result code per component for the setup page:
-CloudRoom (a live read through the installed `openwiz`; an inventory read alone never verifies
-it, so even a complete read stays unknown until a current login source exists, and a partial
-read is unknown too), the chosen harness, model and effort (`openwiz models`: a catalogue that may be
-CloudRoom's saved copy, so a listed harness stays unknown and an unlisted one is refused; no
-check here proves a harness login yet), your agents' own GitHub login (`gh`: a person's account
+independently and records one result code per component:
+CloudRoom (`cloudroom_not_needed` when `--host` is not `cloud`; otherwise `runtime/cloudroom/cloudroom.py status` when installed beside `setup.py`, which verifies sign-in as `cloudroom_login_verified`, falling back to `openwiz ls --json --limit 1` when `cloudroom.py` is absent), the chosen harness, model and effort (`openwiz models --json` for CloudRoom, or `claude`/`codex` on `PATH` plus `openwiz models --json --host <host>` for another host: a listed harness proves only that it is offered, and no check here proves a harness login yet), your agents' own GitHub login (`gh`: a person's account
 with push access), the App, and the project. For the App it signs a short JWT with the saved
 key, finds this App's installation for the selected repository's owner (capturing its id),
 requires it to be active, on selected repositories only and with exactly the service
@@ -112,8 +108,9 @@ check saves a result for each component, failures included, so a broken connecti
 earlier positive evidence. Each check takes a generation when it starts; one that finishes
 after a later-started check has saved exits 7 and saves nothing. Project settings come
 from `setup.py prepare` (preview, then `--yes --operation`): an explicit operator, an
-open service record issue, the orchestrator thread in the selected CloudRoom project,
-the repository's filled-in `docs/agents/fleet.md` from the setup skill (a harness, model and
+open service record issue, `--host` (default `cloud`; with `cloud`, the orchestrator thread
+in the selected CloudRoom project, and with any other host `--project` and `--answer-thread`
+omitted), the repository's filled-in `docs/agents/fleet.md` from the setup skill (a harness, model and
 effort for the builder and a reviewer, at least one test command and CI check, a merge rule,
 every builder table present (small-ticket builders included) filled in, a merge rule as a filled
 table row or the template's `None yet: every merge waits for the user.` line, a `Source:` line in
@@ -142,7 +139,7 @@ does not extend the token’s lifetime. No automatic retry is made.
 
 After Jake authorizes the live check, on the PC:
 
-```sh
+```sh no-run: needs a signed-in GitHub session and an installation ID
 # Supply the installation ID from GitHub. Do not enable shell tracing.
 (
     APP_TOKEN="$(python3 tools/github-app/mint-token.py \
@@ -163,12 +160,10 @@ App-counted live reads and contribution credit remain unverified until that chec
 
 ## The token service (GA2)
 
-**This replaces the Cloudroom-secret route below.** Under spec #1837 and
+**This replaces the legacy Cloudroom-secret route.** Under spec #1837 and
 [`token-service.v1`](../contracts/token-service.v1.md), the App's key stays on the
-owner's machine, cloud threads included. Don't follow "Agent tokens (G2)"'s
-`--from-secret` route or its rollout step 2. Put the key in no Cloudroom secret,
-secret store, sandbox or prompt. That section stays only as the record of the
-legacy flow.
+owner's machine, cloud threads included. Don't follow the legacy `--from-secret`
+route. Put the key in no Cloudroom secret, secret store, sandbox or prompt.
 
 The token service mints agents' one-hour `openwiz[bot]` installation tokens on the
 owner's machine, beside the key. It listens on no port. An agent runs it per token:
@@ -180,7 +175,7 @@ public key in the request, so a kept copy of the output holds no usable token.
 Run these commands **as the owner, on the machine that holds the App's state**. Pass the
 same `--state-dir` as setup (by default `~/.local/state/openwiz`):
 
-```sh
+```sh no-run: needs a configured local token service
 # Start: agents may now mint. A fresh install is stopped.
 python3 -I tools/github-app/token-service.py start --state-dir "$HOME/.local/state/openwiz"
 # The factory's App (installations on more than its owner's account): start it with the setting.
@@ -224,6 +219,43 @@ python3 -I tools/github-app/token-service.py stop --state-dir "$HOME/.local/stat
 - **Tests.** `python3 -I tools/github-app/test_token_service.py` runs every
   `contracts/fixtures/token-service/requests.json` case and the guards above against
   a fake GitHub with a throwaway key.
+
+## The Actions token-service route
+
+An agent can also reach the token service through a `main`-only GitHub Actions
+workflow in the owner's private repository (`OPENWIZ_TOKEN_SERVICE_ROUTE=actions`
+and `OPENWIZ_TOKEN_SERVICE_REPOSITORY=<owner/name>`), using the workflow template
+at `tools/github-app/mint-workflow.yml` and the same sealed-answer contract
+([`token-service.v1`](../contracts/token-service.v1.md)). Only `main`'s workflow
+code may ever read the App's private key: a branch-triggered or non-`main`
+workflow must never read it.
+
+Owner setup steps:
+
+1. **Create the `token-service` environment** in the private repository with
+   deployment branches restricted to `main` only. Add environment variables
+   `OPENWIZ_GITHUB_APP_ID` (the numeric App ID) and, for the factory App,
+   `OPENWIZ_GITHUB_APP_MODE=factory`.
+2. **Make a fresh App key into its secret**, through GitHub's own form: generate
+   a new private key in the App's settings, base64-encode the PEM, and save it
+   as the `token-service` environment secret `OPENWIZ_GITHUB_APP_KEY` (never a
+   repository secret).
+3. **Protect `main` with a ruleset** so only the owner can change it (no branch
+   bypass or agent push to `main`).
+4. **Copy the template** (`tools/github-app/mint-workflow.yml`) into the private
+   repository's `.github/workflows/mint-workflow.yml` on `main`, keeping its
+   pinned `openwizdev/OpenWiz` commit SHA and pinned action SHAs.
+5. **Delete the old key** in the App's settings once the new route is verified.
+
+With `OPENWIZ_TOKEN_SERVICE_ROUTE=actions` and
+`OPENWIZ_TOKEN_SERVICE_REPOSITORY=<owner/name>`, `agent-token.py` dispatches the
+workflow on `main` with the request (and one-time `answer_key`) plus a fresh
+random `nonce`, waits up to 120 seconds (backing off on 403 or 429), downloads
+and immediately deletes the 1-day artifact named by `nonce`, and opens and checks
+the sealed answer in memory. Any failure falls back to the owner's account with
+the standard-error note. Offline proofs run with
+`python3 -I tools/github-app/test_mint_workflow.py` and
+`python3 -I tools/github-app/test_agent_token.py`.
 
 ## Pairing App selection
 
@@ -277,8 +309,9 @@ symlink. It holds exactly one of:
 (GA2)](#the-token-service-ga2) instead.** Put the App's key in no Cloudroom secret,
 secret store, sandbox or prompt, and don't follow the earlier `--from-secret` route.
 
-Agents read and write GitHub as the App (`<app slug>[bot]`), not as the person's
-login, so their API use comes out of the App's own allowance and their comments,
+Today the App identity is off for everyone (#2394): every agent acts as the person's
+login and never runs `agent-token.py`. Once it is on, agents read and write GitHub as
+the App (`<app slug>[bot]`), not as the person's login, so their API use comes out of the App's own allowance and their comments,
 reviews and pull requests are signed by the App. Since spec #1837 (GI6, option B),
 they get their tokens from the owner's **token service**, under [the token-service
 contract](../contracts/token-service.v1.md). This replaces the earlier route that
@@ -300,8 +333,8 @@ put the App's key in a Cloudroom secret for cloud threads.
   service is configured but gives no usable token, the agent uses the owner's login
   and says so in one standard-error line.
 - **The owner's own tools stay.** `refresh-token.py` and `mint-token.py` still mint on
-  the owner's machine from its key file. Their `--from-secret` route is not how agents
-  get tokens.
+  the owner's machine from its key file. `refresh-token.py`'s `--from-secret` route is
+  not how agents get tokens.
 - **Commits stay the person's.** Commits keep their author and committer (the
   person's GitHub noreply address); only the push and the GitHub records are the App's.
 
@@ -332,7 +365,7 @@ token-service contract](../contracts/token-service.v1.md), never through the leg
 Cloudroom-secret route. The App's key stays on the owner's
 machine: the helper never asks for, reads or holds it.
 
-```sh
+```sh no-run: needs the token-service script and a configured local service
 # The request: who asks (a synthetic label), which repositories, and --read for read levels.
 REQ="--requester builder-123 --repository OWNER/NAME"
 # Once, at the agent's start: get the first token.
@@ -438,7 +471,7 @@ python3 -I tools/github-app/agent-token.py run $REQ -- git push origin HEAD
 **An agent's token.** Revoke a token the helper holds with the same request, never with gh
 and never by deleting its folder:
 
-```sh
+```sh no-run: needs the agent-token script and an active local token
 python3 -I tools/github-app/agent-token.py revoke $REQ
 ```
 
@@ -488,9 +521,49 @@ Delete its private key in GitHub's App settings if rotating it. Remove the local
 not revoke already minted tokens. Then remove `<state>/tokens/`, the refresh
 helper's cache.
 
+## PR opener (stopgap)
+
+Until the owner's token service is live, `.github/workflows/pr-opener.yml` opens
+a pull request against `main` as `openwiz[bot]` from `main`'s own workflow file.
+Only `main`'s copy of the workflow may ever read the App's key: the workflow
+triggers on `workflow_dispatch` only, its `open-pr` job runs in the
+`app-pr-opener` environment, refuses any ref other than `refs/heads/main`, and
+never checks out or executes code from the requested branch.
+
+### Owner setup
+
+Perform these steps on your own GitHub login in **Settings → Environments**:
+
+1. Create an environment named `app-pr-opener`.
+2. Under **Deployment branches and tags**, choose **Selected branches and tags**
+   and add a branch rule for `main` only.
+3. Add `OPENWIZ_GITHUB_APP_KEY` (the App's PEM private key, base64-encoded on
+   one line) as an **environment secret** in `app-pr-opener`. Never store it as
+   a repository secret.
+4. Add `OPENWIZ_GITHUB_APP_ID` (the App's public numeric ID) as an **environment
+   variable** in `app-pr-opener`.
+
+### Usage
+
+Agents dispatch the workflow against `main`, passing untrusted inputs as JSON on
+stdin with `--json` (`head` must match `room/**` and already exist):
+
+```sh no-run: needs GitHub Actions write access to dispatch a live workflow
+gh workflow run pr-opener.yml --ref main --json <<'EOF'
+{"head":"room/example-branch","title":"#1234: example title","body":"Closes #1234\n","draft":"false"}
+EOF
+```
+
+`tools/github-app/pr-opener.py` signs the App JWT with `/usr/bin/openssl` over a
+pipe descriptor, mints an installation token scoped to this one repository with
+`pull_requests: write`, `contents: read` and `metadata: read`, verifies GitHub
+granted that exact scope, leaves any existing open pull request for `head`
+alone, records only the pull request number in the job summary, and revokes the
+token (`DELETE /installation/token`) before exit on both success and failure.
+
 ## Fixture proof
 
-```sh
+```sh no-run: needs the GitHub App tests in an OpenWiz checkout
 python3 tools/github-app/test.py
 ```
 
@@ -500,7 +573,7 @@ an HTTP endpoint on `127.0.0.1`, never GitHub or CloudRoom. (The setup page's br
 proofs went with the web view in #1264.) `--api-base` exists for
 this seam: only the fixed production API or explicit HTTP `127.0.0.1:PORT` is
 accepted, and redirects are refused. Never use real keys with the test endpoint.
-The `rust` CI job runs these fixtures in its "The skills' tests" step
+The `release` CI job (part 2) runs these fixtures in its "The GitHub App" step
 (`.github/workflows/ci.yml`).
 
 Sources (GitHub documentation, read 2026-11-01):

@@ -1,0 +1,6 @@
+cargo test --locked -p openwiz-tests --test cli-agent settings_set
+The successful set expected exit 0 and received 2.
+The fixture and catalogue refusals expected exit 5 and received 2.
+The two concurrent writers received usage errors.
+The help catalogue had no settings set row.
+test result: FAILED. 0 passed; 5 failed.

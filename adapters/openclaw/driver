@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-import ctypes, fcntl, json, os, re, secrets, select, shutil, signal, subprocess, sys, time
+import ctypes, fcntl, json, os, re, secrets, select, shutil, signal, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get('OPENWIZ_OPENCLAW_STATE') or os.path.expanduser('~/.local/state/openwiz-openclaw')
-VERSION = {'driver': 'openclaw', 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop']}
+VERSION = {'driver': 'openclaw', 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop', 'effort']}
 START = {'repository': r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', 'ticket': None,
          'skill': r'(?=.{1,60}$)[a-z0-9]+(-[a-z0-9]+)*', 'harness': r'[a-z0-9][a-z0-9._-]{0,59}',
          'model': r'(?=.{1,100}$)[A-Za-z0-9][A-Za-z0-9 ._:@+-]*(/[A-Za-z0-9][A-Za-z0-9 ._:@+-]*)*'}
+START_OPTIONAL = {'effort': r'[a-z][a-z0-9-]{0,19}'}
+CANT = ("this host can't set effort: remove the effort for this harness in your Models table or Roster to run it at "
+        "the host's default")
 RUN = {'run': r'run-[0-9a-f]{12}'}
 GRACE = 10
 AGENTS = {'claude': 'npx -y --package=@agentclientprotocol/claude-agent-acp@^0.95.0 -- claude-agent-acp',
           'codex': 'npx -y --package=@agentclientprotocol/codex-acp@^1.1.5 -- codex-acp',
           'droid': 'droid exec --output-format acp', 'opencode': 'npx -y --package=opencode-ai -- opencode acp'}
+EFFORT = {'claude': 'effort', 'codex': 'reasoning_effort'}
 POLICY = json.dumps({'autoApprove': ['read', 'search', 'edit', 'move', 'execute', 'think', 'fetch'],
                      'autoDeny': ['delete', 'switch_mode'], 'defaultAction': 'deny'}, separators=(',', ':'))
 TTL = 60
@@ -32,14 +36,18 @@ def unique(pairs):
     return dict(pairs)
 
 
-def read(fields):
+def read(fields, optional=None):
+    optional = optional or {}
     try:
         req = json.loads(sys.stdin.read(), object_pairs_hook=unique)
     except ValueError:
         raise Refused('the input is not JSON', 'send one JSON object on stdin, as `driver schema` shows')
-    if not isinstance(req, dict) or set(req) != set(fields):
-        raise Refused('the input needs exactly ' + ', '.join(fields), 'send only those fields; never a login')
-    for key, pattern in fields.items():
+    if not isinstance(req, dict) or not set(fields) <= set(req) <= set(fields) | set(optional):
+        raise Refused('the input needs exactly ' + ', '.join(fields) + ''.join(', and optionally ' + k for k in optional),
+                      'send only those fields; never a login')
+    for key, pattern in dict(fields, **optional).items():
+        if key not in req:
+            continue
         v = req[key]
         if not (type(v) is int and v > 0 if pattern is None else isinstance(v, str) and re.fullmatch(pattern, v)):
             raise Refused(key + ' is not valid', 'fix ' + key + ' as `driver schema` shows')
@@ -53,19 +61,135 @@ class Project(Refused):
     pass
 
 
+def escape(text):
+    return ''.join('\\' + c for c in text)
+
+
 def acpx(run, *args, harness):
-    project = os.path.join(STATE, 'work', run, '.acpxrc.json')
+    work = os.path.abspath(os.path.join(STATE, 'work', run))
+    project = os.path.join(work, '.acpxrc.json')
     if os.path.lexists(project):
         raise Project('the run\'s folder holds %s, an acpx project config, so acpx was not run' % project,
                       'delete that file without opening it (the driver never reads it), then try again')
-    home = ''.join('\\' + c for c in os.path.expanduser('~'))
-    return ['acpx', '--cwd', os.path.join(STATE, 'work', run), '--agent',
-            'env HOME=%s %s' % (home, AGENTS[harness])] + list(args)
+    folder = os.path.abspath(os.path.join(STATE, 'acpx', run))
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    launch = os.path.join(folder, '.acpxrc.json')
+    if os.path.lexists(launch):
+        raise Project('the acpx launch folder holds %s, an acpx project config, so acpx was not run' % launch,
+                      'delete that file without opening it (the driver never reads it), then try again')
+    cmd = [os.path.realpath(sys.executable), '-I', os.path.abspath(__file__), '--acp', os.path.expanduser('~'), work,
+           folder, '--']
+    agent = ' '.join(escape(part) for part in cmd + AGENTS[harness].split())
+    return ['acpx', '--cwd', folder, '--agent', agent] + list(args)
+
+
+def rewrite_to_agent(line, work, launch):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return line
+    if not isinstance(msg, dict):
+        return line
+    params = msg.get('params')
+    if msg.get('method') in ('session/new', 'session/load', 'session/resume') and isinstance(params, dict):
+        cwd = params.get('cwd')
+        if isinstance(cwd, str) and os.path.isabs(cwd) and os.path.realpath(cwd) == os.path.realpath(launch):
+            params['cwd'] = work
+            return (json.dumps(msg, separators=(',', ':')) + '\n').encode('utf-8')
+    return line
+
+
+def rewrite_to_client(line, work, launch):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return line, None
+    if not isinstance(msg, dict):
+        return line, None
+    method, params = msg.get('method'), msg.get('params')
+    if not isinstance(params, dict):
+        return line, None
+    if method in ('fs/read_text_file', 'fs/write_text_file') and isinstance(params.get('path'), str):
+        path, real_launch = params['path'], os.path.realpath(launch)
+        real_work = os.path.join(real_launch, 'work')
+        target = os.path.realpath(path) if os.path.isabs(path) else None
+        if target == real_work or (target or '').startswith(real_work + os.sep):
+            params['path'] = target
+            return (json.dumps(msg, separators=(',', ':')) + '\n').encode('utf-8'), None
+        if target is None or target == real_launch or target.startswith(real_launch + os.sep):
+            if 'id' in msg:
+                err = {'jsonrpc': '2.0', 'id': msg['id'],
+                       'error': {'code': -32602, 'message': 'path is outside the work folder'}}
+                return None, (json.dumps(err, separators=(',', ':')) + '\n').encode('utf-8')
+            return None, None
+    elif method == 'terminal/create':
+        cwd = params.get('cwd')
+        if cwd in (None, '') or (isinstance(cwd, str) and
+                                 os.path.realpath(os.path.join(launch, cwd)) == os.path.realpath(launch)):
+            params['cwd'] = work
+            return (json.dumps(msg, separators=(',', ':')) + '\n').encode('utf-8'), None
+    return line, None
+
+
+def relay(home, work, launch, cmd):
+    work, launch = os.path.abspath(work), os.path.abspath(launch)
+    try:
+        child = subprocess.Popen(cmd, cwd=work, env=dict(os.environ, HOME=home),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError:
+        sys.exit(127)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda signum, _: child.send_signal(signum) if child.poll() is None else None)
+    stdin_lock = threading.Lock()
+
+    def send(data):
+        with stdin_lock:
+            if not child.stdin.closed:
+                child.stdin.write(data)
+                child.stdin.flush()
+
+    def to_agent():
+        try:
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    break
+                send(rewrite_to_agent(line, work, launch))
+        except OSError:
+            pass
+        finally:
+            try:
+                with stdin_lock:
+                    child.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=to_agent, daemon=True).start()
+    try:
+        while True:
+            line = child.stdout.readline()
+            if not line:
+                break
+            out, reply = rewrite_to_client(line, work, launch)
+            if reply is not None:
+                send(reply)
+            elif out is not None:
+                sys.stdout.buffer.write(out)
+                sys.stdout.buffer.flush()
+    except OSError:
+        pass
+    rc = child.wait()
+    sys.exit(128 - rc if rc < 0 else rc)
 
 
 def opening(req, run):
     return acpx(run, '--model', req['model'], '--auth-policy', 'fail', '--permission-policy', POLICY,
                 '--non-interactive-permissions', 'deny', harness=req['harness']) + ['sessions', 'new', '--name', run]
+
+
+def setting(req, run):
+    return acpx(run, '--auth-policy', 'fail', '--permission-policy', POLICY, '--non-interactive-permissions', 'deny',
+                harness=req['harness']) + ['set', '-s', run, EFFORT[req['harness']], req['effort']]
 
 
 def command(req, woken, run):
@@ -264,7 +388,10 @@ def answer(cmd):
         with open(os.path.join(HERE, 'schema.json')) as f:
             return json.load(f)
     if cmd == 'start':
-        req, run = read(START), 'run-' + secrets.token_hex(6)
+        req, run = read(START, START_OPTIONAL), 'run-' + secrets.token_hex(6)
+        if 'effort' in req and (req['harness'] not in EFFORT or req['effort'] == 'default'):
+            raise Refused('the driver can\'t set effort %s for harness %s through acpx; nothing was saved or started'
+                          % (req['effort'], req['harness']), CANT)
         if req['harness'] not in AGENTS:
             raise Refused('the harness is not one this driver runs through acpx',
                           'use one of: ' + ', '.join(AGENTS))
@@ -273,7 +400,9 @@ def answer(cmd):
         try:
             saved(run, state)
             os.close(os.open(os.path.join(STATE, run + '.lock'), os.O_WRONLY | os.O_CREAT, 0o600))
-            os.makedirs(os.path.join(STATE, 'work', run), mode=0o700)
+            os.makedirs(os.path.join(STATE, 'acpx', run, 'work'), mode=0o700)
+            os.makedirs(os.path.join(STATE, 'work'), mode=0o700, exist_ok=True)
+            os.symlink(os.path.join('..', 'acpx', run, 'work'), os.path.join(STATE, 'work', run))
         except OSError:
             raise Refused('the driver cannot save runs in its state folder; nothing was started',
                           'make OPENWIZ_OPENCLAW_STATE (or ~/.local/state/openwiz-openclaw) a folder you can write')
@@ -284,6 +413,14 @@ def answer(cmd):
                               % (req['harness'], run, 'unknown' if code is None else code),
                               'check that you are signed in to %s yourself and that acpx runs it by hand'
                               % req['harness'])
+            code = step(setting(req, run), run) if 'effort' in req else 0
+            if code != 0:
+                try:
+                    step(acpx(run, harness=req['harness']) + ['sessions', 'close', run], run)
+                except Project:
+                    pass
+                raise Refused('acpx did not confirm effort %s for harness %s in run %s (exit %s); no prompt was queued'
+                              % (req['effort'], req['harness'], run, 'unknown' if code is None else code), CANT)
             turn = launch(req, run, False)
         except Refused:
             try:
@@ -340,6 +477,8 @@ def answer(cmd):
 def main():
     if len(sys.argv) > 2 and sys.argv[1] == '--turn':
         return supervise(sys.argv[2:])
+    if len(sys.argv) > 6 and sys.argv[1] == '--acp' and sys.argv[5] == '--':
+        return relay(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[6:])
     try:
         out, code = answer(sys.argv[1] if len(sys.argv) == 2 else ''), 0
     except Refused as e:

@@ -3,6 +3,8 @@ use std::io;
 use std::path::Path;
 use std::time::Instant;
 
+use openwiz_core::loops::marker::is_id;
+pub use openwiz_core::loops::marker::{marker, split_marker, split_marker as marker_id};
 use openwiz_core::source::SourceError;
 use serde_json::{Map, Value, json};
 
@@ -157,15 +159,16 @@ pub fn read_loop_folder(dir: &Path, catalog: bool) -> io::Result<FolderRead> {
         if !bytes.ends_with(b".md") || bytes == b"README.md" {
             continue;
         }
+        if !std::fs::metadata(entry.path())?.is_file() {
+            continue;
+        }
         let Some(name) = name.to_str() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a file name is not UTF-8",
             ));
         };
-        if std::fs::metadata(entry.path())?.is_file() {
-            names.push(name.to_owned());
-        }
+        names.push(name.to_owned());
     }
     names.sort_unstable();
     let mut files = Vec::new();
@@ -784,14 +787,6 @@ impl<'a, 'c> Fields<'a, 'c> {
             }
         }
     }
-}
-
-fn is_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=64).contains(&b.len())
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn placeholder(text: &str) -> Option<&str> {
@@ -1433,16 +1428,6 @@ pub fn instant(time: &str) -> Option<(i64, String)> {
         return None;
     }
     Some((seconds, fraction))
-}
-
-pub fn marker(id: &str) -> String {
-    format!("[wizloop:{id}]")
-}
-
-pub fn split_marker(name: &str) -> Option<(&str, &str)> {
-    let open = name.rfind(" [wizloop:")?;
-    let id = name[open + " [wizloop:".len()..].strip_suffix(']')?;
-    is_id(id).then(|| (id, &name[..open]))
 }
 
 pub fn derived_id(name: &str) -> String {
@@ -2289,10 +2274,8 @@ pub fn read_list(
     deadline: Instant,
 ) -> Result<Vec<Map<String, Value>>, SourceError> {
     let out = process::run(source.program(), &Invocation::LoopList, deadline)?;
-    serde_json::from_slice::<openwiz_core::new_thread::read::StrictJson>(&out)
+    let doc = crate::json_once::parse(&out, true)
         .map_err(|_| malformed("not one JSON document with each key once"))?;
-    let doc: Value =
-        serde_json::from_slice(&out).map_err(|_| malformed("not one JSON document"))?;
     let items = doc
         .get("automations")
         .and_then(Value::as_array)
@@ -2313,13 +2296,6 @@ pub fn read_list(
             Ok(object.clone())
         })
         .collect()
-}
-
-pub fn marker_id(name: &str) -> Option<(&str, &str)> {
-    let rest = name.strip_suffix(']')?;
-    let at = rest.rfind(" [wizloop:")?;
-    let id = &rest[at + " [wizloop:".len()..];
-    is_id(id).then_some((id, &name[..at]))
 }
 
 pub fn derive_id(name: &str) -> Option<String> {
@@ -3467,6 +3443,23 @@ mod plan_tests {
         assert!(folder.files[0].1.refusals.is_empty());
         std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xff.md")), "x").unwrap();
         assert!(read_loop_folder(&root, false).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_skips_a_non_utf8_subdirectory_and_errors_on_a_non_utf8_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = scratch("subdir-name");
+        std::fs::write(root.join("a.md"), format!("{WEBHOOK}---\nGo.\n")).unwrap();
+        std::fs::create_dir(root.join(std::ffi::OsStr::from_bytes(b"\xff.md"))).unwrap();
+        let folder = read_loop_folder(&root, false).unwrap();
+        assert_eq!(folder.files.len(), 1);
+        assert_eq!(folder.files[0].0, "a.md");
+        assert!(folder.files[0].1.refusals.is_empty());
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xfe.md")), "x").unwrap();
+        let error = read_loop_folder(&root, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "a file name is not UTF-8");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

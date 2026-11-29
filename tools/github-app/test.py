@@ -23,6 +23,20 @@ import unittest
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
+os.environ["OPENWIZ_SYNTHETIC_GITHUB"] = "1"
+
+
+def _load_support():
+    if "test_support" in sys.modules:
+        return sys.modules["test_support"]
+    spec = importlib.util.spec_from_file_location("test_support", HERE / "test_support.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["test_support"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SUPPORT = _load_support()
 PERMISSIONS = {name: "read" for name in (
     "metadata", "contents", "issues", "pull_requests", "checks", "actions")}
 SERVICE = dict(PERMISSIONS, contents="write", issues="write", pull_requests="write")
@@ -159,8 +173,7 @@ def fake_github(pem):
             self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    thread = SUPPORT.start_server(server)
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls, behavior
     finally:
@@ -190,11 +203,9 @@ class KeyFixture(unittest.TestCase):
         for path in (self.state, self.state / "service"):
             path.chmod(0o700)
         self.key = self.app / "private-key.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
-                        "rsa_keygen_bits:2048", "-out", str(self.key)],
-                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.pem = SUPPORT.rsa_pem(2048)
+        self.key.write_bytes(self.pem)
         self.key.chmod(0o600)
-        self.pem = self.key.read_bytes()
         self.config = self.app / "app.json"
         self.config.write_text('{"app_id":1001}')
         self.config.chmod(0o600)
@@ -490,6 +501,31 @@ class GuardTests(KeyFixture):
 
 
 class HardeningTests(KeyFixture):
+    def test_a_loopback_api_base_is_refused_without_the_synthetic_setting(self):
+        refused = (b"App token refused: check PC state permissions, App installation and "
+                   b"GitHub availability.\n")
+        with fake_github(self.pem) as (endpoint, calls, _behavior):
+            bare = {k: v for k, v in os.environ.items()
+                    if k != "OPENWIZ_SYNTHETIC_GITHUB" and not k.startswith("OPENWIZ_GITHUB_APP_")}
+            result = self.token(endpoint, env=bare)
+            self.assertEqual((result.returncode, len(calls), result.stdout, result.stderr),
+                             (1, 0, b"", refused))
+            sent = self.token(endpoint, env=dict(bare, OPENWIZ_SYNTHETIC_GITHUB="1"))
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            self.assertTrue(any(headers.get("Authorization", "").startswith("Bearer ")
+                                for _path, headers, _body in calls))
+        saved = os.environ.pop("OPENWIZ_SYNTHETIC_GITHUB", None)
+        try:
+            spec = importlib.util.spec_from_file_location("app_610", HERE / "app.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.assertEqual(module.api_base("https://api.github.com"), "https://api.github.com")
+            with self.assertRaises(ValueError):
+                module.api_base("http://127.0.0.1:9")
+        finally:
+            if saved is not None:
+                os.environ["OPENWIZ_SYNTHETIC_GITHUB"] = saved
+
     def test_a_token_refused_after_minting_is_revoked_and_a_good_one_kept(self):
         later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
         for name, change in (("write permissions", {"permissions": SERVICE}), ("too long", {"expires_at": later}),
@@ -753,22 +789,24 @@ class SetupTests(KeyFixture):
     def test_installation_on_the_repository_owner_must_also_be_the_app_owner(self):
         with fake_github(self.pem) as (endpoint, calls, behavior):
             behavior["app_owner"] = "synthetic-elsewhere"
-            process, line, page, form, manifest = self.start(endpoint)
-            self.assertIs(manifest["public"], False)
-            self.assertEqual(manifest["name"], "OpenWiz synthetic-owner")
-            state = urllib.parse.parse_qs(urllib.parse.urlsplit(form.action).query)["state"][0]
-            with urllib.request.urlopen(manifest["redirect_url"] + "?" + urllib.parse.urlencode(
-                    {"code": "synthetic-code", "state": state})) as response:
-                answer = response.read()
+            operation = self.preview(endpoint)["operation_id"]
+            process = self.run_yes(endpoint, operation)
+            url = self.announced(process)
+            with urllib.request.urlopen(url) as response:
+                page = response.read()
+            link = re.search(rb'href="([^"]+)"', page).group(1).decode().replace("&amp;", "&")
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)["state"][0]
+            base = url.split("/start/")[0]
             with self.assertRaises(urllib.error.HTTPError) as refused:
-                urllib.request.urlopen(manifest["setup_url"] + "?" + urllib.parse.urlencode(
+                urllib.request.urlopen(base + "/installed?" + urllib.parse.urlencode(
                     {"installation_id": "2002", "setup_action": "install", "state": state}))
             self.assertEqual(refused.exception.code, 400)
+            answer = refused.exception.read()
             process.kill()
             stdout, stderr = process.communicate(timeout=10)
         self.assertIsNone(self.setup_state()["app"])
         self.assertNotIn(b"captured", stdout)
-        self.assert_no_key(line, page, answer, stdout, stderr, repr(calls))
+        self.assert_no_key(url, page, answer, stdout, stderr, repr(calls))
 
     def test_failed_exchange_never_echoes_response_or_writes_key(self):
         with fake_github(self.pem) as (endpoint, calls, behavior):
@@ -1110,6 +1148,42 @@ class SetupTests(KeyFixture):
             self.assertEqual(self.preview(endpoint, phase="applied")["operation_id"], self.operation)
             self.assertEqual(len(calls), done)
             self.assertEqual(len(self.setup_state()["operations"]), 1)
+
+    def test_conversion_owned_by_another_account_saves_no_key(self):
+        with fake_github(self.pem) as (endpoint, calls, behavior):
+            behavior["app_owner"] = "synthetic-elsewhere"
+            process, line, page, form, manifest = self.start(endpoint)
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(form.action).query)["state"][0]
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(manifest["redirect_url"] + "?" + urllib.parse.urlencode(
+                    {"code": "synthetic-code", "state": state}))
+            self.assertEqual(refused.exception.code, 403)
+            answer = refused.exception.read()
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertFalse(self.key.exists(), "foreign App key must not be saved")
+            self.assertFalse(self.config.exists(), "foreign App config must not be saved")
+            self.assertIsNone(self.setup_state()["app"])
+            self.assertNotIn(b"installations/new", answer + stdout)
+            self.assert_no_key(line, page, answer, stdout, stderr)
+
+    def test_installation_on_all_repositories_is_refused(self):
+        with fake_github(self.pem) as (endpoint, _calls, behavior):
+            behavior["selection"] = "all"
+            process, line, page, form, manifest = self.start(endpoint)
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(form.action).query)["state"][0]
+            urllib.request.urlopen(manifest["redirect_url"] + "?" + urllib.parse.urlencode(
+                {"code": "synthetic-code", "state": state})).read()
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(manifest["setup_url"] + "?" + urllib.parse.urlencode(
+                    {"installation_id": "2002", "setup_action": "install", "state": state}))
+            self.assertEqual(refused.exception.code, 400)
+            answer = refused.exception.read()
+            process.kill()
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertIsNone(self.setup_state()["app"], "all-repositories install must not be recorded")
+            self.assertEqual([o["phase"] for o in self.setup_state()["operations"]], ["uncertain"])
+            self.assert_no_key(line, page, answer, stdout, stderr)
 
 
 STORE_SCRIPT = """import json, os, sys
@@ -1708,6 +1782,7 @@ class AgentTokenTests(KeyFixture):
 
     def run_tool(self, script, endpoint, *extra, now=None, env=None, repositories=("synthetic-owner/work",)):
         base = {"PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                "OPENWIZ_SYNTHETIC_GITHUB": "1",
                 **{k: os.environ[k] for k in ("HOME", "LANG") if k in os.environ}, **(env or {})}
         args = ["--state-dir", str(self.state), "--installation-id", "2002", "--api-base", endpoint,
                 *[a for r in repositories for a in ("--repository", r)], *extra]
@@ -1855,5 +1930,93 @@ with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fi
             self.assertFalse("synthetic-context" in str(caught.exception), "a failure printed the output")
 
 
+class SuiteSpeedTests(unittest.TestCase):
+    def test_local_fake_servers_use_fast_shutdown_poll(self):
+        seen = []
+        real_serve = ThreadingHTTPServer.serve_forever
+
+        def record_serve(server, poll_interval=0.5):
+            seen.append(poll_interval)
+            return real_serve(server, poll_interval=poll_interval)
+
+        with mock.patch.object(ThreadingHTTPServer, "serve_forever", record_serve):
+            with fake_github(b"synthetic-pem"):
+                pass
+            sys.path.insert(0, str(HERE))
+            import test_pr_opener
+            with test_pr_opener.fake_github():
+                pass
+        self.assertEqual(len(seen), 2)
+        for interval in seen:
+            self.assertLessEqual(interval, 0.02)
+
+    def test_key_fixture_reuses_throwaway_key_across_tests(self):
+        real_run = subprocess.run
+        keygen_calls = []
+
+        def counting_run(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "genpkey" in cmd:
+                keygen_calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        first = KeyFixture()
+        second = KeyFixture()
+        with mock.patch.object(subprocess, "run", counting_run):
+            first.setUp()
+            self.addCleanup(first.doCleanups)
+            after_first = len(keygen_calls)
+            second.setUp()
+            self.addCleanup(second.doCleanups)
+        self.assertEqual(len(keygen_calls), after_first, "second KeyFixture.setUp must reuse cached key")
+        self.assertNotEqual(first.key, second.key)
+        self.assertEqual(first.key.read_bytes(), second.key.read_bytes())
+        self.assertEqual(second.key.stat().st_mode & 0o777, 0o600)
+
+    def test_parallel_runner_runs_every_test_and_surfaces_failures(self):
+        import io
+        import types
+
+        good = types.ModuleType("synthetic_good")
+
+        class GoodCase(unittest.TestCase):
+            def test_one(self):
+                self.assertEqual(1 + 1, 2)
+
+            def test_two(self):
+                self.assertTrue(True)
+
+        good.GoodCase = GoodCase
+        buf = io.StringIO()
+        ran, ok = SUPPORT.run_module_parallel(good, verbosity=1, workers=2, stream=buf)
+        self.assertEqual((ran, ok), (2, True))
+
+        bad = types.ModuleType("synthetic_bad")
+
+        class BadCase(unittest.TestCase):
+            def test_passes(self):
+                self.assertTrue(True)
+
+            def test_fails_subtest(self):
+                with self.subTest("planted"):
+                    self.assertEqual(1, 2)
+
+        bad.BadCase = BadCase
+        buf = io.StringIO()
+        ran, ok = SUPPORT.run_module_parallel(bad, verbosity=1, workers=2, stream=buf)
+        self.assertEqual((ran, ok), (2, False))
+        self.assertIn("FAIL:", buf.getvalue())
+
+    def test_no_suite_file_uses_bare_serve_forever_default_poll(self):
+        bare = re.compile(r"threading\.Thread\([^)]*target=(?:server|self)\.serve_forever")
+        for name in ("test.py", "test_pr_opener.py", "test_agent_token.py",
+                     "test_token_service.py", "test_app_select.py"):
+            text = (HERE / name).read_text(encoding="utf-8")
+            self.assertIsNone(bare.search(text), name)
+        self.assertLessEqual(SUPPORT.POLL_INTERVAL, 0.02)
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    SUPPORT.rsa_pem(2048)
+    sys.path.insert(0, str(HERE))
+    from test_pr_opener import PrOpenerTests  # noqa: F401 -- discovered by unittest.main()
+    SUPPORT.run_main(sys.modules[__name__], verbosity=2)
