@@ -274,6 +274,13 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((code, self.posted()), (0, []))
         self.assertIn('another run holds the lock', out)
 
+    def test_egress_audit_lists_every_outbound_call_in_live_check(self):
+        root = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+        audit = os.path.join(root, 'tools', 'egress-audit', 'audit.py')
+        done = subprocess.run([sys.executable, '-I', audit, '--root', root],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
 
 def jsonl(path):
     with open(path) as f:
