@@ -449,6 +449,10 @@ def write(path, text):
         raise
 
 
+def absolute_symlink_free(path):
+    return os.path.realpath(os.path.expanduser(path))
+
+
 def save(path, value):
     write(path, lambda f: json.dump(value, f, indent=1))
 
@@ -532,8 +536,6 @@ def self_test():
         finally:
             os.environ['PATH'] = old_path
 
-    # A relative or `~` --root must reach the run, its symlinks and last.json as one absolute path: skills() links
-    # into ~/.claude/skills from it, and the driver's state is read from inside the clone's own working folder.
     class FakeRun:
         seen = []
 
@@ -612,9 +614,11 @@ def main(argv):
     a = ap.parse_args(argv)
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*', a.receipts):
         ap.error('--receipts must be owner/repo#N')
+    a.root = absolute_symlink_free(a.root)
     home = os.path.join(a.root, a.driver)
-    os.makedirs(os.path.join(home, 'receipts'), mode=0o700, exist_ok=True)
     os.umask(0o077)
+    os.makedirs(os.path.join(home, 'receipts'), mode=0o700, exist_ok=True)
+    os.chmod(home, 0o700)
     lock = open(os.path.join(home, 'lock'), 'w')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
