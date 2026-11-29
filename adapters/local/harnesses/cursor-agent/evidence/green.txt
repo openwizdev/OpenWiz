@@ -28,6 +28,7 @@ fail stop-placeholder: row.json stop: it takes only {session}, once and as a who
 fail wake-no-session: row.json wake: it has no {session}
 pass driver: a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, a harness that is not a string, and a 60-character harness with a missing field
 pass driver: a row's session id and signed_out patterns are read from its first turn's output, never the clone's, and the first line that has the session's JSON path decides it
+pass driver: the first-turn session-id check waits for the woken turn to record before stopping it
 pass driver: an effort the row can't take is refused before the driver looks for its program, and a row's effort ids are lower-case words of up to 20 characters
 pass driver: a row whose fixed arguments in start, wake, modes or effort look like a credential, joined or as a flag and its value, is refused naming only its field
 pass driver: a precheck that exits non-zero, does not match or runs past its timeout is a D3 refusal that starts no turn, runs outside the clone with the row's env, and keeps its output in the run's log only
@@ -43,7 +44,7 @@ pass driver: a row's env and effort setting reach only the harness, never the tu
 pass driver: an unknown harness is a D3 error that lists the built-ins and the row folders, and starts nothing
 pass driver: a wake before the reported session id is known is a D3 error that starts nothing, whether the first turn has ended or still runs
 pass driver: a wake while the first turn runs saves its newly reported session id, and once it is saved answers woke with no state write and starts nothing
-rows in adapters/local/harnesses: agy, amp, auggie, copilot, crush, cursor, cursor-agent, gemini, goose, junie, kilo, kimi, oz, pi, qwen, sculpt, vibe
+rows in adapters/local/harnesses: agy, amp, auggie, copilot, crush, cursor, cursor-agent, gemini, goose, junie, kilo, kimi, kiro-cli, oz, pi, qwen, sculpt, vibe
 pass agy: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass amp: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass auggie: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
@@ -56,6 +57,7 @@ pass goose: the contract, the folder, the kit's five checks, and the session, en
 pass junie: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass kilo: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass kimi: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
+pass kiro-cli: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass oz: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass pi: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
 pass qwen: the contract, the folder, the kit's five checks, and the session, env, background process and effort checks
