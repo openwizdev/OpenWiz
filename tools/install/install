@@ -351,16 +351,18 @@ def selected(root, state_root=None):
     root = Path(root)
     installer.require(root.is_absolute(), 'the install root must be an absolute path')
     installer.path_guard(root)
-    installer.private(root)
     state = Path(state_root) if state_root else root / 'state'
     installer.require(state.is_absolute(), 'the state root must be an absolute path')
     installer.path_guard(state)
-    installer.private(state)
+    installer.require(root.exists(), 'no packaged install here')
+    installer.private(root)
     link = root / 'current'
     installer.require(link.is_symlink() and link.lstat().st_uid == os.getuid(), 'no packaged install here')
     build = Path(os.readlink(link))
     installer.require(build.is_absolute() and build.parent == state / 'service/builds'
                       and re.fullmatch('[0-9a-f]{40}', build.name), 'foreign current selection')
+    installer.require(state.exists(), 'no packaged install here')
+    installer.private(state)
     installer.path_guard(build)
     installer.private(build)
     manifest = build / 'install-manifest.json'

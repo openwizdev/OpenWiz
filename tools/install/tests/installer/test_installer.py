@@ -387,6 +387,35 @@ class Path_(Installer):
         self.assertEqual(link.read_text(), 'synthetic user program')
         code, value = self.run_entry('link', '--root', str(self.base / 'nothing'), '--yes')
         self.assertEqual(code, 5)
+        self.assertIn('no packaged install here', value['reason'])
+        self.assertNotIn('FileNotFoundError', value['reason'])
+
+    def test_link_and_skills_refuse_uninstalled_roots_without_leaking_file_not_found(self):
+        missing = self.base / 'missing-root'
+        empty = self.base / 'empty-root'
+        empty.mkdir(mode=0o700)
+        for root in (missing, empty):
+            for argv in (('link', '--root', str(root)),
+                         ('link', '--root', str(root), '--yes'),
+                         ('skills', '--root', str(root))):
+                with self.subTest(argv=argv):
+                    code, value = self.run_entry(*argv)
+                    self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                    self.assertIn('no packaged install here', value['reason'])
+                    self.assertNotIn('FileNotFoundError', value['reason'])
+        broken = self.base / 'broken-root'
+        os.symlink(self.base / 'nonexistent-target', broken)
+        for cmd in ('link', 'skills'):
+            with self.subTest(broken=cmd):
+                code, value = self.run_entry(cmd, '--root', str(broken))
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn('symlink or non-directory ancestor', value['reason'])
+        public_root = self.base / 'public-root'
+        public_root.mkdir(mode=0o755)
+        public_root.chmod(0o755)
+        code, value = self.run_entry('link', '--root', str(public_root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('path must be private', value['reason'])
 
 
 class EarlyChannel(Installer):
