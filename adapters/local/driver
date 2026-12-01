@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import ctypes, fcntl, importlib.machinery, importlib.util, io, json, os, re, secrets, shutil, signal, subprocess, sys, time, uuid
+import math, shlex, tempfile
 from datetime import datetime, timedelta, timezone
-import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -12,20 +12,29 @@ STATE = os.path.abspath(os.environ.get('OPENWIZ_LOCAL_STATE') or os.path.expandu
 APPROVALS = os.path.join(STATE, 'approvals.json')
 MODE = r'[A-Za-z][A-Za-z0-9_-]{0,39}'
 WRITABLE = 'make OPENWIZ_LOCAL_STATE (or ~/.local/state/openwiz-local) a folder you can write'
-VERSION = {'driver': 'local', 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop', 'many-at-once']}
+VERSION = {'driver': 'local', 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop', 'many-at-once',
+                                                                            'effort']}
+EFFORT = r'[a-z][a-z0-9-]{0,19}'
 START = {'repository': r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}', 'ticket': None,
          'skill': r'(?=.{1,60}$)[a-z0-9]+(-[a-z0-9]+)*', 'harness': r'[a-z0-9][a-z0-9._-]{0,59}',
-         'model': r'(?=.{1,100}$)[A-Za-z0-9][A-Za-z0-9 ._:@+-]*(/[A-Za-z0-9][A-Za-z0-9 ._:@+-]*)*'}
+         'model': r'(?=.{1,100}$)[A-Za-z0-9][A-Za-z0-9 ._:@+-]*(/[A-Za-z0-9][A-Za-z0-9 ._:@+-]*)*', 'effort': EFFORT}
+OPTIONAL = ('effort',)
 RUN = {'run': r'run-[0-9a-f]{12}'}
-HARNESSES = {'claude': lambda model, mode, prompt: ['-p', prompt, '--model', model, '--permission-mode', mode],
-             'codex': lambda model, mode, prompt: ['exec', '--model', model, '--sandbox', mode, prompt]}
+HARNESSES = {'claude': lambda model, mode, prompt, effort: ['-p', prompt, '--model', model, '--permission-mode', mode]
+             + effort,
+             'codex': lambda model, mode, prompt, effort: ['exec'] + effort + ['--model', model, '--sandbox', mode,
+                                                                               prompt]}
+BUILT_IN_EFFORT = {
+    'claude': ({'low', 'medium', 'high', 'xhigh', 'max'},
+               lambda level: (['--effort', level], {'CLAUDE_CODE_EFFORT_LEVEL': level})),
+    'codex': ({'low', 'medium', 'high', 'xhigh', 'max', 'ultra'},
+              lambda level: (['-c', 'model_reasoning_effort=' + level], {}))}
 MODE_ROW = '| Harness permission mode |'
 ROWS = os.path.join(HERE, 'harnesses')
 ROW_FIELDS = ('harness', 'program', 'start', 'wake', 'session', 'modes', 'env', 'effort', 'login', 'daemon')
 OPTIONAL_ROW_FIELDS = ('signed_out', 'login_command', 'login_env', 'precheck', 'stop', 'limit')
 PLACEHOLDERS = ('{prompt}', '{model}', '{session}', '{mode}', '{effort}')
 SESSION = r'[A-Za-z0-9._:-]{1,100}'
-EFFORT = r'[a-z][a-z0-9-]{0,19}'
 ENV_NAME = r'(?!OPENWIZ_)[A-Z][A-Z0-9_]{0,59}'
 PROGRAM = r'[A-Za-z0-9][A-Za-z0-9._-]{0,59}'
 CANT_SET_EFFORT = ("this host can't set effort: remove the effort for this harness in your Models table or Roster "
@@ -68,11 +77,11 @@ OVERLOAD = re.compile(r'(?i)(?:' + '|'.join((
     r'\b(?:server|service|api|provider|model|anthropic|openai)\b[^.\n]{0,40}\boverloaded\b',
     r'^[ \t]*(?:[\w .()\[\]-]{0,40}:[ \t]*){0,2}(?:529\s+)?overloaded\b',
 )) + r')', re.M)
-RESET_CUE = re.compile(r'\b(?:resets?|try\s+again|retry|available|wait)(?:\s+at)?\s+', re.I)
+RESET_CUE = re.compile(r'\b(?:resets?|try\s+again|retry|available|wait)(?:\s+(?:at|until|on))?\s+', re.I)
 RESET_ISO = re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})\b')
 RESET_UTC = re.compile(r'\b(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)\b', re.I)
 RESET_CLOCK = re.compile(
-    r'(?:(?P<month>[a-z]{3})\s+(?P<day>\d{1,2}),?\s+)?'
+    r'(?:(?P<month>[a-z]{3})\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?'
     r'(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?(?![\w:-])'
     r'(?:\s*(?:\((?P<parenthesized>[^)]*)\)|(?P<zone>UTC\b|GMT\b|[\w+-]+/[\w/+-]+|(?-i:[A-Z]{2,5})\b)))?',
     re.I)
@@ -95,10 +104,13 @@ def read(fields):
         req = json.loads(sys.stdin.read(), object_pairs_hook=unique)
     except ValueError:
         raise Refused('the input is not JSON', 'send one JSON object on stdin, as `driver schema` shows')
-    if not isinstance(req, dict) or set(req) != set(fields):
-        raise Refused('the input needs exactly ' + ', '.join(fields), 'send only those fields; never a login')
-    for key, pattern in fields.items():
-        v = req[key]
+    needed = [k for k in fields if k not in OPTIONAL]
+    if not isinstance(req, dict) or not set(needed) <= set(req) <= set(fields):
+        raise Refused('the input needs exactly ' + ', '.join(needed) + (', and optionally ' + ', '.join(
+            k for k in fields if k in OPTIONAL) if len(needed) < len(fields) else ''),
+                      'send only those fields; never a login')
+    for key in req:
+        v, pattern = req[key], fields[key]
         if not (type(v) is int and v > 0 if pattern is None else isinstance(v, str) and re.fullmatch(pattern, v)):
             raise Refused(key + ' is not valid', 'fix ' + key + ' as `driver schema` shows')
     return req
@@ -122,7 +134,7 @@ def holds_credential(text):
 def no_credentials(req):
     # PRIVACY: runs before anything is saved or started, and the refusal names the field, never its value.
     for key in START:
-        if isinstance(req[key], str) and holds_credential(req[key]):
+        if isinstance(req.get(key), str) and holds_credential(req[key]):
             raise Refused('%s looks like a credential, so nothing was saved or started' % key,
                           'send the %s itself in %s; never a login, key or token' % (key, key))
     return req
@@ -381,6 +393,8 @@ def program(harness, effort):
         if row is None and os.path.isdir(os.path.join(ROWS, harness)):
             raise Refused('%s is missing, so harness %s has no row; nothing was started' % (row_file(harness), harness),
                           'add %s as adapters/local/harness-row.md says, then start again' % row_file(harness))
+        if row is None and effort is not None:
+            effort_of(harness, None, effort)
         if row is None:
             names, choices = list(HARNESSES) + row_folders(), 'use one of: '
             for n in names:
@@ -400,6 +414,10 @@ def program(harness, effort):
 def effort_of(harness, row, effort):
     if effort is None:
         return [], {}
+    if harness in BUILT_IN_EFFORT and not row:
+        levels, passed = BUILT_IN_EFFORT[harness]
+        if effort in levels:
+            return passed(effort)
     setting = row['effort'].get(effort) if row and isinstance(row['effort'], dict) else None
     if setting is None:
         raise Refused("harness %s can't set effort %s; nothing was started" % (harness, effort), CANT_SET_EFFORT)
@@ -410,8 +428,8 @@ def command(state, woken):
     req, row = state['request'], state.get('row')
     text = prompt(req, woken)
     if not row:
-        effort_of(req['harness'], None, req.get('effort'))
-        return [state['program']] + HARNESSES[req['harness']](req['model'], state['mode'], text), {}
+        effort, env = effort_of(req['harness'], None, req.get('effort'))
+        return [state['program']] + HARNESSES[req['harness']](req['model'], state['mode'], text, effort), env
     effort, env = effort_of(req['harness'], row, req.get('effort'))
     fills = {'{prompt}': [text], '{model}': [req['model']], '{session}': [state.get('session')],
              '{mode}': row['modes'][state['mode']], '{effort}': effort}
@@ -933,29 +951,10 @@ def parse_reset_clock(text, now):
 
 
 def parse_reset_time(text, now, cue=None):
-    if cue:
-        text = text[cue.end():]
-    match = (RESET_ISO.match if cue else RESET_ISO.search)(text)
-    if match:
-        raw = match[0].replace('Z', '+00:00')
-        if re.search(r'[+-]\d{4}$', raw):
-            raw = raw[:-2] + ':' + raw[-2:]
-        try:
-            return datetime.fromisoformat(raw).timestamp()
-        except ValueError:
-            return None
-    match = (RESET_UTC.match if cue else RESET_UTC.search)(text)
-    if match:
-        try:
-            return datetime.fromisoformat('%sT%02d:%s:%s+00:00' %
-                                          (match[1], int(match[2]), match[3], match[4] or '00')).timestamp()
-        except ValueError:
-            return None
-    epoch = re.match(r'(\d{10})\b', text) if cue else re.search(r'\|(\d{10})\b', text)
-    if epoch and int(epoch[1]) >= 1700000000:
-        return float(epoch[1])
     if not cue:
-        return None
+        epoch = re.search(r'\|(\d{10})\b', text)
+        return float(epoch[1]) if epoch and int(epoch[1]) >= 1700000000 else None
+    text = text[cue.end():]
     match = re.match(
         r'(?:in|after)\s+((?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])(?:\s*(?:,|and)?\s*)?)+)',
         text, re.I)
@@ -964,6 +963,26 @@ def parse_reset_time(text, now, cue=None):
         seconds = sum(int(amount) * units[unit[0].lower()]
                       for amount, unit in re.findall(r'(\d+)\s*([hms])', match[1], re.I))
         return now + seconds if seconds else None
+    text = re.sub(r'^after\s+', '', text, flags=re.I)
+    match = RESET_ISO.match(text)
+    if match:
+        raw = match[0].replace('Z', '+00:00')
+        if re.search(r'[+-]\d{4}$', raw):
+            raw = raw[:-2] + ':' + raw[-2:]
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            return None
+    match = RESET_UTC.match(text)
+    if match:
+        try:
+            return datetime.fromisoformat('%sT%02d:%s:%s+00:00' %
+                                          (match[1], int(match[2]), match[3], match[4] or '00')).timestamp()
+        except ValueError:
+            return None
+    epoch = re.match(r'(\d{10})\b', text)
+    if epoch and int(epoch[1]) >= 1700000000:
+        return float(epoch[1])
     return parse_reset_clock(text, now)
 
 
@@ -985,7 +1004,13 @@ def detect_limit(lines, row=None, now=None):
             kind = 'limit'
         else:
             continue
-        reset_at = parse_reset_time(text, now, RESET_CUE.search(text))
+        reset_at = None
+        for cue in RESET_CUE.finditer(text):
+            reset_at = parse_reset_time(text, now, cue)
+            if reset_at is not None:
+                break
+        if reset_at is None:
+            reset_at = parse_reset_time(text, now, None)
         if reset_at is None and index + 1 < len(lines):
             following = lines[index + 1].lstrip()
             cue = RESET_CUE.match(following)
@@ -1134,6 +1159,7 @@ def next_resume_after_limit(run, output_from, exit_code, counts):
 
 def resume_turn(run, state):
     cmd, overlay = command(state, True)
+    overlay = agent_environment(run, state['request']['harness'], overlay)
     try:
         log = open_log(run)
         output_from = os.fstat(log).st_size
@@ -1242,9 +1268,74 @@ def exited(run, turn):
         time.sleep(0.05)
 
 
+CGROUP, PROC_CGROUP = '/sys/fs/cgroup', '/proc/self/cgroup'
+OOM_FIRST = 500
+CPU_VARIABLES = ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS')
+
+
+def cpu_quota():
+    try:
+        with open(PROC_CGROUP) as f:
+            lines = [entry.rstrip('\n').split(':', 2) for entry in f]
+    except OSError:
+        return None
+    found = []
+    for _, controllers, path in (entry for entry in lines if len(entry) == 3):
+        v2 = controllers == ''
+        if not v2 and 'cpu' not in controllers.split(','):
+            continue
+        parts = [p for p in path.split('/') if p and p not in ('.', '..')]
+        for depth in range(len(parts), -1, -1):
+            folder = os.path.join(CGROUP, *([] if v2 else [controllers]) + parts[:depth])
+            try:
+                if v2:
+                    with open(os.path.join(folder, 'cpu.max')) as f:
+                        quota, period = f.read().split()
+                else:
+                    with open(os.path.join(folder, 'cpu.cfs_quota_us')) as f, \
+                            open(os.path.join(folder, 'cpu.cfs_period_us')) as g:
+                        quota, period = f.read().strip(), g.read().strip()
+                if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+                    found.append(math.ceil(int(quota) / int(period)))
+            except (OSError, ValueError):
+                continue
+    return min(found) if found else None
+
+
+def shells_go_first(path, previous):
+    lines = ['# OpenWiz local driver: this turn\'s shells go first under memory pressure, never the harness.',
+             '{ read -r adj < /proc/self/oom_score_adj && [ "$adj" -lt %d ] && echo %d > /proc/self/oom_score_adj; } '
+             '2>/dev/null' % (OOM_FIRST, OOM_FIRST)]
+    lines.append('. %s' % shlex.quote(previous) if previous and previous != path else ':')
+    new = path + '.new'
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(new, 0o600)
+    os.replace(new, path)
+    return path
+
+
+def agent_environment(run, harness, overlay):
+    if not LINUX:
+        return overlay
+    owner = dict(os.environ, **overlay)
+    added = {'BASH_ENV': shells_go_first(os.path.join(STATE, run + '.bash-env'), owner.get('BASH_ENV'))}
+    if harness == 'claude':
+        added['CLAUDE_ENV_FILE'] = shells_go_first(os.path.join(STATE, run + '.claude-env'),
+                                                   owner.get('CLAUDE_ENV_FILE'))
+    cpus = cpu_quota()
+    if cpus:
+        added.update({name: str(cpus) for name in CPU_VARIABLES if name not in owner})
+    return dict(overlay, **added)
+
+
 def launch(state, run, woken):
     req = state['request']
     cmd, extra = command(state, woken)
+    try:
+        extra = agent_environment(run, req['harness'], extra)
+    except OSError as e:
+        raise Refused('could not write this turn\'s shell helper: %s' % e.strerror, WRITABLE)
     try:
         log = open_log(run)
         output_from = os.fstat(log).st_size

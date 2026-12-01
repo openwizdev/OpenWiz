@@ -1,0 +1,1 @@
+Synthetic pack proof before adding the packs: AssertionError: missing noir-detective theme

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import gzip
 import http.client
 import json
 from pathlib import Path
@@ -7,10 +8,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,10 +29,20 @@ PRO_REPO = 'openwizpro/WizPro'
 PRO_URL = 'https://openwiz.dev/pro/'
 RC_TAG_RE = re.compile(r'^v(0\.[0-9]+\.[0-9]+-rc\.[0-9]+)$')
 ASSET_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+INSTALL_ARCHIVE_REFUSALS = frozenset({
+    'archive size mismatch', 'archive checksum mismatch', 'archive asset count mismatch',
+    'unsafe asset path', 'unknown asset role', 'unsafe, duplicate or unlisted archive member',
+    'archive asset metadata mismatch', 'incomplete archive', 'asset checksum mismatch',
+})
 
 
 class NotFound(Refused):
     pass
+
+
+class CandidateIntegrityRefused(Refused):
+    def __init__(self):
+        super().__init__('fetch integrity refused: Packaged update: openwiz-<version>-<target>.tar.gz')
 
 
 class Redirects(urllib.request.HTTPRedirectHandler):
@@ -301,17 +314,22 @@ def stage(target, version, source, checksum, root, state_root, fetch=fetch_bytes
         asset_fetch = fetch
         prefix = BASE + 'download/v' + version + '/'
     raw = asset_fetch(prefix + name, 4 * 1024 * 1024)
-    manifest = load(raw, checksum, target)
-    require(manifest['version'] == manifest_version and manifest['source'] == source, 'published identity changed')
+    try:
+        manifest = load(raw, checksum, target)
+    except (Refused, ValueError):
+        raise CandidateIntegrityRefused() from None
+    if manifest['version'] != manifest_version or manifest['source'] != source:
+        raise CandidateIntegrityRefused()
     bundle = asset_fetch(prefix + manifest['archive'], manifest['archive_bytes'])
     listed = {}
     for line in asset_fetch(prefix + 'SHA256SUMS', 64 * 1024).decode('ascii', 'replace').splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([A-Za-z0-9_.-]+)', line)
-        require(match and match[2] not in listed, 'invalid SHA256SUMS line')
+        if not match or match[2] in listed:
+            raise CandidateIntegrityRefused()
         listed[match[2]] = match[1]
     for file, data in ((name, raw), (manifest['archive'], bundle)):
-        require(file in listed, 'SHA256SUMS does not list ' + file)
-        require(listed[file] == sha(data), 'SHA256SUMS does not match ' + file)
+        if listed.get(file) != sha(data):
+            raise CandidateIntegrityRefused()
     with tempfile.TemporaryDirectory(prefix='.package-download-', dir=state_root / 'service') as temporary:
         directory = Path(temporary)
         manifest_file = directory / 'manifest.json'
@@ -320,8 +338,15 @@ def stage(target, version, source, checksum, root, state_root, fetch=fetch_bytes
         manifest_file.chmod(0o600)
         archive.write_bytes(bundle)
         archive.chmod(0o600)
-        return install(manifest_file, archive, checksum, root, target, state_root=state_root, stage_only=True,
-                       channel=root_channel, release_version=version if is_prerelease(version) else None)
+        try:
+            return install(manifest_file, archive, checksum, root, target, state_root=state_root, stage_only=True,
+                           channel=root_channel, release_version=version if is_prerelease(version) else None)
+        except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error):
+            raise CandidateIntegrityRefused() from None
+        except Refused as error:
+            if str(error) not in INSTALL_ARCHIVE_REFUSALS:
+                raise
+            raise CandidateIntegrityRefused() from None
 
 
 def main():
@@ -340,6 +365,9 @@ def main():
         value = discover(**args) if action == 'discover' else stage(**args)
         print(json.dumps(value, separators=(',', ':')))
         return 0
+    except CandidateIntegrityRefused as error:
+        print(error, file=sys.stderr)
+        return 1
     except Refused as error:
         print(f'package pull: refused: {error}; last-good build retained', file=sys.stderr)
         return 1

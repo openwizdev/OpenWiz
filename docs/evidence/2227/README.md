@@ -2,7 +2,7 @@
 
 `check_docs.py` is this ticket's proof. From the repository root:
 
-```sh
+```sh no-run: needs the evidence script in an OpenWiz checkout
 python3 -I docs/evidence/2227/check_docs.py
 ```
 

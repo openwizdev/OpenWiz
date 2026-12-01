@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import ctypes
 import datetime
@@ -53,30 +54,99 @@ def git(cwd, *args):
                           cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+GH_SYNC_WRAPPER = """#!%(python)s -I
+import json, os, sys, time
+
+REAL = %(real)r
+args = sys.argv[1:]
+if args[:2] == ['api', 'graphql']:
+    fields = dict(a.partition('=')[::2] for a in args[3::2])
+    if 'docs/agents/fleet.md' not in fields.get('query', '') and fields.get('number') == os.environ.get('RIG_GH_TICKET'):
+        hold = os.environ.get('RIG_GH_HOLD_UNTIL')
+        if hold:
+            deadline = time.monotonic() + 30.0
+            while not os.path.exists(hold) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        tracker = os.environ.get('KIT_TRACKER')
+        state_dir = os.environ.get('OPENWIZ_TEMPLATE_STATE')
+        if tracker and state_dir and os.path.isdir(state_dir):
+            newest = 0
+            for name in os.listdir(state_dir):
+                if not name.endswith('.json'):
+                    continue
+                path = os.path.join(state_dir, name)
+                try:
+                    st = os.stat(path)
+                    with open(path) as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                turns = data.get('turns') or []
+                last = turns[-1] if turns else None
+                active = isinstance(last, dict) or (isinstance(last, int) and last > 0)
+                if not data.get('stopped') and active and st.st_mtime_ns > newest:
+                    newest = st.st_mtime_ns
+            if newest > 0:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        if os.stat(tracker).st_mtime_ns >= newest:
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
+os.execv(sys.executable, [sys.executable, '-I', REAL] + args)
+"""
+
+
 class Rig(unittest.TestCase):
+    @classmethod
+    def write_gh_wrapper(cls, folder):
+        path = os.path.join(folder, 'gh')
+        with open(path, 'w') as f:
+            f.write(GH_SYNC_WRAPPER % {'python': sys.executable, 'real': os.path.join(FAKES, 'gh')})
+        os.chmod(path, 0o700)
+        return path
+
     @classmethod
     def setUpClass(cls):
         PR_SET_CHILD_SUBREAPER = 36
         ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-
-    def setUp(self):
-        self.folder = tempfile.mkdtemp()
-        self.checkout = os.path.join(self.folder, 'checkout')
+        cls._template_dir = tempfile.mkdtemp(prefix='rig-template-')
+        cls._template_checkout = os.path.join(cls._template_dir, 'checkout')
         for path in COPIED:
-            src, dst = os.path.join(ROOT, path), os.path.join(self.checkout, path)
+            src, dst = os.path.join(ROOT, path), os.path.join(cls._template_checkout, path)
             if not os.path.exists(src):
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
         for name in ('planted', 'quoting'):
-            os.makedirs(os.path.join(self.checkout, 'adapters', name))
-            shutil.copy2(os.path.join(FAKES, name + '-driver'), os.path.join(self.checkout, 'adapters', name, 'driver'))
+            os.makedirs(os.path.join(cls._template_checkout, 'adapters', name))
+            shutil.copy2(os.path.join(FAKES, name + '-driver'),
+                         os.path.join(cls._template_checkout, 'adapters', name, 'driver'))
         shutil.copy2(os.path.join(ROOT, 'adapters', 'template', 'README.md'),
-                     os.path.join(self.checkout, 'adapters', 'quoting', 'README.md'))
-        git(self.checkout, 'init', '-q')
-        git(self.checkout, 'add', '-A')
-        git(self.checkout, 'commit', '-q', '-m', 'fixture checkout')
-        self.head = git(self.checkout, 'rev-parse', 'HEAD')
+                     os.path.join(cls._template_checkout, 'adapters', 'quoting', 'README.md'))
+        git(cls._template_checkout, 'init', '-q')
+        git(cls._template_checkout, 'add', '-A')
+        git(cls._template_checkout, 'commit', '-q', '-m', 'fixture checkout')
+        cls._template_head = git(cls._template_checkout, 'rev-parse', 'HEAD')
+        cls._stubs = os.path.join(cls._template_dir, 'stubs')
+        os.makedirs(cls._stubs)
+        for name in AGENT_CLIS:
+            with open(os.path.join(cls._stubs, name), 'w') as f:
+                f.write('#!/bin/sh\necho "%s: refused, the rig tests never start an agent CLI" >&2\nexit 1\n' % name)
+            os.chmod(os.path.join(cls._stubs, name), 0o700)
+        cls.write_gh_wrapper(cls._stubs)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._template_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.checkout = os.path.join(self.folder, 'checkout')
+        shutil.copytree(self._template_checkout, self.checkout, symlinks=True)
+        self.head = self._template_head
         self.hosts = os.path.join(self.checkout, 'kernel', 'live-rig', 'fixtures', 'hosts')
         self.settings = os.path.join(self.folder, 'settings.json')
         with open(self.settings, 'w') as f:
@@ -87,15 +157,10 @@ class Rig(unittest.TestCase):
         with open(tracker, 'w') as f:
             json.dump({'record_authors': ['example-bot[bot]'], 'comments': [
                 {'id': 1, 'author': 'example-bot[bot]', 'updated_at': '2030-01-02T03:04:05Z', 'body': EARLIER}]}, f)
-        stubs = tempfile.mkdtemp(dir=self.folder)
-        for name in AGENT_CLIS:
-            with open(os.path.join(stubs, name), 'w') as f:
-                f.write('#!/bin/sh\necho "%s: refused, the rig tests never start an agent CLI" >&2\nexit 1\n' % name)
-            os.chmod(os.path.join(stubs, name), 0o700)
-        path = os.pathsep.join([stubs, FAKES, os.path.join(self.checkout, 'kernel', 'driver-kit', 'fixtures'),
+        path = os.pathsep.join([self._stubs, FAKES, os.path.join(self.checkout, 'kernel', 'driver-kit', 'fixtures'),
                                 os.environ['PATH']])
         self.assertEqual({shutil.which(name, path=path) for name in AGENT_CLIS},
-                         {os.path.join(stubs, name) for name in AGENT_CLIS})
+                         {os.path.join(self._stubs, name) for name in AGENT_CLIS})
         self.env = dict(os.environ, PATH=path, KIT_TRACKER=tracker, RIG_GH_LOG=self.gh_log, RIG_GH_LOGIN=LOGIN,
                         RIG_GH_REPO=REPO, RIG_GH_TICKET=str(TICKET), GH_TOKEN=SECRET, RIG_PLANTED_KEY=SECRET,
                         OPENWIZ_TEMPLATE_LIVE='1',
@@ -205,14 +270,20 @@ class Rig(unittest.TestCase):
                 git(self.checkout, 'clean', '-qfd')
 
     def test_a_held_lock_exits_0_and_runs_nothing(self):
-        first = subprocess.Popen(self.command('--host', 'fixture-template'), env=self.env, stdout=subprocess.PIPE,
+        release = os.path.join(self.folder, 'release-lock')
+        first = subprocess.Popen(self.command('--host', 'fixture-template'),
+                                 env=dict(self.env, RIG_GH_HOLD_UNTIL=release), stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
-        end = time.monotonic() + 60
-        while not self.kit_calls() and time.monotonic() < end and first.poll() is None:
-            time.sleep(0.05)
-        self.assertTrue(self.kit_calls(), 'the first run never started its kit')
-        code, out, err = self.rig('--host', 'fixture-cost')
-        self.assertEqual((code, out, err), (0, [], 'rig.py: another run holds the lock\n'))
+        try:
+            end = time.monotonic() + 60
+            while not self.kit_calls() and time.monotonic() < end and first.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(self.kit_calls(), 'the first run never started its kit')
+            code, out, err = self.rig('--host', 'fixture-cost')
+            self.assertEqual((code, out, err), (0, [], 'rig.py: another run holds the lock\n'))
+        finally:
+            with open(release, 'w') as f:
+                f.write('go')
         first_out, first_err = first.communicate(timeout=300)
         self.assertEqual((first.returncode, first_out), (0, 'ran fixture-template fake-harness: 5 of 5\n'), first_err)
         self.assertEqual(self.records(), ['fixture-template-fake-harness-Synthetic 1.json'])
@@ -485,5 +556,37 @@ class Rig(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
 
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = []
+    def collect(item):
+        if isinstance(item, unittest.TestSuite):
+            for sub in item:
+                collect(sub)
+        else:
+            names.append(item.id().removeprefix('__main__.'))
+    collect(suite)
+    slow = ('planted', 'every_host')
+    ordered = [n for n in names if any(k in n for k in slow)] + [n for n in names if not any(k in n for k in slow)]
+    workers = min(4, len(ordered))
+    buckets = [ordered[i::workers] for i in range(workers)]
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+    def run_bucket(bucket):
+        return subprocess.run([sys.executable, '-I', __file__, '-v', *bucket], env=env, capture_output=True, text=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_bucket, buckets))
+    failed = 0
+    for proc in results:
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            failed = proc.returncode
+    return failed
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main(verbosity=2)

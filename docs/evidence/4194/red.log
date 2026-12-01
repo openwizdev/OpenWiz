@@ -1,0 +1,7 @@
+$ OPENWIZ_PRIVACY_LITERALS=<synthetic list> python3 -I docs/evidence/4194/check_cases.py . <WizSkills cf2abfe checkout>
+# lines that differ from the same run on origin/main (73 problems there, all in the required-text map and coverage):
+< FAIL: 70 cases, 73 problems
+> FAIL: 71 cases, 73 problems
+< FAIL install: no approval case and no not-applicable reason
+> FAIL in-approval-listed-driver: fail control 1 gives [], wants forbidden
+exit 1

@@ -139,6 +139,31 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), original)
         self.assertEqual(self.git("show-ref"), git_state)
 
+    def test_propose_includes_main_merges_between_last_released_commit_and_published_at(self):
+        before, unrelated, first, second = self.history()
+        earlier = "2026-01-05T10:00:00Z"
+        commented = "2026-01-05T12:05:00Z"
+        self.entries[0]["merges"] = [
+            {"pr": 8100, "head": f"{8100:040x}", "merge_commit": before, "changelog": []},
+        ]
+        self.write_ladder()
+        self.github_history(second, [
+            self.pull(8100, before, merged_at=earlier, updated_at=commented),
+            self.pull(8102, second, merged_at=RECENT, updated_at=RECENT),
+            self.pull(8103, unrelated, merged_at=OLD, updated_at=OLD),
+            self.pull(8101, first, merged_at=OLD, updated_at=OLD),
+        ], files={8101: ["changes/4101.md"], 8102: []})
+        result = self.invoke("propose")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "version": "0.1.1", "state": "candidate", "merges": [
+                {"pr": 8101, "merge_commit": first, "head": f"{8101:040x}",
+                 "changelog": [{"ticket": 4101, "kind": "fixed",
+                                "sentence": "The inventory keeps saved rows."}]},
+                {"pr": 8102, "merge_commit": second, "head": f"{8102:040x}", "changelog": []},
+            ],
+        })
+
     def test_propose_uses_the_last_released_patch_and_walks_pages(self):
         before, _, first, second = self.history()
         self.entries[1].update(state="released", published_at=RECENT, published_changelog=[])
