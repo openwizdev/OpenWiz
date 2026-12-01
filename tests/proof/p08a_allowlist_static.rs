@@ -530,8 +530,6 @@ const INIT_LAUNCHER: &str = "../crates/cli/src/init.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3065#issuecomment-7077406386
 const MODELS_ACL_LISTER: &str = "../crates/cli/src/models.rs";
 
-// GS5 (#3153) runs the configured executable with the draft prompt on stdin.
-// Its integration test relaunches only its own test binary to isolate canaries.
 const GHOST_DRAFT: &str = "../crates/cli/src/ghost/draft.rs";
 const GHOST_DRAFT_TEST: &str = "../crates/cli/tests/ghost_draft.rs";
 
