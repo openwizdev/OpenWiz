@@ -12,6 +12,7 @@ pub mod persona;
 pub mod response;
 mod settings;
 pub mod state;
+pub mod update;
 pub mod usage_args;
 pub mod usage_history;
 
@@ -90,7 +91,7 @@ Usage:
   openwiz models list [--save] [--json]
   openwiz models set <role> <provider> <model> <effort> [--json] [--host NAME]
   openwiz models set <small-builder|fixer> follows-builder [--json] [--host NAME]
-{fleets_usage}{fleet_usage}{tick_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}  openwiz help --agent
+{fleets_usage}{fleet_usage}{tick_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}{update_usage}  openwiz help --agent
   openwiz help
   openwiz --help
 
@@ -160,6 +161,7 @@ prints no JSON error. Diagnostics may appear on stderr either way.
         init_usage = init::USAGE,
         github_usage = github_token::USAGE,
         github_help = github_token::HELP,
+        update_usage = update::USAGE,
         fleets_usage = fleets::USAGE,
         fleet_usage = fleet::USAGE,
         tick_usage = fleet::tick::USAGE,
@@ -280,6 +282,9 @@ pub fn run(
     }
     if args.first().is_some_and(|a| a == "github") {
         return github_token::run(&args[1..], github_token::Context::system(), stdout, stderr);
+    }
+    if args.first().is_some_and(|a| a == "update") {
+        return update::run(&args[1..], &update::Context::system(), stdout, stderr);
     }
     let command = match parse(args) {
         Ok(command) => command,
