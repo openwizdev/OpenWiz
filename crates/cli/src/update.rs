@@ -242,7 +242,8 @@ pub fn verify_release(ctx: &Context) -> (Report, Option<VerifiedRelease>) {
     let Some(sums) = parse_sha256sums(&sums_bytes) else {
         return fail(Some(latest_str), "checksum-invalid");
     };
-    if sums.get(&manifest_name).map(String::as_str) != Some(manifest_sha.as_str())
+    let versioned_manifest = format!("openwiz-{latest_str}-{}.manifest.json", ctx.target);
+    if sums.get(&versioned_manifest).map(String::as_str) != Some(manifest_sha.as_str())
         || sums.get(&manifest.archive).map(String::as_str) != Some(manifest.archive_sha256.as_str())
     {
         return fail(Some(latest_str), "checksum-invalid");
@@ -507,8 +508,9 @@ fn parse_sha256sums(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
         let (digest, name) = line.split_once("  ")?;
         if !is_hex(digest, 64)
             || name.is_empty()
-            || name.contains('/')
-            || name.contains('\r')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
             || map.insert(name.to_owned(), digest.to_owned()).is_some()
         {
             return None;
@@ -566,12 +568,32 @@ fn is_adapter_driver(path: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
+/// `tools/install/install`'s `ARCHIVE_NAME`:
+/// `openwiz-0\.[0-9]+\.[0-9]+-[a-z0-9_]+-[a-z0-9_-]+\.tar\.gz`.
 fn is_archive_name(name: &str) -> bool {
-    name.ends_with(".tar.gz")
-        && name.len() > ".tar.gz".len()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    let Some(rest) = name
+        .strip_prefix("openwiz-0.")
+        .and_then(|r| r.strip_suffix(".tar.gz"))
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((minor, rest)) = rest.split_once('.') else {
+        return false;
+    };
+    let Some((patch, rest)) = rest.split_once('-') else {
+        return false;
+    };
+    let Some((arch, platform)) = rest.split_once('-') else {
+        return false;
+    };
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    digits(minor)
+        && digits(patch)
+        && !arch.is_empty()
+        && arch.bytes().all(word)
+        && !platform.is_empty()
+        && platform.bytes().all(|b| word(b) || b == b'-')
 }
 
 fn validate_manifest(

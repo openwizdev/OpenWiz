@@ -371,7 +371,10 @@ fn bad_manifest_reports_manifest_invalid_and_never_offers() {
 
     // tools/install/install refuses an archive name outside
     // openwiz-<version>-<arch>-<os>.tar.gz before it downloads anything.
-    for name in ["evil.tar.gz", "openwiz-latest-x86_64-unknown-linux-gnu.tar.gz"] {
+    for name in [
+        "evil.tar.gz",
+        "openwiz-latest-x86_64-unknown-linux-gnu.tar.gz",
+    ] {
         let mut odd_name = valid_release("0.1.10", "OpenWiz 0.1.10 adds verified updates.");
         let Some(Ok(raw)) = odd_name.responses.get(&odd_name.manifest_url) else {
             panic!("fixture manifest");
