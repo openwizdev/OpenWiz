@@ -155,8 +155,12 @@ fn valid_release(version: &str, body: &str) -> FixtureRelease {
     }))
     .unwrap();
     let sha_line = format!("{manifest_sha}  {manifest_name}\n").into_bytes();
-    let sums =
-        format!("{manifest_sha}  {manifest_name}\n{archive_sha}  {archive_name}\n").into_bytes();
+    // tools/release/package.py lists the versioned manifest name in SHA256SUMS,
+    // never the stable `openwiz-<target>.manifest.json` alias.
+    let sums = format!(
+        "{manifest_sha}  openwiz-{version}-{TARGET}.manifest.json\n{archive_sha}  {archive_name}\n"
+    )
+    .into_bytes();
 
     let mut responses = BTreeMap::new();
     responses.insert(LATEST_URL.to_owned(), Ok(release_record));
@@ -364,6 +368,31 @@ fn bad_manifest_reports_manifest_invalid_and_never_offers() {
 
     let (_, text, _) = run_check("0.1.9", wrong_target.responses, false);
     assert!(!text.contains("--yes"), "bad manifest offered: {text}");
+
+    // tools/install/install refuses an archive name outside
+    // openwiz-<version>-<arch>-<os>.tar.gz before it downloads anything.
+    for name in ["evil.tar.gz", "openwiz-latest-x86_64-unknown-linux-gnu.tar.gz"] {
+        let mut odd_name = valid_release("0.1.10", "OpenWiz 0.1.10 adds verified updates.");
+        let Some(Ok(raw)) = odd_name.responses.get(&odd_name.manifest_url) else {
+            panic!("fixture manifest");
+        };
+        let mut manifest: Value = serde_json::from_slice(raw).unwrap();
+        manifest["archive"] = json!(name);
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let sha = sha256_hex(&raw);
+        odd_name.responses.insert(
+            odd_name.sha256_url.clone(),
+            Ok(format!("{sha}  {}\n", odd_name.manifest_name).into_bytes()),
+        );
+        odd_name
+            .responses
+            .insert(odd_name.manifest_url.clone(), Ok(raw));
+        let (code, stdout, _) = run_check("0.1.9", odd_name.responses, true);
+        assert_eq!(code, 0);
+        let report: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(report["verified"], false, "{name}");
+        assert_eq!(report["reason"], "manifest-invalid", "{name}");
+    }
 }
 
 #[test]
