@@ -568,8 +568,6 @@ fn is_adapter_driver(path: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
-/// `tools/install/install`'s `ARCHIVE_NAME`:
-/// `openwiz-0\.[0-9]+\.[0-9]+-[a-z0-9_]+-[a-z0-9_-]+\.tar\.gz`.
 fn is_archive_name(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix("openwiz-0.")

@@ -155,8 +155,6 @@ fn valid_release(version: &str, body: &str) -> FixtureRelease {
     }))
     .unwrap();
     let sha_line = format!("{manifest_sha}  {manifest_name}\n").into_bytes();
-    // tools/release/package.py lists the versioned manifest name in SHA256SUMS,
-    // never the stable `openwiz-<target>.manifest.json` alias.
     let sums = format!(
         "{manifest_sha}  openwiz-{version}-{TARGET}.manifest.json\n{archive_sha}  {archive_name}\n"
     )
@@ -369,8 +367,6 @@ fn bad_manifest_reports_manifest_invalid_and_never_offers() {
     let (_, text, _) = run_check("0.1.9", wrong_target.responses, false);
     assert!(!text.contains("--yes"), "bad manifest offered: {text}");
 
-    // tools/install/install refuses an archive name outside
-    // openwiz-<version>-<arch>-<os>.tar.gz before it downloads anything.
     for name in [
         "evil.tar.gz",
         "openwiz-latest-x86_64-unknown-linux-gnu.tar.gz",
