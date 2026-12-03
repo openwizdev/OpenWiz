@@ -192,7 +192,7 @@ def is_person_ticket(body):
             fence = marker[1]
         elif fence and re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*", line):
             fence = ""
-        elif not fence and line.strip() == "## Done by":
+        elif not fence and re.fullmatch(r" {0,3}##[ \t]+Done by(?:[ \t]+#+)?[ \t]*", line):
             return True
     return False
 
