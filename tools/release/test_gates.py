@@ -235,7 +235,6 @@ class GateProof(unittest.TestCase):
         gh.write_text(f"#!{sys.executable}\n" + r"""
 import json, os, sys
 from pathlib import Path
-from threading import Thread
 args = sys.argv[1:]
 with Path(os.environ["FIXTURE_CALLS"]).open("a") as log:
     log.write(json.dumps(args) + "\n")

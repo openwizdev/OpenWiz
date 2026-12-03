@@ -3,7 +3,7 @@
   "phases": ["pre-candidate", "pre-ship", "post-ship"],
   "live_check_phases": {
     "pre-ship": [3903],
-    "post-ship": [3544, 3799, 3882, 3939]
+    "post-ship": [3544, 3799, 3882, 3925, 3939]
   },
   "gates": [
     {"gate": "milestone-live-checks", "kind": "milestone", "phase": "pre-candidate"},

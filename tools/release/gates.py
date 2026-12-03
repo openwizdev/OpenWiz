@@ -75,7 +75,8 @@ class SameSiteRedirect(HTTPRedirectHandler):
 def https_get(url):
     require(https_url(url), "public page URL is not HTTPS")
     try:
-        with build_opener(SameSiteRedirect()).open(Request(url, method="GET"), timeout=15) as response:
+        request = Request(url, headers={"User-Agent": "openwiz-release-gates"}, method="GET")
+        with build_opener(SameSiteRedirect()).open(request, timeout=15) as response:
             body = response.read(2 * 1024 * 1024 + 1)
             require(len(body) <= 2 * 1024 * 1024, "public response exceeded the read limit")
             size = response.headers.get("Content-Length")
