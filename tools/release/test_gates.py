@@ -197,8 +197,13 @@ print(json.dumps(data))
         }
         old = self.report.read_bytes()
         route = "issues/1112/comments?per_page=100"
-        receipt = self.records.pop(route)
-        for expected in (1, 0):
+        receipt = self.records[route]
+        for pages, why in (
+            (None, "GitHub read failed"),
+            ([*receipt, None], "GitHub returned incomplete pages"),
+            (receipt, ""),
+        ):
+            self.records[route] = pages
             fixture.write_text(json.dumps(self.records))
             output = io.StringIO()
             with (
@@ -207,16 +212,18 @@ print(json.dumps(data))
                 patch.object(Path, "cwd", return_value=self.folder),
                 redirect_stdout(output),
             ):
-                self.assertEqual(gates.main([TITLE, "--phase", "pre-ship", "--json"]), expected)
-            rows = {row["gate"]: row["status"] for row in map(json.loads, output.getvalue().splitlines())}
-            self.assertEqual(rows["live-1111-1112"], "unknown" if expected else "pass")
-            self.assertEqual(rows["release-candidate"], "pass")
-            self.records[route] = receipt
+                self.assertEqual(gates.main([TITLE, "--phase", "pre-ship", "--json"]), 1 if why else 0)
+            rows = {row["gate"]: row for row in map(json.loads, output.getvalue().splitlines())}
+            live_check = rows["live-1111-1112"]
+            self.assertEqual(live_check["status"], "unknown" if why else "pass")
+            if why:
+                self.assertEqual(live_check["why"], why)
+            self.assertEqual(rows["release-candidate"]["status"], "pass")
+            self.assertEqual(self.report.read_bytes(), old)
+            self.assertEqual(self.unrelated.read_text(), "an earlier run\n")
         requests = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertTrue(all(call[:3] == ["api", "--method", "GET"] for call in requests))
-        self.assertEqual(sum(call[-1].endswith(route) for call in requests), 2)
-        self.assertEqual(self.report.read_bytes(), old)
-        self.assertEqual(self.unrelated.read_text(), "an earlier run\n")
+        self.assertEqual(sum(call[-1].endswith(route) for call in requests), 3)
 
     def test_cli_prints_json_lines_and_returns_nonzero_for_required_failures(self):
         cases = (("pass", 0), ("fail", 1), ("unknown", 1), ("deferred", 0))

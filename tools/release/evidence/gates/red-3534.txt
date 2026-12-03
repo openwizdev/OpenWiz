@@ -18,3 +18,8 @@ AssertionError: 'live-1111-1113' unexpectedly found in {'live-1111-1112': 'pass'
 Ran 9 tests in 0.567s
 FAILED (failures=1)
 Exit: 1
+
+Egress inventory regression
+Command: python3 -I -B tools/egress-audit/audit.py
+unlisted: tools/release/gates.py:51 gh api 38cff8da07affed2-1
+Exit: 1
