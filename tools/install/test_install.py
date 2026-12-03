@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -363,6 +364,10 @@ class HarnessSkills(Bundles):
 
 def built_openwiz():
     subprocess.run(['cargo', 'build', '-p', 'openwiz-cli', '--bin', 'openwiz', '--locked'], cwd=ROOT, check=True)
+    target_dir = os.environ.get('CARGO_TARGET_DIR')
+    candidate = (Path(target_dir) if target_dir else ROOT / 'target') / 'debug/openwiz'
+    if candidate.is_file():
+        return candidate
     meta = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--no-deps'], cwd=ROOT,
                           capture_output=True, check=True)
     return Path(json.loads(meta.stdout)['target_directory']) / 'debug/openwiz'
@@ -521,5 +526,25 @@ class LinuxArm(Bundles):
         self.assertIn(f'`{self.ARM}`', contract)
 
 
+def run_parallel():
+    groups = ('Install', 'HarnessSkills', 'InstalledCommand', 'LinuxArm')
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+    def run_group(group):
+        return subprocess.run([sys.executable, '-I', __file__, group], env=env, capture_output=True, text=True)
+    with ThreadPoolExecutor(max_workers=min(len(groups), max(2, os.cpu_count() or 2))) as pool:
+        results = list(pool.map(run_group, groups))
+    failed = 0
+    for group, proc in zip(groups, results):
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            failed = proc.returncode
+    return failed
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main()

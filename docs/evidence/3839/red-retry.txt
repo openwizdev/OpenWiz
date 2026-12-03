@@ -1,0 +1,7 @@
+# Red: the advertised retry after an unreadable saved key host (re-adding that driver) was refused by its own record
+
+$ python3 -I tools/install/drivers/test_fetch.py
+FAIL: test_a_failed_read_or_write_keeps_the_installed_drivers_and_a_retry_succeeds (__main__.FetchTests.test_a_failed_read_or_write_keeps_the_installed_drivers_and_a_retry_succeeds)
+AssertionError: 1 != 0 : {"error": "the saved key host for synthetic-other could not be read", "next": "add that driver again, or remove its folder; nothing was installed"}
+Ran 17 tests in 1.806s
+FAILED (failures=1)

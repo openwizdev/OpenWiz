@@ -241,7 +241,7 @@ class AppAPI:
                 self.reply(404, {'message': 'synthetic: unexpected route'})
 
         self.server = HTTPServer(('127.0.0.1', 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         case.addCleanup(self.server.server_close)
         case.addCleanup(self.server.shutdown)
         self.base = 'http://127.0.0.1:%d' % self.server.server_address[1]

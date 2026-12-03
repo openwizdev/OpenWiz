@@ -1,0 +1,7 @@
+Command: python3 -I tools/personas/test_check_personas.py
+Exit: 1
+AssertionError: 0 != 1 : a missing theme must be refused
+AssertionError: 0 != 1 : the theme ID must match its pack directory
+AssertionError: 0 != 1 : a persona file cannot be a theme
+Ran 3 tests in 0.028s
+FAILED (failures=3)

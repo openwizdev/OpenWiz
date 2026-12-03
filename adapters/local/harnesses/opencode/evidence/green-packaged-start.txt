@@ -1,0 +1,5 @@
+$ python3 -I adapters/local/harnesses/opencode/test_row.py
+pass opencode row: an unreadable packaged row refuses before starting a run
+pass opencode row: the packaged driver starts OpenCode and preserves the existing approval
+pass opencode row: the packaged driver stops the OpenCode run
+exit 0

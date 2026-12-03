@@ -70,6 +70,7 @@ runner = load_runner()
 
 def model_reaches_both_turns(model):
     with runner.ThrowawayMachine(os.path.join(HERE, '..'), 'opencode', 'opencode', FAKE, 'auto') as machine:
+        machine.stage_effort()
         kit = subprocess.run([sys.executable, '-I', os.path.join(runner.KIT_DIR, 'kit.py'), '--driver',
                               machine.driver_path, '--repo', 'example/site', '--ticket', '7', '--harness', 'opencode',
                               '--model', model, '--tracker', machine.tracker, '--wait', '15'], env=machine.env,
