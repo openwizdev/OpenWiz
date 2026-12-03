@@ -268,3 +268,28 @@ fn list_save_reads_the_saved_local_host_without_cloudroom() {
     assert_eq!(snapshot, listed["offered"]);
     assert!(!sandbox.0.join("calls").exists());
 }
+
+#[test]
+fn failed_local_catalogue_read_preserves_an_existing_snapshot() {
+    let sandbox = project();
+    install(&sandbox, "codex");
+    save_host(&sandbox, "local-without-cloudroom-ids");
+    let saved = sandbox.0.join(SNAPSHOT);
+    let before =
+        fs::read(Path::new(ROOT).join("contracts/fixtures/models/list/models-offered.json"))
+            .unwrap();
+    fs::write(&saved, &before).unwrap();
+    let fleet = fs::read(sandbox.0.join(FLEET)).unwrap();
+
+    sandbox.run(&["models", "list", "--save", "--json"]);
+
+    assert_eq!(fs::read(sandbox.0.join(FLEET)).unwrap(), fleet);
+    assert!(
+        fs::read(saved).unwrap() == before,
+        "a failed catalogue read replaced the saved snapshot"
+    );
+    assert!(
+        sandbox.0.join("calls").exists(),
+        "the fake harness was not called"
+    );
+}
