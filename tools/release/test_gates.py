@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 
@@ -83,6 +85,59 @@ class GateProof(unittest.TestCase):
                 self.assertEqual(rows.get("live-1111-1112"), "pass")
                 self.assertTrue(set(rows.values()) <= {"pass", "deferred"})
 
+    def test_public_page_cli_uses_product_agent_and_retries_incomplete_reads(self):
+        pages = {"/showcase/": b"Showcase",
+                 "/changelog/": b'<article class="release"><h2>OpenWiz (0.2.0)</h2></article>'}
+        incomplete = True
+
+        class PageServer(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.headers.get("User-Agent") != "openwiz-release-gates":
+                    self.send_error(403)
+                    return
+                body = pages[self.path]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + int(incomplete)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with HTTPServer(("127.0.0.1", 0), PageServer) as server:
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                local = f"http://127.0.0.1:{server.server_port}"
+                config = (gates.GATE_LISTS / f"{TITLE}.json").read_text()
+                (self.folder / f"{TITLE}.json").write_text(config.replace("https://openwiz.dev", local))
+                report = self.report.read_bytes()
+                unrelated = self.unrelated.read_bytes()
+                real_https_url = gates.https_url
+                local_pages = {local + path for path in pages}
+                with (
+                    patch.object(gates, "GATE_LISTS", self.folder),
+                    patch.object(gates, "gh_output", self.gh),
+                    patch.object(gates, "https_url", lambda url: url in local_pages or real_https_url(url)),
+                    patch.object(Path, "cwd", return_value=self.folder),
+                ):
+                    for incomplete in (True, False):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            code = gates.main([TITLE, "--phase", "post-ship", "--json"])
+                        rows = {row["gate"]: row for row in map(json.loads, output.getvalue().splitlines())}
+                        for name in ("public-showcase", "changelog"):
+                            with self.subTest(gate=name, incomplete=incomplete):
+                                self.assertEqual(rows[name]["status"], "unknown" if incomplete else "pass")
+                                if incomplete:
+                                    self.assertEqual(rows[name]["why"], "public page response was incomplete")
+                        self.assertEqual(code, int(incomplete))
+                        self.assertEqual(self.report.read_bytes(), report)
+                        self.assertEqual(self.unrelated.read_bytes(), unrelated)
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_incomplete_read_does_not_hide_later_spec_and_retry_keeps_evidence(self):
         path = "issues?milestone=25&state=all&per_page=100"
         old = self.report.read_bytes()
@@ -148,14 +203,15 @@ class GateProof(unittest.TestCase):
         self.assertEqual(rows["live-1111-1112"], "pass")
 
     def test_later_live_checks_stay_visible_and_do_not_read_future_receipts(self):
-        ids = (3903, 3544, 3882, 3939)
+        ids = (3903, 3544, 3882, 3925, 3939)
         route = "issues/1111/sub_issues?per_page=100"
         self.records[route][0].extend(issue(n, "open", body="## Done by\nSomeone.") for n in ids)
         for phase, expected in zip(PHASES, [
-            ("deferred",) * 4, ("fail", "deferred", "deferred", "deferred"), ("fail",) * 4,
+            ("deferred",) * 5, ("fail",) + ("deferred",) * 4, ("fail",) * 5,
         ]):
             rows = self.evaluate(phase)
-            self.assertEqual(tuple(rows[f"live-1111-{n}"] for n in ids), expected)
+            with self.subTest(phase=phase):
+                self.assertEqual(tuple(rows[f"live-1111-{n}"] for n in ids), expected)
         self.assertFalse(any("issues/3544/comments" in command[-1] for command in self.calls))
 
     def test_report_requires_current_complete_evidence(self):
@@ -179,6 +235,7 @@ class GateProof(unittest.TestCase):
         gh.write_text(f"#!{sys.executable}\n" + r"""
 import json, os, sys
 from pathlib import Path
+from threading import Thread
 args = sys.argv[1:]
 with Path(os.environ["FIXTURE_CALLS"]).open("a") as log:
     log.write(json.dumps(args) + "\n")
