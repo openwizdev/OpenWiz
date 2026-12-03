@@ -1,0 +1,6 @@
+$ cargo test --locked -p openwiz-tests --test cli-agent context_recommend::cw4_reports_golden_recommendations_with_stable_ids -- --exact
+running 1 test
+test context_recommend::cw4_reports_golden_recommendations_with_stable_ids ... FAILED
+assertion `left == right` failed: full: recommendations and their stable IDs
+  left: Array []
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 155 filtered out; finished in 0.84s

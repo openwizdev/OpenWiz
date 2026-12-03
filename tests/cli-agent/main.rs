@@ -22,6 +22,7 @@ mod schema;
 mod place;
 
 mod context;
+mod context_recommend;
 mod fake_loops;
 mod github_token;
 mod init;
