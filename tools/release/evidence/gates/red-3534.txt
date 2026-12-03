@@ -1,0 +1,12 @@
+Command: python3 -I tools/release/test_gates.py
+FAIL: test_incomplete_read_does_not_hide_later_spec_and_retry_keeps_evidence (__main__.GateProof.test_incomplete_read_does_not_hide_later_spec_and_retry_keeps_evidence)
+AssertionError: None != 'unknown'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='pre-candidate')
+AssertionError: None != 'deferred'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='pre-ship')
+AssertionError: None != 'pass'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='post-ship')
+AssertionError: None != 'pass'
+Ran 2 tests in 0.002s
+FAILED (failures=4)
+Exit: 1
