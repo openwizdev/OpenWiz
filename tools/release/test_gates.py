@@ -136,6 +136,17 @@ class GateProof(unittest.TestCase):
         self.records[route][1][0]["id"] += 1
         self.assertEqual(self.evaluate()["live-1111-1112"], "pass")
 
+    def test_examples_of_done_by_do_not_create_live_gates(self):
+        route = "issues/1111/sub_issues?per_page=100"
+        self.records[route][0].extend([
+            issue(1113, "open", body="An example:\n\n    ## Done by\n"),
+            issue(1114, "open", body="An example:\n\n```md\n## Done by\n```"),
+        ])
+        rows = self.evaluate("pre-candidate")
+        self.assertNotIn("live-1111-1113", rows)
+        self.assertNotIn("live-1111-1114", rows)
+        self.assertEqual(rows["live-1111-1112"], "pass")
+
     def test_later_live_checks_stay_visible_and_do_not_read_future_receipts(self):
         ids = (3903, 3544, 3882, 3939)
         route = "issues/1111/sub_issues?per_page=100"

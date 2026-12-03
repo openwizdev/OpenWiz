@@ -10,3 +10,11 @@ AssertionError: None != 'pass'
 Ran 2 tests in 0.002s
 FAILED (failures=4)
 Exit: 1
+
+Markdown heading regression
+Command: python3 -I tools/release/test_gates.py
+FAIL: test_examples_of_done_by_do_not_create_live_gates (__main__.GateProof.test_examples_of_done_by_do_not_create_live_gates)
+AssertionError: 'live-1111-1113' unexpectedly found in {'live-1111-1112': 'pass', 'live-1111-1113': 'fail', 'driver-bar': 'pass', 'public-showcase': 'pass', 'clean-macos': 'deferred', 'clean-linux': 'deferred', 'launch-video': 'deferred', 'release-candidate': 'deferred', 'changelog': 'deferred'}
+Ran 9 tests in 0.567s
+FAILED (failures=1)
+Exit: 1
