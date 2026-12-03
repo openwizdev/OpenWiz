@@ -28,7 +28,8 @@ class CalibrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "margin.json"
-            path.write_text('{"previous": true}\n', encoding="utf-8")
+            previous = (calibrate.MARGIN_FILE.parent / "fixtures/context-window/answers/margin.json").read_bytes()
+            path.write_bytes(previous)
             other = root / "elsewhere.txt"
             other.write_text("untouched", encoding="utf-8")
             with (patch.dict(os.environ, {"ANTHROPIC_API_KEY": "synthetic-test-key"}),
@@ -39,17 +40,25 @@ class CalibrationTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "positive integer"):
                     calibrate.run(gpt_only=False, write=True)
-                self.assertEqual(path.read_text(encoding="utf-8"), '{"previous": true}\n')
+                self.assertEqual(path.read_bytes(), previous)
                 with patch.object(calibrate, "count_claude", return_value=4):
                     with patch.object(calibrate.os, "replace", side_effect=OSError):
                         with self.assertRaises(OSError):
                             calibrate.run(gpt_only=False, write=True)
-                    self.assertEqual(path.read_text(encoding="utf-8"), '{"previous": true}\n')
+                    self.assertEqual(path.read_bytes(), previous)
                     result = calibrate.run(gpt_only=False, write=True)
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8")), result)
                 self.assertEqual(result["families"]["claude"]["status"], "measured")
                 self.assertEqual(other.read_text(encoding="utf-8"), "untouched")
                 self.assertEqual(sorted(p.name for p in root.iterdir()), ["elsewhere.txt", "margin.json"])
+
+    def test_unreadable_existing_file_stops_before_any_counters_run(self):
+        with (patch.dict(os.environ, {"ANTHROPIC_API_KEY": "synthetic-test-key"}),
+              patch.object(Path, "read_bytes", side_effect=PermissionError),
+              patch.object(calibrate, "public_samples") as samples):
+            with self.assertRaises(PermissionError):
+                calibrate.run(gpt_only=False, write=True)
+            samples.assert_not_called()
 
     def test_missing_key_fails_before_reading_or_writing(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(calibrate, "public_samples") as samples:
