@@ -1,5 +1,9 @@
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,7 +52,7 @@ class GateProof(unittest.TestCase):
         self.add_ticket(3542, "Video: https://example.com/recording")
         self.add_ticket(3560, "Driver release bar: pass", state="open")
         self.statuses = {"https://openwiz.dev/showcase/": (200, ""),
-                         "https://openwiz.dev/changelog/": (200, "<h2>OpenWiz 0.2.0</h2>")}
+                         "https://openwiz.dev/changelog/": (200, '<article class="release"><h2>OpenWiz (<small>0.2.0</small>)</h2></article>')}
         self.calls = []
 
     def add_ticket(self, number, evidence="launch-fleet: complete: synthetic verified receipt", state="closed"):
@@ -66,7 +70,7 @@ class GateProof(unittest.TestCase):
         return json.dumps(value)
 
     def evaluate(self, phase="post-ship"):
-        with patch.object(gates, "git_output", self.gh), patch.object(gates, "https_get", self.statuses.__getitem__):
+        with patch.object(gates, "gh_output", self.gh), patch.object(gates, "https_get", self.statuses.__getitem__):
             return {row["gate"]: row["status"] for row in gates.evaluate(TITLE, phase, self.folder)}
 
     def test_phases_and_end_to_end_receipts(self):
@@ -89,9 +93,130 @@ class GateProof(unittest.TestCase):
         self.add_ticket(1212, state="open")
         self.assertEqual(self.evaluate("pre-candidate").get("live-1211-1212"), "fail")
         self.add_ticket(1212)
+        self.records["issues/1211/sub_issues?per_page=100"][0][0].update(issue(1212))
         self.assertEqual(self.evaluate("pre-candidate").get("live-1211-1212"), "pass")
         self.assertEqual(self.report.read_bytes(), old)
         self.assertEqual(self.unrelated.read_text(), "an earlier run\n")
+
+    def test_required_evidence_fail_and_unknown(self):
+        for route, fail, unknown, name in [
+            ("issues/3539", issue(3539, "open"), None, "clean-macos"),
+            ("issues/3540", issue(3540, "open"), None, "clean-linux"),
+            ("issues/3542", issue(3542, "open"), None, "launch-video"),
+            ("issues/3538", issue(3538, "open"), None, "release-candidate"),
+            ("issues/3560/comments?per_page=100", [[comment("Driver release bar: fail")]], None, "driver-bar"),
+            ("issues/1111/sub_issues?per_page=100",
+             [[issue(1112, "open", body="## Done by\nSomeone.")]],
+             [[issue(1112, body="## Done by\nSomeone.", state_reason=None)]], "live-1111-1112"),
+        ]:
+            good = self.records[route]
+            for value, expected in ((fail, "fail"), (unknown, "unknown")):
+                with self.subTest(gate=name, status=expected):
+                    self.records[route] = value
+                    self.assertEqual(self.evaluate().get(name), expected)
+            self.records[route] = good
+
+        for url, name, fail in (
+            ("https://openwiz.dev/showcase/", "public-showcase", (404, "")),
+            ("https://openwiz.dev/changelog/", "changelog", (200, '<article class="release"><h2>OpenWiz (0.2.01)</h2></article><!-- (0.2.0) -->')),
+        ):
+            good = self.statuses[url]
+            for response, expected in ((fail, "fail"), ((503, ""), "unknown")):
+                with self.subTest(gate=name, status=expected):
+                    self.statuses[url] = response
+                    self.assertEqual(self.evaluate().get(name), expected)
+            self.statuses[url] = good
+
+    def test_duplicate_and_untrusted_receipts_cannot_pass(self):
+        route = "issues/1112/comments?per_page=100"
+        self.records[route] = [[comment("launch-fleet: complete: synthetic", login="synthetic-outsider")]]
+        self.assertEqual(self.evaluate()["live-1111-1112"], "unknown")
+        self.records[route].append([comment("launch-fleet: complete: synthetic")])
+        self.assertEqual(self.evaluate()["live-1111-1112"], "unknown")
+        self.records[route][1][0]["id"] += 1
+        self.assertEqual(self.evaluate()["live-1111-1112"], "pass")
+
+    def test_later_live_checks_stay_visible_and_do_not_read_future_receipts(self):
+        ids = (3903, 3544, 3882, 3939)
+        route = "issues/1111/sub_issues?per_page=100"
+        self.records[route][0].extend(issue(n, "open", body="## Done by\nSomeone.") for n in ids)
+        for phase, expected in zip(PHASES, [
+            ("deferred",) * 4, ("fail", "deferred", "deferred", "deferred"), ("fail",) * 4,
+        ]):
+            rows = self.evaluate(phase)
+            self.assertEqual(tuple(rows[f"live-1111-{n}"] for n in ids), expected)
+        self.assertFalse(any("issues/3544/comments" in command[-1] for command in self.calls))
+
+    def test_report_requires_current_complete_evidence(self):
+        original = self.report.read_text()
+        for contents, expected in [
+            (original.replace('"pass"', '"fail"'), "fail"),
+            (original.replace(TITLE, "0.2.1"), "unknown"),
+            ('{"status":"pass"}', "unknown"),
+            (original.replace('"status"', '"status":"fail","status"'), "unknown"),
+        ]:
+            self.report.write_text(contents)
+            self.assertEqual(self.evaluate()["release-candidate"], expected)
+        self.report.write_text(original)
+        self.records["issues/3538/comments?per_page=100"] = [[comment("Release check report: ../report.json")]]
+        self.assertEqual(self.evaluate()["release-candidate"], "unknown")
+
+    def test_github_cli_refuses_writes_and_retry_keeps_existing_files(self):
+        fixture = self.folder / "api.json"
+        calls = self.folder / "calls.jsonl"
+        gh = self.folder / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + r"""
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path(os.environ["FIXTURE_CALLS"]).open("a") as log:
+    log.write(json.dumps(args) + "\n")
+if args[:3] != ["api", "--method", "GET"]:
+    sys.exit(81)
+endpoint = args[-1].removeprefix("repos/openwizdev/OpenWiz/")
+data = json.loads(Path(os.environ["FIXTURE_API"]).read_text()).get(endpoint)
+if data is None:
+    sys.exit(82)
+print(json.dumps(data))
+""")
+        gh.chmod(0o700)
+        env = {
+            "PATH": str(self.folder) + os.pathsep + os.environ["PATH"],
+            "FIXTURE_API": str(fixture), "FIXTURE_CALLS": str(calls),
+        }
+        old = self.report.read_bytes()
+        route = "issues/1112/comments?per_page=100"
+        receipt = self.records.pop(route)
+        for expected in (1, 0):
+            fixture.write_text(json.dumps(self.records))
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, env),
+                patch.object(gates, "https_get", self.statuses.__getitem__),
+                patch.object(Path, "cwd", return_value=self.folder),
+                redirect_stdout(output),
+            ):
+                self.assertEqual(gates.main([TITLE, "--phase", "pre-ship", "--json"]), expected)
+            rows = {row["gate"]: row["status"] for row in map(json.loads, output.getvalue().splitlines())}
+            self.assertEqual(rows["live-1111-1112"], "unknown" if expected else "pass")
+            self.assertEqual(rows["release-candidate"], "pass")
+            self.records[route] = receipt
+        requests = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertTrue(all(call[:3] == ["api", "--method", "GET"] for call in requests))
+        self.assertEqual(sum(call[-1].endswith(route) for call in requests), 2)
+        self.assertEqual(self.report.read_bytes(), old)
+        self.assertEqual(self.unrelated.read_text(), "an earlier run\n")
+
+    def test_cli_prints_json_lines_and_returns_nonzero_for_required_failures(self):
+        cases = (("pass", 0), ("fail", 1), ("unknown", 1), ("deferred", 0))
+        for status, expected in cases:
+            output = io.StringIO()
+            row = {"gate": "synthetic", "phase": "pre-ship", "status": status, "why": "synthetic"}
+            with patch.object(gates, "evaluate", return_value=[row, {**row, "gate": "second"}]), redirect_stdout(output):
+                code = gates.main([TITLE, "--phase", "pre-ship", "--json"])
+            self.assertEqual(code, expected)
+            self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+                             [row, {**row, "gate": "second"}])
 
 
 if __name__ == "__main__":
