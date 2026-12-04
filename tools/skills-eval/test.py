@@ -435,6 +435,61 @@ class Ledger(unittest.TestCase):
         self.assertEqual(proposed['extra'], {'status': 'observed-used', 'used_by': 'skills/a/references/doc.md'})
 
 
+class TransportRedirectGuard(unittest.TestCase):
+    def test_http_post_refuses_redirect_without_forwarding_credentials(self):
+        import http.server
+        import threading
+        import driver as D
+
+        sink_hits = []
+
+        class Sink(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                sink_hits.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_GET(self):
+                sink_hits.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                pass
+
+        sink = http.server.HTTPServer(('127.0.0.1', 0), Sink)
+        sink_port = sink.server_address[1]
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{sink_port}/leak')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redir = http.server.HTTPServer(('127.0.0.1', 0), Redirector)
+        redir_port = redir.server_address[1]
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (sink, redir)]
+        for t in threads:
+            t.start()
+        try:
+            post = D.http_post('synthetic-test-key', '2023-06-01')
+            with self.assertRaises(D.TransportError) as raised:
+                post(f'http://127.0.0.1:{redir_port}/v1/messages', {'model': 'synthetic'})
+            self.assertIn('302', str(raised.exception))
+            self.assertEqual(sink_hits, [])
+        finally:
+            for s in (redir, sink):
+                s.shutdown()
+                s.server_close()
+
+
 @unittest.skipUnless(all(os.environ.get(k) for k in PIN_ENV), 'set WIZSKILLS_CHECKOUT and WIZSKILLS_COMMIT')
 class CommittedLedger(unittest.TestCase):
     def test_the_committed_ledger_describes_the_pinned_wizskills(self):

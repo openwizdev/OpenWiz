@@ -136,10 +136,10 @@
   {"path": "tools/release/publish.py", "call": "gh release", "site": "79d08d8fb9f5e4e9-1", "reason": "owner-started: publish and read back the release explicitly approved by the maintainer"},
   {"path": "tools/release/pull.py", "call": "gh api", "site": "5269f358a34afd0b-1", "reason": "owner-started: evaluate the release withdrawal operation invoked by the maintainer"},
   {"path": "tools/roadmap/roadmap.py", "call": "gh api", "site": "21efd3e0d3161043-1", "reason": "owner-started: read GitHub roadmap data for the requested roadmap build"},
-  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.urlopen", "site": "364bac563f662ea3-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
+  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.OpenerDirector.open", "site": "fd6c58a2340cce07-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
   {"path": "tools/skills-eval/driver.py", "call": "socket.create_connection", "site": "552ed4d1f0ca328a-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
-  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.urlopen", "site": "3c42d949660da601-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
-  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.urlopen", "site": "5126b638c81c9dc7-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
+  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.OpenerDirector.open", "site": "248d8e1a34e948b3-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
+  {"path": "tools/skills-eval/driver.py", "call": "urllib.request.OpenerDirector.open", "site": "5a7096a9ca7080ec-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
   {"path": "tools/skills-eval/driver.py", "call": "socket.socket.connect", "site": "2103c79db1553a48-1", "reason": "owner-started: make model calls for the expressly requested live skills evaluation"},
   {"path": "tools/typesafe/client.py", "call": "urllib.request.OpenerDirector.open", "site": "2bf54dab735738af-1", "reason": "owner-started: request a TypeSafe decision through the owner's enabled decision tool"},
   {"path": "tools/wizskills/install.py", "call": "git fetch", "site": "cb631948d63f0b2e-1", "reason": "owner-started: fetch the pinned WizSkills release for the requested install"}
