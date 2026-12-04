@@ -1265,6 +1265,20 @@ class Boat(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
 
+    def test_a_review_start_skips_the_git_push_check(self):
+        review = dict(REQUEST, skill='review-ticket')
+        code, out = self.driver('start', review, FAKE_BOAT_PUSH='denied')
+        self.assertEqual(code, 0, out)
+        home = self.env['FAKE_BOAT_STATE'] + '.homes/bx_fake0001'
+        pushes = os.path.join(home, '.fake-github-pushes')
+        with open(pushes) if os.path.exists(pushes) else open(os.devnull) as f:
+            self.assertEqual(f.read().splitlines(), [])
+        for root in ('.claude', '.agents'):
+            self.assertEqual(os.readlink(os.path.join(home, root, 'skills', 'build-ticket')),
+                             os.path.join(home, 'wizskills', 'skills', 'build-ticket'))
+        self.assertEqual(len(self.logged()), 1)
+        self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
+
     def test_the_kits_start_check_names_the_push_fix(self):
         p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site',
                             '--ticket', '7', '--harness', 'claude', '--model', 'claude-opus-5-5',

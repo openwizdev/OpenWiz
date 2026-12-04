@@ -864,7 +864,8 @@ def start(req):
             raise Refused('the driver cannot save run %s; its new sandbox is stopped' % run,
                           UNWRITABLE + ', then start again')  # the cleanup below stops it, or reports why not
         install_skills(state['sandbox'], lock)
-        has_write_access_or_refuse(state['sandbox'], req['repository'], run)
+        if req['skill'] != 'review-ticket':
+            has_write_access_or_refuse(state['sandbox'], req['repository'], run)
         turn, talk = prompt(state, run)
         state['conversation'] = talk
         refuse_a_dead_first_turn(run, turn, settle)
