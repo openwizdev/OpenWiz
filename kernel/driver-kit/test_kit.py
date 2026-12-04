@@ -179,6 +179,120 @@ BAD_MODELS = ['/x', 'x/', 'x//y', 'x/../y', 'x/./y', 'x/ /y', 'x/' + 'm' * 99, '
               'https://host.example/x', 'x/y\n', 'x\\y']
 
 
+PLANTED_SUITE = """import importlib.machinery, importlib.util, os, sys, time, unittest
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader('kit_tests', %r)
+kit_tests = importlib.util.module_from_spec(importlib.util.spec_from_loader('kit_tests', loader))
+loader.exec_module(kit_tests)
+
+
+class Planted(unittest.TestCase):
+    def test_cases(self):
+        for case in kit_tests.share(range(7)):
+            open(os.path.join(os.environ['PLANTED_OUT'], '%%d-%%d' %% (case, os.getpid())), 'w').close()
+
+    def test_breaks(self):
+        if os.environ['PLANTED_BREAK'] == 'exit':
+            os._exit(0)
+        if os.environ['PLANTED_BREAK'] == 'hang':
+            time.sleep(600)
+        self.assertEqual(os.environ['PLANTED_BREAK'], '')
+
+
+if __name__ == '__main__':
+    kit_tests.WORKER_SECONDS = 8
+    sys.exit(kit_tests.run(sys.argv, {'Planted.test_cases': 3}))
+"""
+
+
+SPLIT = {'Kit.test_each_planted_key_driver_fails_with_its_own_line': 8,
+         'Kit.test_a_child_that_lives_only_during_one_call_is_seen_for_each_of_start_wake_and_stop': 6,
+         'Kit.test_a_relative_script_without_a_prefix_or_behind_a_decoy_is_scanned_on_linux_and_macos': 4,
+         'Kit.test_on_macos_a_key_in_an_argument_or_another_variable_is_caught': 4,
+         'Kit.test_a_script_whose_path_holds_a_space_is_scanned_on_linux_and_macos': 2,
+         'Kit.test_each_planted_driver_fails_its_check': 2,
+         'Kit.test_each_status_contract_credential_format_is_caught': 2,
+         'Kit.test_a_child_living_only_during_the_main_start_is_watched_in_every_effort_form_on_linux_and_macos': 2}
+SHARE = os.environ.pop('KIT_SHARE', '')
+WORKER_SECONDS = 900
+
+
+def share(cases):
+    cases = list(cases)
+    if not SHARE:
+        return cases
+    k, n = map(int, SHARE.split('/'))
+    if not 0 <= k < n:
+        raise ValueError('KIT_SHARE is %r, not k/n with k below n' % SHARE)
+    return cases[k::n]
+
+
+def test_names(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from test_names(test)
+        else:
+            yield test.id().partition('.')[2]
+
+
+def run(argv, split):
+    main = sys.modules['__main__']
+    if argv[1:2] == ['--one'] and len(argv) == 3:
+        unittest.main(module=main, argv=[argv[0], argv[2]], verbosity=2)
+    if argv[1:] not in ([], ['--plan']):
+        unittest.main(module=main, argv=argv, verbosity=2)
+    names = sorted(test_names(unittest.defaultTestLoader.loadTestsFromModule(main)))
+    if set(split) - set(names):
+        print('the split names no test: %s' % ', '.join(sorted(set(split) - set(names))), file=sys.stderr)
+        return 1
+    todo = [(n, '%d/%d' % (k, split[n])) for n in sorted(split, key=split.get, reverse=True) for k in range(split[n])]
+    todo += [(n, '') for n in names if n not in split]
+    if argv[1:] == ['--plan']:
+        print('\n'.join(json.dumps(unit) for unit in todo))
+        return 0
+    jobs, lock, failed, units, begun = int(os.environ.get('KIT_JOBS') or os.cpu_count() or 1), threading.Lock(), [], \
+        iter(todo), time.monotonic()
+
+    def work():
+        while True:
+            with lock:
+                unit = next(units, None)
+            if unit is None:
+                return
+            name, part = unit
+            since, why = time.monotonic(), ''
+            p = subprocess.Popen([sys.executable, '-I', os.path.abspath(main.__file__), '--one', name],
+                                 env=dict(os.environ, **({'KIT_SHARE': part} if part else {})), text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                out = p.communicate(timeout=WORKER_SECONDS)[0]
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                out, why = p.communicate()[0], ': the worker ran over %d seconds and was stopped' % WORKER_SECONDS
+            done = re.search(r'^Ran 1 test in [0-9.]+s\n\n(OK(?: \(skipped=1\))?)$', out, re.M)
+            if not why and p.returncode == 0 and not done:
+                why = ': the worker left without finishing its one test'
+            ok = p.returncode == 0 and done and not why
+            with lock:
+                if not ok:
+                    failed.append(unit)
+                print('%s%s ... %s%s (%.1fs)' % (name, part and ' [share %s]' % part, 'skipped' if ok and
+                                                 'skipped' in done.group(1) else 'ok' if ok else 'FAIL', why,
+                                                 time.monotonic() - since), flush=True)
+                if not ok or 'skipped' in done.group(1):
+                    print(out, flush=True)
+
+    threads = [threading.Thread(target=work) for _ in range(max(1, jobs))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print('\n' + '-' * 70 + '\nRan %d tests in %.1fs as %d workers, %d at a time\n\n%s'
+          % (len(names), time.monotonic() - begun, len(todo), max(1, jobs),
+             'FAILED (workers=%d)' % len(failed) if failed else 'OK'))
+    return 1 if failed else 0
+
+
 def efforts(path):
     if not os.path.exists(path):
         return []
@@ -333,7 +447,7 @@ class Kit(unittest.TestCase):
     def test_a_script_whose_path_holds_a_space_is_scanned_on_linux_and_macos(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
         driver = os.path.join(FIXTURES, 'planted', 'key-runtime-spaced-path', 'driver')
-        for python, env in ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos)):
+        for python, env in share(((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos))):
             with self.subTest(python):
                 self.tearDown()
                 self.setUp()
@@ -348,33 +462,33 @@ class Kit(unittest.TestCase):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
         cases = {'key-runtime-relative-spaced': ('shared scripts', 'reader.py'),
                  'key-runtime-decoy-run': ('y', 'reader.py')}
-        for name, script in cases.items():
+        both = ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos))
+        for (name, script), (python, env) in share((c, p) for c in cases.items() for p in both):
             driver = os.path.join(FIXTURES, 'planted', name, 'driver')
-            for python, env in ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos)):
-                with self.subTest(name, python=python):
-                    self.tearDown()
-                    self.setUp()
-                    env = dict(env, PATH=NO_PROC + os.pathsep + self.env['PATH']) if env else {}
-                    code, out, _ = self.keyed(driver, python=python, **env)
-                    path = os.path.realpath(os.path.join(self.folder, 'state', *script))
-                    rel = os.path.relpath(path, os.path.realpath(os.path.dirname(driver)))
-                    self.assertEqual((code, out), (1, PASS[:4] + ['fail token: the file %s, which a process of the '
-                                                                 'driver ran, %s' % (rel, SCRIPT)]))
+            with self.subTest(name, python=python):
+                self.tearDown()
+                self.setUp()
+                env = dict(env, PATH=NO_PROC + os.pathsep + self.env['PATH']) if env else {}
+                code, out, _ = self.keyed(driver, python=python, **env)
+                path = os.path.realpath(os.path.join(self.folder, 'state', *script))
+                rel = os.path.relpath(path, os.path.realpath(os.path.dirname(driver)))
+                self.assertEqual((code, out), (1, PASS[:4] + ['fail token: the file %s, which a process of the '
+                                                             'driver ran, %s' % (rel, SCRIPT)]))
 
     def test_a_child_that_lives_only_during_one_call_is_seen_for_each_of_start_wake_and_stop(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
         driver = os.path.join(FIXTURES, 'planted', 'key-runtime-one-call', 'driver')
-        for call in ('start', 'wake', 'stop'):
-            for python, env in ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos)):
-                with self.subTest(call, python=python):
-                    self.tearDown()
-                    self.setUp()
-                    env = dict(env, PATH=NO_PROC + os.pathsep + self.env['PATH']) if env else {}
-                    code, out, _ = self.keyed(driver, python=python, KIT_ONE_CALL=call, **env)
-                    path = os.path.realpath(os.path.join(self.folder, 'state', 'one-call-reader.py'))
-                    rel = os.path.relpath(path, os.path.realpath(os.path.dirname(driver)))
-                    self.assertEqual((code, out), (1, PASS[:4] + ['fail token: the file %s, which a process of the '
-                                                                 'driver ran, %s' % (rel, SCRIPT)]))
+        both = ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos))
+        for call, (python, env) in share((c, p) for c in ('start', 'wake', 'stop') for p in both):
+            with self.subTest(call, python=python):
+                self.tearDown()
+                self.setUp()
+                env = dict(env, PATH=NO_PROC + os.pathsep + self.env['PATH']) if env else {}
+                code, out, _ = self.keyed(driver, python=python, KIT_ONE_CALL=call, **env)
+                path = os.path.realpath(os.path.join(self.folder, 'state', 'one-call-reader.py'))
+                rel = os.path.relpath(path, os.path.realpath(os.path.dirname(driver)))
+                self.assertEqual((code, out), (1, PASS[:4] + ['fail token: the file %s, which a process of the '
+                                                             'driver ran, %s' % (rel, SCRIPT)]))
 
     @unittest.skipIf(os.geteuid() == 0, 'root lists every folder')
     def test_a_relative_script_in_a_folder_the_kit_cannot_list_is_still_found_in_macos_text(self):
@@ -1010,7 +1124,7 @@ class Kit(unittest.TestCase):
         self.assertFalse(any(canary in leak for leak in k.leaks), k.leaks)
 
     def test_each_planted_key_driver_fails_with_its_own_line(self):
-        for name, lines in dict(PLANTED_KEY, **(LINUX_ONLY if os.path.isdir('/proc/self') else {})).items():
+        for name, lines in share(dict(PLANTED_KEY, **(LINUX_ONLY if os.path.isdir('/proc/self') else {})).items()):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -1018,7 +1132,7 @@ class Kit(unittest.TestCase):
                 self.assertEqual((code, out), (0 if all(x.startswith('pass') for x in lines) else 1, lines))
 
     def test_on_macos_a_key_in_an_argument_or_another_variable_is_caught(self):
-        for name in ('key-in-args', 'key-in-env', 'key-runtime-script', 'key-runtime-relative'):
+        for name in share(('key-in-args', 'key-in-env', 'key-runtime-script', 'key-runtime-relative')):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -1422,23 +1536,23 @@ class Kit(unittest.TestCase):
 
     def test_a_child_living_only_during_the_main_start_is_watched_in_every_effort_form_on_linux_and_macos(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
-        for form in ('undeclared', 'refused', 'key-host'):
-            for python, env in ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos)):
-                with self.subTest(form=form, python=python):
-                    self.tearDown()
-                    self.setUp()
-                    starts = os.path.join(self.folder, 'starts')
-                    driver = os.path.join(FIXTURES, 'start-child', form, 'driver')
-                    if form == 'key-host':
-                        code, out, _ = self.keyed(driver, python=python, FAKE_STARTS=starts, **env)
-                    else:
-                        code, out, _ = self.kit(driver, python, FAKE_STARTS=starts, **env)
-                    self.assertEqual([line.partition(':')[0] for line in out],
-                                     ['pass ' + n for n in CHECKS[:4]] + ['fail token'], out)
-                    self.assertEqual(out[4], 'fail token: ' + IN_ARGS)
-                    with open(starts) as f:
-                        self.assertEqual(len(f.read().split()), 2 if form == 'key-host' else 1,
-                                         "a start ran other than the main start and the key host's effort start")
+        both = ((sys.executable, {}), (os.path.join(NO_PROC, 'python3'), macos))
+        for form, (python, env) in share((f, p) for f in ('undeclared', 'refused', 'key-host') for p in both):
+            with self.subTest(form=form, python=python):
+                self.tearDown()
+                self.setUp()
+                starts = os.path.join(self.folder, 'starts')
+                driver = os.path.join(FIXTURES, 'start-child', form, 'driver')
+                if form == 'key-host':
+                    code, out, _ = self.keyed(driver, python=python, FAKE_STARTS=starts, **env)
+                else:
+                    code, out, _ = self.kit(driver, python, FAKE_STARTS=starts, **env)
+                self.assertEqual([line.partition(':')[0] for line in out],
+                                 ['pass ' + n for n in CHECKS[:4]] + ['fail token'], out)
+                self.assertEqual(out[4], 'fail token: ' + IN_ARGS)
+                with open(starts) as f:
+                    self.assertEqual(len(f.read().split()), 2 if form == 'key-host' else 1,
+                                     "a start ran other than the main start and the key host's effort start")
 
     def test_the_kits_visibility_probe_signals_ready_through_the_macos_shim_and_runs_until_its_stdin_closes(self):
         p = subprocess.run([os.path.join(NO_PROC, 'python3')] + module(os.path.join(HERE, 'kit.py')).PROBE,
@@ -1525,7 +1639,7 @@ class Kit(unittest.TestCase):
             no_real_harness(local)
 
     def test_each_planted_driver_fails_its_check(self):
-        for name, lines in PLANTED.items():
+        for name, lines in share(PLANTED.items()):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -1549,7 +1663,7 @@ class Kit(unittest.TestCase):
     def test_each_status_contract_credential_format_is_caught(self):
         formats = planted('leaks-format').FORMATS
         self.assertLessEqual(set(CONTRACT_FORMATS), set(formats))
-        for name, sample in formats.items():
+        for name, sample in share(formats.items()):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -1739,5 +1853,49 @@ class Kit(unittest.TestCase):
         self.assertNotIn(TOKEN, '\n'.join(out) + err)
 
 
+    def planted_run(self, broken=''):
+        out, path = os.path.join(self.folder, 'out'), os.path.join(self.folder, 'test_planted.py')
+        os.mkdir(out)
+        with open(path, 'w') as f:
+            f.write(PLANTED_SUITE % os.path.abspath(__file__))
+        p = subprocess.run([sys.executable, '-I', path], env=dict(self.env, PLANTED_OUT=out, PLANTED_BREAK=broken,
+                                                                  KIT_JOBS='3'),
+                           capture_output=True, text=True, timeout=120)
+        return p.returncode, p.stdout + p.stderr, sorted(n.split('-') for n in os.listdir(out))
+
+    def test_the_parallel_run_gives_every_case_of_a_split_test_to_exactly_one_worker(self):
+        code, text, cases = self.planted_run()
+        self.assertEqual(code, 0, text)
+        self.assertEqual([c for c, _ in cases], list('0123456'), 'a case ran twice or not at all')
+        self.assertEqual(len({pid for _, pid in cases}), 3, 'the three shares did not each get their own worker')
+        self.assertRegex(text, r'Ran 2 tests in [0-9.]+s as 4 workers, 3 at a time\n\nOK\n$')
+
+    def test_the_parallel_run_fails_when_a_worker_fails_hangs_or_leaves_without_finishing_its_test(self):
+        for broken, why in (('fail', 'Planted.test_breaks ... FAIL'),
+                            ('exit', 'Planted.test_breaks ... FAIL: the worker left without finishing its one test'),
+                            ('hang', 'Planted.test_breaks ... FAIL: the worker ran over 8 seconds and was stopped')):
+            with self.subTest(broken):
+                self.tearDown()
+                self.setUp()
+                code, text, cases = self.planted_run(broken)
+                self.assertEqual(code, 1, text)
+                self.assertIn(why, text)
+                self.assertRegex(text, r'Ran 2 tests in [0-9.]+s as 4 workers, 3 at a time\n\nFAILED \(workers=1\)\n$')
+                self.assertEqual([c for c, _ in cases], list('0123456'), 'a failure stopped the other workers')
+
+    def test_the_parallel_plan_holds_every_test_once_or_once_in_each_of_its_shares(self):
+        p = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--plan'], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        plan = {}
+        for name, part in map(json.loads, p.stdout.splitlines()):
+            plan.setdefault(name, []).append(part)
+        self.assertEqual(sorted(plan), sorted('Kit.' + n for n in unittest.defaultTestLoader.getTestCaseNames(Kit)))
+        split = {name: parts for name, parts in plan.items() if parts != ['']}
+        self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 4, 4, 6, 8], 'the split tests')
+        for name, parts in split.items():
+            self.assertEqual(parts, ['%d/%d' % (k, len(parts)) for k in range(len(parts))], name)
+
+
 if __name__ == '__main__':
-    unittest.main(verbosity=2)
+    sys.exit(run(sys.argv, SPLIT))
