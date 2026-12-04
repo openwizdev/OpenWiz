@@ -53,3 +53,17 @@ python3 -I adapters/boat/test_driver.py      # the fixture tests, on a synthetic
 ```
 
 `fixtures/bin/boat` is a synthetic `boat` CLI. Its JSON Lines follow boat's CLI reference and the owner's live kit run (boat CLI 1.0.103): `boat prompt --json` nests the conversation id under `data` (`{"data": {"conversationId": ...}, "event": "queued"}`), and `boat info --json` nests the sandbox's fields, `state` among them, under a top-level `sandbox` key (`{"sandbox": {"id": ..., "state": "running"}}`), as live boat answered twice. With `FAKE_BOAT_INFO=flat` it prints the older flat answer, a top-level `state` (`{"id": ..., "state": "running"}`), which the driver still reads. `boat prompt --help --no-update` prints `fixtures/prompt-help.txt`, a synthetic level list in the layout boat CLI 1.0.105 prints; with `FAKE_BOAT_HELP=live` it prints `fixtures/prompt-help-1.0.105.txt`, that version's own output, and with `FAKE_BOAT_HELP=bare` the help without its level list. The live runs are in `evidence/live-*.txt`.
+
+## Usage
+
+`adapters/boat/driver usage` implements [driver v1's optional `usage` command](../../kernel/driver.v1.md#optional-usage) and answers in [usage v1](../../contracts/usage.v1.md) (`openwiz.usage.v1`). It validates the `{"accounts": [...]}` JSON object on stdin, refuses unknown fields or credential-shaped values without calling `boat`, and reads only `boat limits --json` through your signed-in `boat` CLI. It never starts, wakes, or resumes a sandbox, never writes to `$OPENWIZ_BOAT_STATE`, and never reads harness meters inside sandboxes.
+
+The answer carries one Boat plan lane (`boat:plan:default`, `source: "boat limits"`): remaining plan time in `seconds` (`left`), the `Plan period` share used (`used_percent`), and the period end in whole-second UTC (`resets_at`). Auth failures report `signed-out`; a missing `boat` CLI, timeout, command failure, or unreadable, incomplete, duplicate, or ambiguous `limits` payload reports `unavailable` with `reason: "probe-failed"` and `message: "probe failed"`, never zero. Organisation ids, account ids, emails, and raw `boat` diagnostics are never emitted.
+
+The synthetic `limits` answer in `fixtures/bin/boat` matches boat CLI 1.0.105 and Boat Public API v1 [`GET /limits`](https://docs.boat.dev/api/reference/account/get-boat-limits) (`subscriptionQuotaSeconds`, `subscriptionRemainingSeconds`, `subscriptionCurrentPeriodEnd`, and `planIncluded`).
+
+```sh
+python3 -I adapters/boat/test_usage.py
+PATH="$PWD/adapters/boat/fixtures/bin:$PATH" FAKE_BOAT_STATE=/tmp/boat-usage.json \
+  python3 -I kernel/driver-kit/usage_check.py --driver adapters/boat/driver
+```
