@@ -531,9 +531,16 @@ const INIT_LAUNCHER: &str = "../crates/cli/src/init.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3065#issuecomment-7077406386
 const MODELS_ACL_LISTER: &str = "../crates/cli/src/models.rs";
 
+const GHOST_DRAFT: &str = "../crates/cli/src/ghost/draft.rs";
+const GHOST_DRAFT_TEST: &str = "../crates/cli/tests/ghost_draft.rs";
+
 #[test]
 fn allowlist_source_contracts_preserve_original_cases() {
-    let cases: [(&str, fn()); 13] = [
+    let cases: [(&str, fn()); 14] = [
+        (
+            "ghost_draft_launchers_reject_planted_widening",
+            ghost_draft_launchers_reject_planted_widening,
+        ),
         (
             "init_interpreter_exception_rejects_planted_widening",
             init_interpreter_exception_rejects_planted_widening,
@@ -650,6 +657,9 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             .canonicalize()
             .expect("canonical L3 source")
     };
+    let ghost_draft = canonical_loop(GHOST_DRAFT);
+    let ghost_draft_test = canonical_loop(GHOST_DRAFT_TEST);
+    let mut ghost_checked = [false; 2];
     let loop_repository = canonical_loop(LOOP_REPOSITORY);
     let mut checked_loops = [false; 1];
     for (path, text) in product_sources() {
@@ -698,6 +708,16 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             !text.contains("run_models_listing_acls"),
             "{path:?} injects a models ACL lister"
         );
+        if canonical == ghost_draft || canonical == ghost_draft_test {
+            let integration_test = canonical == ghost_draft_test;
+            assert_eq!(
+                ghost_draft_launch_problems(&text, integration_test),
+                Vec::<String>::new(),
+                "{path:?}"
+            );
+            ghost_checked[usize::from(integration_test)] = true;
+            continue;
+        }
         if canonical == app_transport_tests {
             let app_text = fs::read_to_string(&app).unwrap();
             assert_eq!(
@@ -748,6 +768,7 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     );
     assert!(init_launched, "{INIT_LAUNCHER} was not checked");
     assert!(models_listed, "{MODELS_ACL_LISTER} was not checked");
+    assert_eq!(ghost_checked, [true; 2], "both GS5 launch sites checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
 
@@ -1809,6 +1830,147 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
 "#,
     );
     problems
+}
+
+fn ghost_draft_launch_problems(text: &str, integration_test: bool) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[("Command", 2), ("Command::new(", 1), ("processas", 0)],
+    );
+    if integration_test {
+        l3_counts(
+            &mut problems,
+            &code,
+            &[
+                ("process::", 2),
+                (".status(", 1),
+                (".spawn(", 0),
+                (".output(", 0),
+                (".exec(", 0),
+                (
+                    &l3_compact(
+                        r#"
+                    let exe = std::env::current_exe().expect("exe");
+                    let status = Command::new(&exe)
+                        .arg("--exact")
+                        .arg("inner_egress")
+                        .arg("--test-threads=1")
+                        .arg("--nocapture")
+                        .current_dir(&dir)
+                        .env("PATH", &canary)
+                        .env("HOME", &dir)
+                        .env("TMPDIR", &dir)
+                        .env("PYTHONDONTWRITEBYTECODE", "1")
+                        .env("GHOST_DRAFT_INNER", "egress")
+                        .stdin(Stdio::null())
+                        .status().expect("spawn inner");
+                    "#,
+                    ),
+                    1,
+                ),
+            ],
+        );
+    } else {
+        l3_counts(
+            &mut problems,
+            &code,
+            &[
+                ("process::", 1),
+                ("run_harness", 2),
+                ("configured_cli", 2),
+                ("cli_allowed", 2),
+                ("cli:configured_cli(settings)", 1),
+                ("letSome(cli)=self.cli.clone()else", 1),
+                ("run_harness(&cli,&prompt)", 1),
+                (".spawn(", 1),
+                (".status(", 0),
+                (".output(", 0),
+                (".exec(", 0),
+                (
+                    &l3_compact(
+                        r#"
+                    let mut child = Command::new(cli)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn().map_err(|_| ())?;
+                    "#,
+                    ),
+                    1,
+                ),
+            ],
+        );
+        l3_exact_function(
+            &mut problems,
+            &code,
+            "fn configured_cli(bytes: &[u8]) -> Option<PathBuf>",
+            r#"fn configured_cli(bytes: &[u8]) -> Option<PathBuf> {
+                let value = parse_unique(bytes).ok()?;
+                let obj = exact(&value, &["cli"])?;
+                let path = PathBuf::from(non_empty(obj.get("cli")?)?);
+                cli_allowed(&path).then_some(path)
+            }"#,
+        );
+        l3_exact_function(
+            &mut problems,
+            &code,
+            "fn cli_allowed(path: &Path) -> bool",
+            r#"fn cli_allowed(path: &Path) -> bool {
+                if !path.is_absolute()
+                    || path.components().any(|part| matches!(part, Component::ParentDir))
+                {
+                    return false;
+                }
+                let Ok(meta) = fs::metadata(path) else {
+                    return false;
+                };
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }"#,
+        );
+    }
+    problems
+}
+
+fn ghost_draft_launchers_reject_planted_widening() {
+    let source = include_str!("../../crates/cli/src/ghost/draft.rs");
+    let test = include_str!("../../crates/cli/tests/ghost_draft.rs");
+    assert_eq!(
+        ghost_draft_launch_problems(source, false),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        ghost_draft_launch_problems(test, true),
+        Vec::<String>::new()
+    );
+
+    for (text, is_test, from, to) in [
+        (source, false, "Command::new(cli)", r#"Command::new("sh")"#),
+        (
+            source,
+            false,
+            ".stdin(Stdio::piped())",
+            r#".arg("--extra").stdin(Stdio::piped())"#,
+        ),
+        (source, false, "!path.is_absolute()", "false"),
+        (source, false, "self.cli.clone()", "request_cli()"),
+        (
+            source,
+            false,
+            "use std::thread;",
+            "use std::process as alternate; use std::thread;",
+        ),
+        (test, true, "Command::new(&exe)", r#"Command::new("sh")"#),
+        (test, true, ".arg(\"inner_egress\")", ".arg(\"other_test\")"),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "missing unique {from}");
+        assert!(
+            !ghost_draft_launch_problems(&text.replacen(from, to, 1), is_test).is_empty(),
+            "accepted {to}"
+        );
+    }
 }
 
 fn models_lister_problems(text: &str) -> Vec<String> {
