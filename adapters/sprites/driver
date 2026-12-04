@@ -245,6 +245,14 @@ def holds(*args):
     return subprocess.run(['git'] + list(args), capture_output=True).returncode == 0
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect())
+
+
 class GitHub:
     def __init__(self, base, repo):
         self.base, self.repo = base.rstrip('/'), repo
@@ -256,7 +264,7 @@ class GitHub:
             headers={'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
                      'User-Agent': 'openwiz-push', 'Content-Type': 'application/json'})
         try:
-            with urllib.request.urlopen(request, timeout=120) as answer:
+            with _NO_REDIRECT.open(request, timeout=120) as answer:
                 return answer.status, json.loads(answer.read() or b'null')
         except urllib.error.HTTPError as e:
             try:
@@ -411,11 +419,20 @@ def path(run, name):
 
 
 def private_state():
+    if os.path.islink(STATE):
+        raise PermissionError('the state folder is a symlink')
     os.makedirs(STATE, mode=0o700, exist_ok=True)
-    os.chmod(STATE, 0o700)
-    found = os.stat(STATE)
-    if found.st_uid != os.getuid() or found.st_mode & 0o077:
-        raise PermissionError('the state folder is not owner-only')
+    fd = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        found = os.fstat(fd)
+        if found.st_uid != os.getuid():
+            raise PermissionError('the state folder is not owner-only')
+        os.fchmod(fd, 0o700)
+        found = os.fstat(fd)
+        if found.st_uid != os.getuid() or found.st_mode & 0o077:
+            raise PermissionError('the state folder is not owner-only')
+    finally:
+        os.close(fd)
 
 
 def private(name, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC):
