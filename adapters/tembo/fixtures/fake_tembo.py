@@ -8,14 +8,21 @@ import time
 import urllib.parse
 
 KEY_PATH = '/.openwiz/hostkey-test-key'
+
+
 GITHUB = {'type': 'github', 'displayName': 'GitHub', 'integrationId': '00000000-0000-4000-8000-000000000001'}
+
+
+def repo(rid, owner, name, kind, url):
+    provider = GITHUB if kind == 'github' else {
+        'type': kind, 'displayName': 'synthetic', 'integrationId': '00000000-0000-4000-8000-0000000000e1'}
+    return {'id': rid, 'owner': owner, 'name': name, 'url': url, 'provider': provider}
+
+
 REPOSITORIES = [
-    {'id': '00000000-0000-4000-8000-0000000000a1', 'owner': 'example', 'name': 'site-old',
-     'url': 'https://github.com/example/site-old', 'provider': GITHUB},
-    {'id': '00000000-0000-4000-8000-0000000000a2', 'owner': 'Example', 'name': 'Site',
-     'url': 'https://github.com/Example/Site', 'provider': GITHUB},
-    {'id': '00000000-0000-4000-8000-0000000000a3', 'owner': 'other', 'name': 'site',
-     'url': 'https://github.com/other/site', 'provider': GITHUB},
+    repo('00000000-0000-4000-8000-0000000000a1', 'example', 'site-old', 'github', 'https://github.com/example/site-old'),
+    repo('00000000-0000-4000-8000-0000000000a2', 'Example', 'Site', 'github', 'https://github.com/Example/Site'),
+    repo('00000000-0000-4000-8000-0000000000a3', 'other', 'site', 'github', 'https://github.com/other/site'),
 ]
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 NOTE = '\n'.join(['<!-- openwiz:status v1 -->', 'agent: builder', 'state: working', 'harness: %s', 'model: %s',
@@ -116,14 +123,11 @@ class FakeTembo:
         if method == 'GET' and path == '/v1/repositories':
             term = q.get('search', [''])[0].lower()
             items = [r for r in self.repositories if term in (r['owner'] + '/' + r['name']).lower()]
-            limit = int(q.get('limit', ['50'])[0])
-            cursor = q.get('cursor', [None])[0]
-            if cursor is not None:
-                ids = [r['id'] for r in items]
-                items = items[ids.index(cursor) + 1:] if cursor in ids else []
-            page = items[:limit]
-            next_cursor = page[-1]['id'] if len(items) > limit else None
-            return 200, {'items': page, 'nextCursor': next_cursor}
+            limit, cursor = int(q.get('limit', ['50'])[0]), q.get('cursor', [None])[0]
+            at = next((i + 1 for i, r in enumerate(items) if r['id'] == cursor), len(items)) if cursor else 0
+            page = items[at:at + limit]
+            more = at + limit < len(items)
+            return 200, {'items': page, 'nextCursor': page[-1]['id'] if more else None}
         if method == 'POST' and path == '/v1/sessions':
             allowed = {'agent', 'agentOptions', 'codeRepositoryIds', 'description', 'id', 'queueRightAway'}
             sid = (body or {}).get('id')

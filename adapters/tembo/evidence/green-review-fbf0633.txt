@@ -1,0 +1,13 @@
+Green run for review finding R1 at fbf0633, after the kit's effort probe moved to the kit's synthetic repository.
+$ env -u OPENWIZ_GITHUB_APP_KEY python3 -I adapters/tembo/test_driver.py Driver.test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list
+.
+----------------------------------------------------------------------
+Ran 1 test in 2.505s
+
+OK
+$ env -u OPENWIZ_GITHUB_APP_KEY python3 -I adapters/tembo/test_driver.py
+Ran 29 tests: OK
+$ env -u OPENWIZ_GITHUB_APP_KEY python3 -I kernel/driver-kit/test_kit.py
+Ran 67 tests: OK
+$ env -u OPENWIZ_GITHUB_APP_KEY python3 -I kernel/driver-kit/test_hostkey.py
+Ran 25 tests: OK

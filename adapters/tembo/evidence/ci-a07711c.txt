@@ -1,0 +1,32 @@
+CI at head a07711c1: two required checks red, every other check green.
+
+Red (privacy): the public privacy gate refused rule T3 at
+adapters/tembo/test_driver.py line 219, in the head's tree. Cause: the
+user-part case of test_start_matches_only_the_plain_github_address wrote its
+synthetic address with a one-letter user part, which reads as an email
+address outside the synthetic forms the gate allows.
+Fix: the case now uses the gate's allowed synthetic user part. The test's
+meaning is unchanged: an address with a user part is not a match.
+
+  $ python3 -I tools/privacy-check/check.py --tree .      (before)
+  T3 staged:"adapters/tembo/test_driver.py":219
+  $ python3 -I tools/privacy-check/check.py --tree .      (after)
+  literals: not used
+
+Still red after this commit, by the gate's design: it reads the tree of every
+commit after the merge-base with main, and the earlier head a07711c1 stays in
+that range. Asked on the ticket.
+
+Red (changelog): "product change needs changes/<ticket>.md or the reviewed
+no-changelog label". Cause: main already held changes/2578.md from its
+earlier copy of this driver, so after the merge of main this pull request's
+own file list carried a product change and no changelog line.
+Fix: the line is corrected to say what this pull request adds (answers the
+driver cannot check are refused), so it is in the file list again.
+
+  $ python3 -I tools/release/entry.py --repo . -- changes/2578.md
+  entry: pass (1 changelog line)
+
+  $ env -u OPENWIZ_GITHUB_APP_KEY python3 -I adapters/tembo/test_driver.py
+  Ran 34 tests
+  OK

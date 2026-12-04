@@ -27,8 +27,8 @@ NO_EFFORT = ("this host can't set effort: remove the effort for this harness in 
              "it at the host's default")
 KEYCHAIN_TOOLS_SPELLED_IN_PARTS = re.compile(rb'(?<![\w-])(secur' + rb'ity|secret' + rb'-tool)(?![\w-])')
 KIT_PASS = ['pass version: openwiz:records v1, and the schema is driver v1',
-            'pass start: the run posted builder status note 2; effort: refused for claude-code with the '
-            'refusal text, as the README says',
+            'pass start: the run posted builder status note 2; effort: refused for claude-code with the refusal text, '
+            'as the README says',
             'pass wake: the run edited builder status note 2',
             'pass stop: the run ended, and a wake after it is refused',
             'pass token: no login or token passed through the driver, and on start, wake and stop the tembo '
@@ -104,7 +104,7 @@ class Driver(unittest.TestCase):
     def posts(self):
         return [p for m, p in self.host.calls() if m != 'GET']
 
-    def kit(self, repo='example/site', harness='claude-code', effort=None):
+    def kit(self, harness='claude-code', repo='example/site', effort=None):
         cmd = [sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', repo, '--ticket', '7',
                '--harness', harness, '--model', 'synthetic-model-1', '--tracker', self.tracker, '--wait', '8']
         if effort is not None:
@@ -115,6 +115,13 @@ class Driver(unittest.TestCase):
     def test_kit_passes_all_five_on_the_fake_host(self):
         code, out, err = self.kit()
         self.assertEqual((out, err), (KIT_PASS, ''))
+        self.assertEqual(code, 0)
+
+    def test_kit_passes_all_five_for_codex_at_its_default_medium_effort(self):
+        code, out, err = self.kit('codex')
+        want = list(KIT_PASS)
+        want[1] = "pass start: the run posted builder status note 2; effort: medium reached the kit's fake tembo host"
+        self.assertEqual((out, err), (want, ''))
         self.assertEqual(code, 0)
 
     def test_codex_kit_passes_with_a_different_outer_repository(self):
@@ -130,6 +137,17 @@ class Driver(unittest.TestCase):
         [session] = self.host.sessions.values()
         self.assertEqual(session['request']['agent'], 'codex:synthetic-model-1')
         self.assertEqual(session['request']['agentOptions'], {'reasoningLevel': 'high'})
+
+    def test_kit_passes_codex_on_a_repository_its_own_fake_host_does_not_list(self):
+        self.use(repositories=[fake.repo('00000000-0000-4000-8000-0000000000a4', 'example', 'throwaway', 'github',
+                                         'https://github.com/example/throwaway')])
+        code, out, err = self.kit('codex', 'example/throwaway')
+        want = list(KIT_PASS)
+        want[1] = "pass start: the run posted builder status note 2; effort: medium reached the kit's fake tembo host"
+        self.assertEqual((out, err), (want, ''))
+        self.assertEqual(code, 0)
+        self.assertEqual([s['request']['codeRepositoryIds'] for s in self.host.sessions.values()],
+                         [['00000000-0000-4000-8000-0000000000a4']])
 
     def test_every_request_reaches_the_host_with_the_key_header_only(self):
         run = self.started()
@@ -189,6 +207,31 @@ class Driver(unittest.TestCase):
             'next': 'leave only one GitHub integration connected to example/site in Tembo, then start again'}))
         self.assertEqual(self.posts(), [])
 
+    def test_start_picks_the_github_repository_not_a_same_named_gitlab_one(self):
+        gitlab = fake.repo('00000000-0000-4000-8000-0000000000c1', 'example', 'site', 'gitlab',
+                           'https://gitlab.com/example/site')
+        self.use(repositories=[gitlab] + fake.REPOSITORIES)
+        run = self.started()
+        self.assertEqual(self.host.sessions[run]['request']['codeRepositoryIds'], [REPO])
+
+    def test_start_matches_only_the_plain_github_address(self):
+        for url in ('https://github.com/example/site?x=1', 'https://github.com/example/site#x',
+                    'https://github.com:8443/example/site', 'https://user@github.com/example/site',
+                    'https://github.com//example/site', 'https://[github.com/example/site'):
+            self.use(repositories=[dict(fake.REPOSITORIES[1], url=url)])
+            self.assertEqual(self.driver('start', START), (1, {
+                'error': 'Tembo has no connected repository example/site',
+                'next': 'connect example/site to Tembo (Settings, Integrations, GitHub), then start again'}), url)
+            self.assertEqual((self.posts(), self.host.sessions), ([], {}), url)
+
+    def test_start_refuses_two_github_rows_for_one_repository(self):
+        twin = dict(fake.REPOSITORIES[1], id='00000000-0000-4000-8000-0000000000c2')
+        self.use(repositories=fake.REPOSITORIES + [twin])
+        self.assertEqual(self.driver('start', START), (1, {
+            'error': 'Tembo has more than one connected GitHub repository for example/site',
+            'next': 'leave only one GitHub integration connected to example/site in Tembo, then start again'}))
+        self.assertEqual((self.posts(), self.host.sessions), ([], {}))
+
     def test_start_follows_repository_pagination_cursor(self):
         filler = [{'id': '00000000-0000-4000-8000-%012d' % i, 'owner': 'other-%d' % i, 'name': 'site',
                    'url': 'https://github.com/other-%d/site' % i, 'provider': fake.GITHUB}
@@ -214,6 +257,23 @@ class Driver(unittest.TestCase):
         self.assertEqual(out['error'], self.unreadable('GET', '/v1/repositories', 200))
         self.assertEqual(self.posts(), [])
 
+    def test_start_follows_the_cursor_to_a_later_page(self):
+        others = [fake.repo('00000000-0000-4000-8000-%012d' % (1000 + i), 'other%d' % i, 'site', 'github',
+                            'https://github.com/other%d/site' % i) for i in range(100)]
+        self.use(repositories=others + fake.REPOSITORIES)
+        run = self.started()
+        self.assertEqual(self.host.sessions[run]['request']['codeRepositoryIds'], [REPO])
+        gets = [p for m, p in self.host.calls() if m == 'GET' and p.startswith('/v1/repositories')]
+        self.assertEqual(len(gets), 2, gets)
+        self.assertIn('cursor=', gets[1])
+
+    def test_start_refuses_a_cursor_that_repeats(self):
+        page = {'items': [], 'nextCursor': '00000000-0000-4000-8000-0000000000d1'}
+        self.host.replies = {('GET', '/v1/repositories'): (200, page, False)}
+        self.assertEqual(self.driver('start', START), (1, {
+            'error': self.unreadable('GET', '/v1/repositories', 200), 'next': "check Tembo's status, then retry"}))
+        self.assertEqual(self.posts(), [])
+
     def test_start_accepts_provider_qualified_model_up_to_100_chars(self):
         model = 'openai/' + 'm' * 93
         self.assertEqual(len(model), 100)
@@ -222,6 +282,14 @@ class Driver(unittest.TestCase):
         code, out = self.driver('start', dict(START, harness='codex', model=model + 'x'))
         self.assertEqual(code, 1)
         self.assertEqual(out['error'], 'model is not valid')
+
+    def test_start_takes_the_schema_s_qualified_and_long_model_ids(self):
+        for model in ('openai/gpt-5.5', 'a' * 100):
+            run = self.started(harness='codex', model=model)
+            self.assertEqual(self.host.sessions[run]['request']['agent'], 'codex:' + model)
+        for model in ('a' * 101, 'openai//x', '/x', 'x/'):
+            self.assertEqual(self.driver('start', dict(START, model=model)), (1, {
+                'error': 'model is not valid', 'next': 'fix model as `driver schema` shows'}))
 
     def test_start_refuses_a_repository_tembo_has_not_connected(self):
         code, out = self.driver('start', dict(START, repository='example/elsewhere'))
@@ -355,19 +423,22 @@ class Driver(unittest.TestCase):
         self.assertEqual((self.host.sessions[run]['level'], self.host.sessions[run]['messages']), (1, []))
 
     def test_an_unreadable_repository_list_refuses_start(self):
-        good = {'id': REPO, 'owner': 'example', 'name': 'site',
-                'url': 'https://github.com/example/site', 'provider': fake.GITHUB}
-        for code, body in ((200, None), (200, {}), (200, []), (200, {'items': None, 'nextCursor': None}),
-                           (200, {'items': {}, 'nextCursor': None}),
+        good = fake.REPOSITORIES[1]
+        unowned = {k: v for k, v in good.items() if k != 'owner'}
+        for code, body in ((200, None), (200, {}), (200, []), (200, {'items': None}), (200, {'items': {}}),
+                           (200, {'items': [None]}), (200, {'items': [dict(good, id=1)]}),
+                           (200, {'items': [dict(good, name=None)]}), (200, {'items': [dict(good, owner=7)]}),
+                           (200, {'items': [good, 'x']}), (200, {'items': [unowned], 'nextCursor': None}),
+                           (200, {'items': [dict(good, url=None)], 'nextCursor': None}),
+                           (200, {'items': [dict(good, provider=None)], 'nextCursor': None}),
+                           (200, {'items': [dict(good, provider={'type': 7})], 'nextCursor': None}),
+                           (200, {'items': [good]}), (200, {'items': [good], 'nextCursor': 7}),
+                           (200, {'items': None, 'nextCursor': None}), (200, {'items': {}, 'nextCursor': None}),
                            (200, {'items': [None], 'nextCursor': None}),
                            (200, {'items': [dict(good, id=1)], 'nextCursor': None}),
                            (200, {'items': [dict(good, name=None)], 'nextCursor': None}),
                            (200, {'items': [dict(good, owner=7)], 'nextCursor': None}),
                            (200, {'items': [dict(good, url=7)], 'nextCursor': None}),
-                           (200, {'items': [dict(good, provider=None)], 'nextCursor': None}),
-                           (200, {'items': [dict(good, provider={'type': 7})], 'nextCursor': None}),
-                           (200, {'items': [good]}),
-                           (200, {'items': [good], 'nextCursor': 7}),
                            (200, {'items': [good], 'nextCursor': ''}),
                            (200, {'items': [good, 'x'], 'nextCursor': None}), (201, {'items': [good]})):
             self.host.replies = {('GET', '/v1/repositories'): (code, body, False)}
@@ -431,7 +502,8 @@ class Driver(unittest.TestCase):
                  (('DELETE', archive), 200, {'deleted': False, 'id': run}), (('DELETE', archive), 200, None),
                  (('DELETE', archive), 200, {'deleted': 1, 'id': run}), (('DELETE', archive), 200, {'deleted': True}),
                  (('DELETE', archive), 200, {'deleted': True, 'id': other}), (('DELETE', archive), 404, {}),
-                 (('DELETE', archive), 404, {'deleted': True, 'id': run}), (('DELETE', archive), 204, None)]
+                 (('DELETE', archive), 404, {'deleted': True, 'id': run}),
+                 (('DELETE', archive), 204, None)]
         for (method, path), code, body in cases:
             self.host.replies = {(method, path): (code, body, False)}
             why = self.unreadable(method, path, code) if code in (200, 404) else \
