@@ -65,6 +65,7 @@ PRIORITY = (
     'extra-file', 'missing-file', 'member-mode', 'member-sha256',
     'driver-name', 'release-identity', 'kit-schema', 'readme',
 )
+INTEGRITY_REFUSAL = 'fetch integrity refused: Driver fetcher: driver.tar.gz'
 REASONS = {
     'archive-sha256': (
         'the archive does not match the pinned checksum',
@@ -138,7 +139,10 @@ class Malformed(Exception):
 
 
 def refuse_reason(kind):
-    raise Refused(*REASONS[kind])
+    detail, next_step = REASONS[kind]
+    if kind == 'asset-repository':
+        raise Refused(detail, next_step)
+    raise Refused(INTEGRITY_REFUSAL, f'{detail}. {next_step}')
 
 
 def unique(pairs):
@@ -504,7 +508,7 @@ def prepare(package, publisher, kind, client, kit_schema, receipt_date, key_host
         refuse_reason('checksums')
     manifest = manifest_of(manifest_bytes)
     if manifest is None:
-        raise Refused('the manifest does not match the driver package contract',
+        raise Refused(INTEGRITY_REFUSAL,
                       'do not use this release; its manifest must name the three files')
     failures, readme = judge(package, manifest, archive, kit_schema)
     if failures:
