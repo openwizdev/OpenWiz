@@ -99,6 +99,21 @@ if not worker:
         child.wait()
         print(step['line'], flush=True)
         sys.exit(step['exit'])
+    if os.environ.get('FAKE_DETACH'):
+        # A daemon's double fork: a worker in its own session, its output on /dev/null, orphaned at once.
+        middle = os.fork()
+        if middle == 0:
+            os.setsid()
+            daemon = os.fork()
+            if daemon == 0:
+                null = os.open(os.devnull, os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(null, fd)
+                os.execvp('sleep', ['sleep', '120'])
+            with open(os.environ['FAKE_DETACH'], 'a') as f:
+                f.write('%d\n' % daemon)
+            os._exit(0)
+        os.waitpid(middle, 0)
     subprocess.Popen([sys.executable, sys.argv[0], '--worker'] + args, start_new_session=True,
                      env=dict(os.environ, FAKE_TURN=str(os.getpid())), stdin=subprocess.DEVNULL)
     sys.exit(0)
