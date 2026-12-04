@@ -1,0 +1,18 @@
+{
+  "repository": "openwizdev/OpenWiz",
+  "phases": ["pre-candidate", "pre-ship", "post-ship"],
+  "live_check_phases": {
+    "pre-ship": [3903],
+    "post-ship": [3544, 3799, 3882, 3925, 3939]
+  },
+  "gates": [
+    {"gate": "milestone-live-checks", "kind": "milestone", "phase": "pre-candidate"},
+    {"gate": "driver-bar", "kind": "driver", "phase": "pre-candidate", "ticket": 3560},
+    {"gate": "public-showcase", "kind": "page", "phase": "pre-candidate", "url": "https://openwiz.dev/showcase/"},
+    {"gate": "clean-macos", "kind": "completion", "phase": "pre-ship", "ticket": 3539},
+    {"gate": "clean-linux", "kind": "completion", "phase": "pre-ship", "ticket": 3540},
+    {"gate": "launch-video", "kind": "video", "phase": "pre-ship", "ticket": 3542},
+    {"gate": "release-candidate", "kind": "report", "phase": "pre-ship", "ticket": 3538},
+    {"gate": "changelog", "kind": "changelog", "phase": "post-ship", "url": "https://openwiz.dev/changelog/"}
+  ]
+}

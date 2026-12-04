@@ -1,0 +1,45 @@
+Command: python3 -I tools/release/test_gates.py
+FAIL: test_incomplete_read_does_not_hide_later_spec_and_retry_keeps_evidence (__main__.GateProof.test_incomplete_read_does_not_hide_later_spec_and_retry_keeps_evidence)
+AssertionError: None != 'unknown'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='pre-candidate')
+AssertionError: None != 'deferred'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='pre-ship')
+AssertionError: None != 'pass'
+FAIL: test_phases_and_end_to_end_receipts (__main__.GateProof.test_phases_and_end_to_end_receipts) (phase='post-ship')
+AssertionError: None != 'pass'
+Ran 2 tests in 0.002s
+FAILED (failures=4)
+Exit: 1
+
+Markdown heading regression
+Command: python3 -I tools/release/test_gates.py
+FAIL: test_examples_of_done_by_do_not_create_live_gates (__main__.GateProof.test_examples_of_done_by_do_not_create_live_gates)
+AssertionError: 'live-1111-1113' unexpectedly found in {'live-1111-1112': 'pass', 'live-1111-1113': 'fail', 'driver-bar': 'pass', 'public-showcase': 'pass', 'clean-macos': 'deferred', 'clean-linux': 'deferred', 'launch-video': 'deferred', 'release-candidate': 'deferred', 'changelog': 'deferred'}
+Ran 9 tests in 0.567s
+FAILED (failures=1)
+Exit: 1
+
+Egress inventory regression
+Command: python3 -I -B tools/egress-audit/audit.py
+unlisted: tools/release/gates.py:51 gh api 38cff8da07affed2-1
+Exit: 1
+
+Review R1 and R2 regressions
+Command: python3 -I tools/release/test_gates.py GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads GateProof.test_later_live_checks_stay_visible_and_do_not_read_future_receipts
+FAIL: test_public_page_cli_uses_product_agent_and_retries_incomplete_reads (__main__.GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads) (gate='public-showcase', incomplete=True)
+AssertionError: 'public page could not be verified' != 'public page response was incomplete'
+FAIL: test_public_page_cli_uses_product_agent_and_retries_incomplete_reads (__main__.GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads) (gate='changelog', incomplete=True)
+AssertionError: 'public page could not be verified' != 'public page response was incomplete'
+FAIL: test_public_page_cli_uses_product_agent_and_retries_incomplete_reads (__main__.GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads) (gate='public-showcase', incomplete=False)
+AssertionError: 'unknown' != 'pass'
+FAIL: test_public_page_cli_uses_product_agent_and_retries_incomplete_reads (__main__.GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads) (gate='changelog', incomplete=False)
+AssertionError: 'unknown' != 'pass'
+FAIL: test_public_page_cli_uses_product_agent_and_retries_incomplete_reads (__main__.GateProof.test_public_page_cli_uses_product_agent_and_retries_incomplete_reads)
+AssertionError: 1 != 0
+FAIL: test_later_live_checks_stay_visible_and_do_not_read_future_receipts (__main__.GateProof.test_later_live_checks_stay_visible_and_do_not_read_future_receipts) (phase='pre-candidate')
+AssertionError: Tuples differ: ('deferred', 'deferred', 'deferred', 'fail', 'deferred') != ('deferred', 'deferred', 'deferred', 'deferred', 'deferred')
+FAIL: test_later_live_checks_stay_visible_and_do_not_read_future_receipts (__main__.GateProof.test_later_live_checks_stay_visible_and_do_not_read_future_receipts) (phase='pre-ship')
+AssertionError: Tuples differ: ('fail', 'deferred', 'deferred', 'fail', 'deferred') != ('fail', 'deferred', 'deferred', 'deferred', 'deferred')
+Ran 2 tests in 0.577s
+FAILED (failures=7)
+Exit: 1
