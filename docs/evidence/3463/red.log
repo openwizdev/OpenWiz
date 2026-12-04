@@ -1,0 +1,34 @@
+FF.
+======================================================================
+FAIL: test_every_issue_number_is_a_link_to_that_issue (__main__.ReportLinks.test_every_issue_number_is_a_link_to_that_issue)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "docs/evidence/3463/check_report_links.py", line 59, in test_every_issue_number_is_a_link_to_that_issue
+    self.assertEqual(problems(self.text), [])
+AssertionError: Lists differ: ['3: bare #3463', '3: bare #3456', '17: ba[743 chars]287'] != []
+
+First list contains 44 additional elements.
+First extra element 0:
+'3: bare #3463'
+
+Diff is 927 characters long. Set self.maxDiff to None to see it.
+
+======================================================================
+FAIL: test_findings_table_links_each_of_the_11_findings (__main__.ReportLinks.test_findings_table_links_each_of_the_11_findings)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "docs/evidence/3463/check_report_links.py", line 64, in test_findings_table_links_each_of_the_11_findings
+    self.assertEqual(finding_rows(self.text), want)
+AssertionError: Lists differ: ['#4853', '#4854', '#4855', '#4856', '#4858[51 chars]863'] != ['[#4853](https://github.com/openwizdev/Ope[634 chars]63)']
+
+First differing element 0:
+'#4853'
+'[#4853](https://github.com/openwizdev/OpenWiz/issues/4853)'
+
+Diff is 847 characters long. Set self.maxDiff to None to see it.
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+FAILED (failures=2)
+exit 1
