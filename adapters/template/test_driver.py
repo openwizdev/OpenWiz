@@ -666,6 +666,7 @@ class Template(unittest.TestCase):
             with self.subTest(lsof_fails=broken):
                 self.tearDown()
                 self.setUp()
+                open(self.hold, 'w').close()
                 macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
                 code, out = self.call('start', START, **macos)
                 self.assertEqual(code, 0, out)
