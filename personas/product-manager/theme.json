@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "product-manager",
+  "light": {"background": "#FCF4F6", "surface": "#FFFFFF", "text": "#34192A", "muted": "#6C4E5E", "accent": "#9C2A5B", "border": "#E1C6D0"},
+  "dark": {"background": "#24131C", "surface": "#371F2C", "text": "#FDEEF4", "muted": "#D3AEBE", "accent": "#F5A3C4", "border": "#6B4758"},
+  "sounds": {
+    "needs_you": {"waveform": "sine", "frequency_hz": 587, "duration_ms": 100, "gain": 0.045},
+    "status": {"waveform": "triangle", "frequency_hz": 494, "duration_ms": 55, "gain": 0.02}
+  },
+  "room": {"palette": ["#371F2C", "#F5A3C4", "#E1C6D0"], "lighting": "Bright morning light on a board of pinned notes.", "mood": ["clear", "upbeat"]}
+}

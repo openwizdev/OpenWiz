@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 INSTALL = Path(__file__).resolve().parents[2]
@@ -387,6 +388,211 @@ class Path_(Installer):
         self.assertEqual(link.read_text(), 'synthetic user program')
         code, value = self.run_entry('link', '--root', str(self.base / 'nothing'), '--yes')
         self.assertEqual(code, 5)
+        self.assertIn('no packaged install here', value['reason'])
+        self.assertNotIn('FileNotFoundError', value['reason'])
+
+    def test_link_and_skills_refuse_uninstalled_roots_without_leaking_file_not_found(self):
+        missing = self.base / 'missing-root'
+        empty = self.base / 'empty-root'
+        empty.mkdir(mode=0o700)
+        for root in (missing, empty):
+            for argv in (('link', '--root', str(root)),
+                         ('link', '--root', str(root), '--yes'),
+                         ('skills', '--root', str(root))):
+                with self.subTest(argv=argv):
+                    code, value = self.run_entry(*argv)
+                    self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                    self.assertIn('no packaged install here', value['reason'])
+                    self.assertNotIn('FileNotFoundError', value['reason'])
+        broken = self.base / 'broken-root'
+        os.symlink(self.base / 'nonexistent-target', broken)
+        for cmd in ('link', 'skills'):
+            with self.subTest(broken=cmd):
+                code, value = self.run_entry(cmd, '--root', str(broken))
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn('symlink or non-directory ancestor', value['reason'])
+        public_root = self.base / 'public-root'
+        public_root.mkdir(mode=0o755)
+        public_root.chmod(0o755)
+        code, value = self.run_entry('link', '--root', str(public_root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('path must be private', value['reason'])
+
+    def test_remove_previews_and_deletes_matching_bin_link_allowing_relink_at_new_root(self):
+        self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET, '--root', str(self.root))
+        link = self.home / '.local/bin/openwiz'
+        code, value = self.run_entry('link', '--root', str(self.root), '--yes')
+        self.assertEqual((code, value['outcome']), (0, 'linked'), value)
+
+        code, preview = self.run_entry('remove', '--root', str(self.root))
+        self.assertEqual((code, preview['outcome']), (0, 'preview'), preview)
+        self.assertIn(str(link), preview['delete'])
+        self.assertTrue(link.is_symlink())
+
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertIn(str(link), removed['delete'])
+        self.assertFalse(os.path.lexists(link))
+
+        second = self.base / 'root-two'
+        code, value = self.run_entry('install', '--assets', str(self.assets('assets-two')),
+                                     '--target', TARGET, '--root', str(second))
+        self.assertEqual((code, value['outcome']), (0, 'installed'), value)
+        code, relinked = self.run_entry('link', '--root', str(second), '--yes')
+        self.assertEqual((code, relinked['outcome']), (0, 'linked'), relinked)
+        self.assertEqual(os.readlink(link), str(second / 'current/openwiz'))
+
+    def test_remove_never_deletes_foreign_file_or_other_root_bin_link(self):
+        self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET, '--root', str(self.root))
+        link = self.home / '.local/bin/openwiz'
+        link.parent.mkdir(parents=True, exist_ok=True)
+        other_target = str(self.base / 'other-root/current/openwiz')
+        os.symlink(other_target, link)
+
+        code, preview = self.run_entry('remove', '--root', str(self.root))
+        self.assertEqual((code, preview['outcome']), (0, 'preview'), preview)
+        self.assertNotIn(str(link), preview['delete'])
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertNotIn(str(link), removed['delete'])
+        self.assertEqual(os.readlink(link), other_target)
+
+        os.unlink(link)
+        link.write_text('synthetic user program')
+        self.run_entry('install', '--assets', str(self.assets('assets-again')),
+                       '--target', TARGET, '--root', str(self.root))
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertNotIn(str(link), removed['delete'])
+        self.assertEqual(link.read_text(), 'synthetic user program')
+
+    def linked_remove_fixture(self, name):
+        root = self.base / name
+        self.assertEqual(self.run_entry('install', '--assets', str(self.assets(name + '-assets')),
+                                       '--target', TARGET, '--root', str(root))[0], 0)
+        self.assertEqual(self.run_entry('link', '--root', str(root), '--yes')[0], 0)
+        return root, self.home / '.local/bin/openwiz'
+
+    def test_remove_preserves_path_entries_replaced_after_selection(self):
+        unlink = os.unlink
+        for kind in ('file', 'directory', 'other-target', 'same-target', 'missing',
+                     'bin-directory', 'bin-symlink', 'local-directory', 'local-symlink'):
+            with self.subTest(kind=kind):
+                self.home = self.base / ('home-' + kind)
+                self.home.mkdir()
+                with patch.dict(os.environ, {'HOME': str(self.home)}):
+                    root, link = self.linked_remove_fixture(kind)
+                    target = str(root / 'current/openwiz')
+                    saved = self.base / ('saved-' + kind)
+                    entry_path = link
+                    if kind.startswith('bin-'):
+                        entry_path = link.parent
+                    elif kind.startswith('local-'):
+                        entry_path = link.parent.parent
+                    foreign = self.base / ('foreign-' + kind)
+                    if kind == 'local-symlink':
+                        (foreign / 'bin').mkdir(parents=True)
+                        (foreign / 'bin/openwiz').symlink_to(target)
+                    elif kind == 'bin-symlink':
+                        foreign.mkdir()
+                        (foreign / 'openwiz').symlink_to(target)
+
+                    def replace(path, **kwargs):
+                        if path == root / 'current':
+                            entry_path.rename(saved)
+                            if kind == 'file':
+                                link.write_text('user file')
+                            elif kind == 'directory':
+                                link.mkdir()
+                                (link / 'keep').write_text('user data')
+                            elif kind in ('same-target', 'other-target'):
+                                link.symlink_to(target if kind == 'same-target' else foreign)
+                            elif kind.endswith('-symlink'):
+                                entry_path.symlink_to(foreign)
+                            elif kind.endswith('-directory'):
+                                link.parent.mkdir(parents=True)
+                                link.symlink_to(target)
+                        return unlink(path, **kwargs)
+
+                    with patch.object(os, 'unlink', side_effect=replace):
+                        code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                    if kind == 'file':
+                        self.assertTrue(link.is_file(), 'replacement regular file was deleted')
+                        self.assertEqual(link.read_text(), 'user file')
+                    elif kind == 'directory':
+                        self.assertTrue((link / 'keep').is_file(), 'replacement directory was deleted')
+                        self.assertEqual((link / 'keep').read_text(), 'user data')
+                    elif kind != 'missing':
+                        self.assertTrue(link.is_symlink(), 'replacement symlink was deleted')
+                        self.assertEqual(os.readlink(link), str(foreign) if kind == 'other-target' else target)
+                    self.assertEqual((code, result['outcome']), (0, 'removed'))
+                    self.assertNotIn(str(link), result['delete'])
+                    self.assertEqual(result['kept'], [] if kind == 'missing' else [str(link)])
+
+    def test_remove_unlinks_relative_to_the_pinned_bin_directory(self):
+        root, link = self.linked_remove_fixture('pinned')
+        original_bin = self.base / 'original-bin'
+        bin_info = link.parent.stat()
+        unlink = os.unlink
+
+        def move_bin(path, **kwargs):
+            fd = kwargs.get('dir_fd')
+            if path == link or (path == link.name and fd is not None and os.path.samestat(os.fstat(fd), bin_info)):
+                link.parent.rename(original_bin)
+                link.parent.mkdir()
+                link.write_text('replacement tool')
+            return unlink(path, **kwargs)
+
+        with patch.object(os, 'unlink', side_effect=move_bin):
+            code, result = self.run_entry('remove', '--root', str(root), '--yes')
+        self.assertTrue(link.is_file(), 'replacement in the new bin directory was deleted')
+        self.assertEqual(link.read_text(), 'replacement tool')
+        self.assertFalse(os.path.lexists(original_bin / link.name))
+        self.assertEqual((code, result['outcome']), (0, 'removed'))
+
+    def test_remove_reports_path_io_errors_and_retries_without_losing_user_data(self):
+        unlink, readlink = os.unlink, os.readlink
+        for failure in ('initial-read', 'recheck-read', 'unlink'):
+            with self.subTest(failure=failure):
+                root, link = self.linked_remove_fixture(failure)
+                sibling = link.parent / 'user-tool'
+                sibling.write_text('keep this tool')
+                bin_info = link.parent.stat()
+                deleting = False
+
+                def fail_read(path, **kwargs):
+                    if (path in (link, link.name)
+                            and (failure == 'initial-read' or (failure == 'recheck-read' and deleting))):
+                        raise OSError(errno.EIO, 'test read failure')
+                    return readlink(path, **kwargs)
+
+                def fail_unlink(path, **kwargs):
+                    nonlocal deleting
+                    if path == root / 'current':
+                        deleting = True
+                    fd = kwargs.get('dir_fd')
+                    in_bin = fd is not None and os.path.samestat(os.fstat(fd), bin_info)
+                    if failure == 'unlink' and (path == link or (path == link.name and in_bin)):
+                        raise OSError(errno.EIO, 'test write failure')
+                    return unlink(path, **kwargs)
+
+                with patch.object(os, 'readlink', side_effect=fail_read), patch.object(
+                        os, 'unlink', side_effect=fail_unlink):
+                    code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                self.assertTrue(link.is_symlink(), 'unvalidated PATH link was deleted')
+                self.assertEqual(code, 5)
+                if failure == 'initial-read':
+                    self.assertEqual(result['outcome'], 'refused')
+                    self.assertTrue((root / 'current').is_symlink())
+                else:
+                    self.assertEqual(result['outcome'], 'partial')
+                    self.assertNotIn(str(link), result['delete'])
+                    self.assertIn(str(root / 'current'), result['delete'])
+                    self.assertIn(str(link), result['reason'])
+                code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                self.assertEqual((code, result['outcome']), (0, 'removed'))
+                self.assertFalse(os.path.lexists(link))
+                self.assertEqual(sibling.read_text(), 'keep this tool')
 
 
 class EarlyChannel(Installer):

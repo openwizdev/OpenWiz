@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use openwiz_adapter_cloudroom::allowlist::{
     Invocation, LoopAgentArgs, LoopCreateArgs, LoopReschedule, LoopTrigger, LoopUpdateArgs,
@@ -590,6 +591,27 @@ fn allowlist_source_contracts_preserve_original_cases() {
         eprintln!("TA2 case: p08a_allowlist_static::{name}");
         proof();
     }
+}
+
+#[test]
+fn ghost_sidecar_restricts_allowlisted_requests_to_configured_loopback_ports() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let result = Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-I",
+            "tools/ghost-t3/test_sidecar.py",
+            "GuardTests.test_host_route_payload_and_target_guards",
+            "GuardTests.test_redirects_are_refused_and_token_never_follows",
+            "GuardTests.test_debug_discovery_refuses_redirect_and_retries_the_same_port",
+        ])
+        .output()
+        .expect("run the sidecar loopback proofs");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {

@@ -1,0 +1,17 @@
+$ python3 -I kernel/driver-kit/test_hostkey.py KeyUse
+FAIL: test_successful_requests_append_name_and_utc_time_to_owner_only_log (__main__.KeyUse.test_successful_requests_append_name_and_utc_time_to_owner_only_log)
+AssertionError: False is not true : the request did not record its key use
+FAIL: test_unwritable_log_and_unset_variable_leave_existing_data_alone (__main__.KeyUse.test_unwritable_log_and_unset_variable_leave_existing_data_alone)
+AssertionError: 1 != 2 : retry did not append one entry
+Ran 2 tests in 1.212s
+FAILED (failures=2)
+Exit: 1
+
+$ python3 -I tools/github-app/test_token_service.py KeyUseTests
+FAIL: test_mints_append_only_app_key_name_and_utc_time_at_mode_0600 (__main__.KeyUseTests.test_mints_append_only_app_key_name_and_utc_time_at_mode_0600)
+AssertionError: False is not true : the mint did not record its key use
+FAIL: test_short_key_use_write_preserves_old_lines_and_allows_retry (__main__.KeyUseTests.test_short_key_use_write_preserves_old_lines_and_allows_retry)
+AssertionError: b'devin 2026-01-01T00:00:00Z\n' != b'devin 2026-01-01T00:00:00Z\ngithub-app 1970-01-01T00:16:40Z\n'
+Ran 2 tests in 0.397s
+FAILED (failures=2)
+Exit: 1

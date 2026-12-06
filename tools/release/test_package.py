@@ -265,6 +265,14 @@ class Package(unittest.TestCase):
             assets = {row['path'] for row in json.loads(Path(str(output) + '.json').read_bytes())['assets']}
             self.assertEqual(sorted(before - assets), [])
             self.assertEqual([p for p in assets if p.startswith('runtime/adapters/template/')], [])
+            bundled = {
+                f'runtime/adapters/{folder.name}/{name}'
+                for folder in (ROOT / 'adapters').iterdir()
+                if folder.is_dir() and folder.name != 'template'
+                and (folder / 'driver').is_file() and (folder / 'schema.json').is_file()
+                for name in ('driver', 'schema.json')
+            }
+            self.assertEqual(sorted(bundled - assets), [])
 
     def test_a_malformed_release_json_stops_the_build_and_is_named(self):
         listed = lambda *names: json.dumps({'extra_files': names}).encode()

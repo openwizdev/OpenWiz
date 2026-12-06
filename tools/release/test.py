@@ -1287,6 +1287,9 @@ def load_tests(loader, tests, pattern):
     return tests
 
 
+_RELEASE_DIR = str(Path(__file__).resolve().parent)
+if sys.path[:1] != [_RELEASE_DIR]:
+    sys.path.insert(0, _RELEASE_DIR)
 from test_export_review import ExportFindings
 
 HEAVIEST_FIRST = (
@@ -1375,13 +1378,42 @@ class ReleaseRunner(unittest.TestCase):
             patched.cli_source = override / "release"
             self.addCleanup(patched.doCleanups)
             patched.setUp()
-            self.assertTrue((patched.cli.parent / "override-marker.txt").is_file())
+            self.assertEqual((patched.cli.parent / "override-marker.txt").read_text(), "synthetic override\n")
 
             default = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
             self.addCleanup(default.doCleanups)
             default.setUp()
             self.assertFalse((default.cli.parent / "override-marker.txt").exists())
             self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
+
+    def test_cli_override_does_not_leak_to_parallel_release_checks(self):
+        _release_check_template()
+        stop = threading.Event()
+        errors, leaked = [], []
+
+        def worker():
+            while not stop.is_set():
+                case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+                try:
+                    case.setUp()
+                    if (case.cli.parent / "override-marker.txt").exists():
+                        leaked.append(str(case.cli.parent))
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                finally:
+                    case.doCleanups()
+
+        with ThreadPoolExecutor(3) as pool:
+            futures = [pool.submit(worker) for _ in range(3)]
+            try:
+                for _ in range(15):
+                    self.test_patched_cli_overrides_cached_template_tools()
+            finally:
+                stop.set()
+            for future in futures:
+                future.result()
+        self.assertEqual(errors, [])
+        self.assertEqual(leaked, [])
 
 
 def collect_tests():

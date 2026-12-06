@@ -10,6 +10,7 @@ mod dirs;
 
 mod cli_build_script;
 mod dependencies;
+mod egress_audit;
 mod evidence_outside_crates;
 mod fixture_scan;
 mod schema_conformance;

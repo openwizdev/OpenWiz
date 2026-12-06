@@ -426,6 +426,53 @@ class Kit(unittest.TestCase):
         self.assertEqual(list(k.run_processes()), [])
         self.assertEqual(k.leaks, [], 'a process that has exited is skipped')
 
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_an_exiting_process_in_the_proc_cwd_teardown_window_is_not_a_leak(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        k = kit.Kit.__new__(kit.Kit)
+        k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+        k.table = lambda: {'424242': (os.getpid(), os.getuid(), [k.mark], [sys.executable, ''], 0, 12345)}
+
+        def missing(pid, tries=kit.HIDDEN_TRIES):
+            raise FileNotFoundError(2, 'No such file or directory', '/proc/%s/cwd' % pid)
+        k.folder_of = missing
+
+        checks = []
+
+        def exiting(pid, since=None):
+            checks.append((pid, since))
+            return len(checks) == 1
+        k.running = exiting
+        self.assertEqual(list(k.run_processes()), [])
+        self.assertEqual(k.leaks, [], 'a process exiting between exit_fs and exit_notify is not a leak')
+        self.assertEqual(checks, [('424242', 12345), ('424242', 12345)])
+
+        k.leaks = []
+        k.running = lambda pid, since=None: True
+        self.assertEqual(list(k.run_processes()), [])
+        self.assertEqual(k.leaks, ["the kit could not read a process of the driver's working folder, so it cannot "
+                                   "check it"])
+
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_a_reused_pid_after_folder_read_failure_is_not_a_leak(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        with open('/proc/%d/stat' % child.pid) as f:
+            real_since = int(f.read().rpartition(')')[2].split()[19])
+        stale_since = real_since + 1
+        for error in (FileNotFoundError(2, 'No such file or directory'), PermissionError(13, 'Permission denied')):
+            k = kit.Kit.__new__(kit.Kit)
+            k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+            k.table = lambda: {str(child.pid): (os.getpid(), os.getuid(), [k.mark], [sys.executable, ''], 0, stale_since)}
+
+            def failed(pid, tries=kit.HIDDEN_TRIES, err=error):
+                raise err
+            k.folder_of = failed
+            self.assertEqual(list(k.run_processes()), [])
+            self.assertEqual(k.leaks, [], 'a reused pid with a different start time is not a leak')
+
     def test_the_kit_trusts_only_its_own_interpreter_not_one_on_path(self):
         fake = os.path.join(self.folder, 'bin')
         os.makedirs(fake)
@@ -439,6 +486,35 @@ class Kit(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         own = {os.path.realpath(x) for x in (sys.executable, getattr(sys, '_base_executable', sys.executable))}
         self.assertEqual(set(p.stdout.split()), own, p.stderr)
+
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_retrying_a_failed_folder_read_preserves_collected_paths(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        k = kit.Kit.__new__(kit.Kit)
+        k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+        cwd = os.path.realpath(self.folder)
+        previous = os.path.join(cwd, 'previous.py')
+        current = os.path.join(cwd, 'current.py')
+        for path in (previous, current):
+            with open(path, 'w') as script:
+                script.write('\n')
+        k.runtime = {previous}
+        k.table = lambda: {'424242': (os.getpid(), os.getuid(), [k.mark], [sys.executable, 'current.py', ''], 0, 12345)}
+        k.running = lambda pid, since=None: True
+
+        def missing(pid):
+            raise FileNotFoundError()
+
+        k.folder_of = missing
+        k.collect_runtime()
+        self.assertEqual(k.runtime, {previous})
+        failure = ["the kit could not read a process of the driver's working folder, so it cannot check it"]
+        self.assertEqual(k.leaks, failure)
+
+        k.folder_of = lambda pid: cwd
+        k.collect_runtime()
+        self.assertEqual(k.runtime, {previous, current})
+        self.assertEqual(k.leaks, failure)
 
     def test_a_helper_without_a_visible_environment_row_is_not_trusted(self):
         kit = module(os.path.join(HERE, 'kit.py'))

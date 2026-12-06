@@ -1,4 +1,5 @@
 pub mod agent_help;
+pub mod context;
 pub mod fleet;
 pub mod fleets;
 #[cfg(test)]

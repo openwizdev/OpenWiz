@@ -25,6 +25,21 @@ For `add`, a pin needs no extra answer. A verified listing needs
 `--answer yes`. A listed driver needs `--answer install-unverified`
 after the warning.
 
+A listing's optional `key_host` block (the
+[driver package contract](../../../contracts/driver-package.v1.md#records))
+is shown in the confirmation as the host's address and key names. The yes
+approves them with the driver, and the install saves them as
+`drivers/<name>/key-host.json` beside `approval.json`, the record the key
+helper `kernel/driver-kit/hostkey.py` reads. The fetcher refuses, before
+the yes and with nothing installed, a key host whose variable or keychain
+entry the build's `kernel/driver-kit/hosts.json` or another installed
+driver already uses, or whose driver name is a kernel host. A saved key
+host the key helper would refuse (unreadable, not a private file, or bound
+to an approval other than the driver's `approval.json`) stops add and
+update until that driver is added again or removed. On update, a changed
+key host needs its own yes. A first-party pin carries no key host, so a
+pinned copy keeps the key host the user already approved for that driver.
+
 Update checks the selected build for a core driver or first-party pin
 before looking at WizMarket. An approved listing driver can move to a
 newer verified release automatically if its repository and publisher

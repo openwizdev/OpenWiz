@@ -430,6 +430,49 @@ class FactoryTests(ServiceFixture):
             self.assertEqual(self.control("start", {"OPENWIZ_GITHUB_APP_MODE": "public"}).returncode, 1)
 
 
+class KeyUseTests(ServiceFixture):
+    def test_mints_append_only_app_key_name_and_utc_time_at_mode_0600(self):
+        path = self.state / 'key-use.log'
+        with fake_github(self.pem, REQUESTS["installed"]) as (url, calls, fake):
+            for count in (1, 2):
+                done = self.mint(url, SMALL, {"OPENWIZ_KEY_USE_LOG": str(path)})
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertEqual(ASKER.open(json.loads(done.stdout)["sealed_token"]), fake["token"])
+                self.assert_nothing_exposed(fake["token"], done.stdout, done.stderr)
+                self.assertEqual(sum(method == "POST" for method, _, _ in calls), count)
+                self.assertTrue(path.is_file(), "the mint did not record its key use")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                expected = datetime.fromtimestamp(NOW, timezone.utc).strftime("github-app %Y-%m-%dT%H:%M:%SZ")
+                self.assertEqual(path.read_text(encoding="utf-8").splitlines(keepends=True), [expected + "\n"] * count)
+
+    def test_short_key_use_write_preserves_old_lines_and_allows_retry(self):
+        path = self.state / 'key-use.log'
+        prior = b"devin 2026-01-01T00:00:00Z\n"
+        path.write_bytes(prior)
+        path.chmod(0o600)
+        short_write = """
+import os
+write = os.write
+def partial(fd, data):
+    if isinstance(data, bytes) and data.startswith(b"github-app "):
+        return write(fd, data[:10])
+    return write(fd, data)
+os.write = partial
+""" + CLOCK
+        env = {"OPENWIZ_KEY_USE_LOG": str(path)}
+        with fake_github(self.pem, REQUESTS["installed"]) as (url, calls, fake):
+            for settings, script in (({}, None), (env, short_write), (env, None)):
+                done = self.mint(url, SMALL, settings, script=script)
+                self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+                self.assertEqual(ASKER.open(json.loads(done.stdout)["sealed_token"]), fake["token"])
+                self.assert_nothing_exposed(fake["token"], done.stdout, done.stderr)
+                if not settings or script:
+                    self.assertEqual(path.read_bytes(), prior)
+            self.assertEqual(sum(method == "POST" for method, _, _ in calls), 3)
+        expected = datetime.fromtimestamp(NOW, timezone.utc).strftime("github-app %Y-%m-%dT%H:%M:%SZ\n").encode()
+        self.assertEqual(path.read_bytes(), prior + expected)
+
+
 class NeverExposedTests(ServiceFixture):
     def test_the_log_and_state_hold_no_token_and_the_key_and_log_stay_owner_only(self):
         with fake_github(self.pem, REQUESTS["installed"]) as (url, _calls, fake):

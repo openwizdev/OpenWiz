@@ -481,7 +481,10 @@ def check_login_env(env, row):
     code, said = env.start(FAKE_CLI_SIGNED_OUT='1', **{name: value})
     if not (said.get('next') == want or said.get('next', '').startswith(want + '; ')):
         raise Fail('login_env', 'a signed-out first turn\'s next does not name both sign-in routes: ' + want)
+    before = len(env.records())
     code, out = env.start(FAKE_CLI_RECORD_ONLY='1', FAKE_CLI_ENV=name, **{name: value})
+    if code == 0:
+        until(lambda: len(env.records()) > before)
     env.driver('stop', out)
     turns = env.records()
     saved = []
@@ -499,7 +502,10 @@ def check_login_env(env, row):
 def check_effort(env, row):
     table = row['effort'] if isinstance(row['effort'], dict) else {}
     for value, setting in table.items():
+        before = len(env.records())
         code, out = env.start(effort=value, FAKE_CLI_RECORD_ONLY='1')
+        if code == 0:
+            until(lambda: len(env.records()) > before)
         turns = env.records()
         if code:
             raise Fail('effort', 'a start with effort %s was refused' % value)
@@ -571,7 +577,12 @@ def rows_read_first_turn_output(planted):
     example = (planted, 'example', 'example-cli', os.path.join(planted, 'example', 'fake'), 'auto')
     with ThrowawayMachine(*example, clone_says='{"session": {"id": "clone-0000"}}') as env:
         code, out = env.start(FAKE_CLI_RECORD_ONLY='1')
+        if code == 0:
+            until(lambda: len(env.records()) >= 1
+                  and not any(local.running(t) for t in env.state_of(out['run']).get('turns', [])))
         woke = env.driver('wake', out) if code == 0 else (1, {})
+        if woke[0] == 0:
+            until(lambda: len(env.records()) >= 2)
         env.driver('stop', out)
         turns = env.records()
         ok = woke[0] == 0 and len(turns) == 2 and turns[1]['session'] == turns[0]['session'] != 'clone-0000'
@@ -581,10 +592,31 @@ def rows_read_first_turn_output(planted):
         ok = ok and code == 0
     with ThrowawayMachine(*example) as env:
         code, out = env.start(FAKE_CLI_RECORD_ONLY='1', FAKE_CLI_PRELUDE='{"session": {"id": null}}')
+        if code == 0:
+            until(lambda: len(env.records()) >= 1)
         woke = env.driver('wake', out) if code == 0 else (0, {})
         env.driver('stop', out)
         ok = ok and woke[0] == 1 and 'no session id' in woke[1].get('error', '') and len(env.records()) == 1
     return ok
+
+
+def rows_read_first_turn_output_waits_for_slow_woken_turn(planted):
+    with tempfile.TemporaryDirectory(prefix='slow-wake-') as rows:
+        folder = os.path.join(rows, 'example')
+        shutil.copytree(os.path.join(planted, 'example'), folder)
+        fake = os.path.join(folder, 'fake')
+        with open(fake) as f:
+            source = f.read()
+        delayed = source.replace(
+            'import fake_cli',
+            'import time, fake_cli\nif "--session" in sys.argv:\n    time.sleep(0.25)',
+            1,
+        )
+        if delayed == source:
+            return False
+        with open(fake, 'w') as f:
+            f.write(delayed)
+        return rows_read_first_turn_output(rows)
 
 
 def effort_checked_first_with_its_grammar(planted):
@@ -607,6 +639,8 @@ def supervisor_keeps_the_drivers_environment(planted):
                 names = {v.partition(b'=')[0] for v in f.read().split(b'\0')}
         except (OSError, KeyError, ValueError):
             names = None
+        if code == 0:
+            until(lambda: len(env.records()) >= 1)
         env.driver('stop', out)
         turns = env.records()
     return code == 0 and names is not None and not names & {b'EXAMPLE_CLI_BACKEND', b'EXAMPLE_CLI_THINKING'} and \
@@ -853,6 +887,8 @@ def check_driver(rows):
               broken_rows_name_their_file(rows)),
              ("a row's session id and signed_out patterns are read from its first turn's output, never the clone's, "
               "and the first line that has the session's JSON path decides it", rows_read_first_turn_output(rows)),
+             ("the first-turn session-id check waits for the woken turn to record before stopping it",
+              rows_read_first_turn_output_waits_for_slow_woken_turn(rows)),
              ("an effort the row can't take is refused before the driver looks for its program, and a row's effort "
               "ids are lower-case words of up to 20 characters", effort_checked_first_with_its_grammar(rows)),
              ("a row whose fixed arguments in start, wake, modes or effort look like a credential, joined or as a "
@@ -887,6 +923,8 @@ def check_driver(rows):
         early = []
         for linger in ('', '1'):
             code, out = env.start(FAKE_CLI_QUIET='1', FAKE_CLI_RECORD_ONLY='1', FAKE_CLI_LINGER=linger)
+            if code == 0:
+                until(lambda: len(env.records()) == len(early) + 1)
             before = len(env.records())
             woke = env.driver('wake', out) if code == 0 else (0, {})
             env.driver('stop', out)

@@ -290,7 +290,33 @@ def _keychain(entry, environ):
     return out[:-1] if out.endswith('\n') else out
 
 
-def send(origin, method, path, body, key):
+def log_key_use(path, name):
+    if not path or not 1 <= len(name) <= 32:
+        return
+    try:
+        import fcntl
+        import time
+
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            line = f'{name} {at}\n'.encode('ascii')
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+    except (ImportError, OSError):
+        pass
+
+
+def send(origin, method, path, body, key, *, key_name='', use_log=None):
     import http.client
     import ssl
     scheme, _, hostport = origin.partition('://')
@@ -309,6 +335,8 @@ def send(origin, method, path, body, key):
             conn = http.client.HTTPConnection(host, int(port), timeout=60)
         try:
             conn.request(method, path, body=data, headers=headers)
+            if key not in key_name:
+                log_key_use(use_log, key_name)
             answer = conn.getresponse()
             status, raw = answer.status, answer.read(LIMIT + 1)
         finally:
@@ -390,7 +418,8 @@ def run(stdin, environ):
         raise Refused('path would leave the registered address', 'send only the path below the host')
     key = find_key(entry, environ)
     screen(req, key)
-    status, raw = send(origin, req['method'], req['path'], req.get('body'), key)
+    status, raw = send(origin, req['method'], req['path'], req.get('body'), key,
+                       key_name=req['host'], use_log=environ.get('OPENWIZ_KEY_USE_LOG'))
     return answer(status, raw, key)
 
 

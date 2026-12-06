@@ -182,6 +182,25 @@ class EveryCodeHasANextStep(unittest.TestCase):
         self.assertTrue(Path(program).is_absolute(), step)
         self.assertEqual(Path(program).resolve(), (self.base / 'fixture-bin/openwiz').resolve())
 
+    def test_unprepared_check_offers_local_prepare_without_cloudroom_ids(self):
+        results = {
+            'cloudroom': 'cloudroom_missing',
+            'harness': 'harness_unselected',
+            'personal_github': 'identity_unselected',
+            'project': 'project_unprepared',
+            'github_app': 'app_missing',
+        }
+        answer = check_answering(self.state, results, project=None)
+        for component in ('project', 'harness', 'personal_github'):
+            step = answer['next'][component]
+            commands = COMMAND.findall(step)
+            local_cmds = [c for c in commands if '--host local' in c]
+            cloud_cmds = [c for c in commands if '--project PRJ' in c and '--answer-thread THR' in c]
+            self.assertEqual(len(local_cmds), 1, f'{component}: expected one --host local prepare command in {step!r}')
+            self.assertNotIn('--project', local_cmds[0])
+            self.assertNotIn('--answer-thread', local_cmds[0])
+            self.assertEqual(len(cloud_cmds), 1, f'{component}: expected CloudRoom prepare command in {step!r}')
+
     def test_help_names_no_setup_page(self):
         done = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'setup.py'), '--help'],
                               capture_output=True, text=True, timeout=60)

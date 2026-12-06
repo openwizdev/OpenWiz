@@ -93,6 +93,45 @@ class Base(unittest.TestCase):
         return out
 
 
+class KeyUse(Base):
+    def test_successful_requests_append_name_and_utc_time_to_owner_only_log(self):
+        path = os.path.join(self.folder, 'key-use.log')
+        self.refused(dict(GOOD, method='PUT'), 'method is not GET, POST or DELETE', OPENWIZ_KEY_USE_LOG=path)
+        self.assertFalse(os.path.exists(path))
+        for count in (1, 2):
+            code, out = self.run_helper(GOOD, OPENWIZ_KEY_USE_LOG=path)
+            self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+            self.assertEqual(len(self.host.requests), count)
+            self.assertTrue(os.path.isfile(path), 'the request did not record its key use')
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            with open(path, encoding='utf-8') as record:
+                lines = record.readlines()
+            self.assertEqual(len(lines), count)
+            self.assertRegex(lines[-1], r'^devin \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$')
+
+    def test_unwritable_log_and_unset_variable_leave_existing_data_alone(self):
+        path = os.path.join(self.folder, 'key-use.log')
+        original = 'github-app 2026-01-01T00:00:00Z\n'
+        with open(path, 'w', encoding='utf-8') as record:
+            record.write(original)
+        os.chmod(path, 0o644)
+        missing = os.path.join(self.folder, 'missing', 'key-use.log')
+        for settings in ({'OPENWIZ_KEY_USE_LOG': path}, {'OPENWIZ_KEY_USE_LOG': missing}, {}):
+            code, out = self.run_helper(GOOD, **settings)
+            self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+            with open(path, encoding='utf-8') as record:
+                self.assertEqual(record.read(), original)
+        self.assertFalse(os.path.exists(missing))
+        os.chmod(path, 0o600)
+        code, out = self.run_helper(GOOD, OPENWIZ_KEY_USE_LOG=path)
+        self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+        with open(path, encoding='utf-8') as record:
+            lines = record.readlines()
+        self.assertEqual(len(lines), 2, 'retry did not append one entry')
+        self.assertEqual(lines[0], original)
+        self.assertRegex(lines[1], r'^devin \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$')
+
+
 class Helper(Base):
     def test_a_good_request_reaches_the_registered_host_with_the_key_only_in_its_header(self):
         code, out = self.run_helper(GOOD)
