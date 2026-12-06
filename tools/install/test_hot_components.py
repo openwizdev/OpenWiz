@@ -327,7 +327,7 @@ class HotComponents(unittest.TestCase):
         kind = 'skills'
         self.run_action('adopt', kind, '0.1.0')
         real_write = install.write
-        real_read = Path.read_bytes
+        real_read = hot_components.hot_swap.read_regular_bytes
         places = self.places[kind]
         stage = places[1].parent / '.openwiz-stage-grill'
 
@@ -336,14 +336,14 @@ class HotComponents(unittest.TestCase):
                 raise OSError(errno.EIO, 'staging write failed')
             return real_write(path, data, mode)
 
-        def fail_read(path):
-            if stage.is_dir() and path.name == 'run.sh':
+        def fail_read(path, *args, **kwargs):
+            if stage.is_dir() and Path(path).name == 'run.sh':
                 raise KeyboardInterrupt()
-            return real_read(path)
+            return real_read(path, *args, **kwargs)
 
         for action, version, fault, error in (
                 ('swap', '0.1.1', patch.object(install, 'write', side_effect=fail_write), OSError),
-                ('back', None, patch.object(Path, 'read_bytes', fail_read), KeyboardInterrupt)):
+                ('back', None, patch.object(hot_components.hot_swap, 'read_regular_bytes', fail_read), KeyboardInterrupt)):
             with self.subTest(action=action):
                 payload = self.payload(kind, version) if version else {}
                 try:
@@ -453,6 +453,43 @@ class HotComponents(unittest.TestCase):
             self.assertEqual(hot_components.main([
                 'adopt', '--kind', kind, '--id', IDS[kind], '--root', str(self.root),
                 '--manifest', str(bad_manifest), '--archive', str(corrupt)]), 1)
+
+    def test_refuses_symlink_oversized_manifest_and_unsafe_digest_or_origin(self):
+        kind = 'market-item'
+        small = self.payload(kind, '0.1.1')
+        linked_manifest = small['manifest'].parent / 'link-manifest.json'
+        linked_manifest.symlink_to(small['manifest'])
+        with self.assertRaisesRegex(install.Refused, 'regular file'):
+            hot_components.read_payload(kind, IDS[kind], linked_manifest, small['archive'])
+
+        with patch.object(hot_components.hot_swap, 'MAX_JSON_BYTES', 16):
+            with self.assertRaisesRegex(install.Refused, 'exceeds byte limit'):
+                hot_components.read_payload(kind, IDS[kind], small['manifest'], small['archive'])
+
+        self.run_action('adopt', kind, '0.1.0')
+        stored = hot_components.store(self.root / 'state', kind, IDS[kind], '0.1.0')
+        digest_file = stored / hot_components.DIGEST
+        digest_copy = self.root.parent / 'digest-copy'
+        digest_copy.write_text(digest_file.read_text())
+        digest_file.unlink()
+        digest_file.symlink_to(digest_copy)
+        with self.assertRaises(install.Refused):
+            hot_components.keep(self.root / 'state', kind, IDS[kind], '0.1.0', digest_copy.read_text(), {})
+        digest_file.unlink()
+        install.write(digest_file, digest_copy.read_bytes(), 0o600)
+        digest_file.chmod(0o644)
+        with self.assertRaises(install.Refused):
+            hot_components.keep(self.root / 'state', kind, IDS[kind], '0.1.0', digest_copy.read_text(), {})
+
+        source_dir = self.root.parent / 'stage-source'
+        source_dir.mkdir(mode=0o700)
+        outside = self.root.parent / 'outside.txt'
+        outside.write_text('secret')
+        (source_dir / 'listing.json').symlink_to(outside)
+        place = self.places[kind][0]
+        shipped = hot_components.tree(place)
+        with self.assertRaisesRegex(install.Refused, 'regular file'):
+            hot_components.stage(place, source_dir, shipped, {'listing.json': (0o600, '0' * 64)})
 
 
 if __name__ == '__main__':

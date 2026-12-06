@@ -7,7 +7,7 @@ declares that package, and `python3 -I` on a stock Python stops with
 
 Run it in a virtual environment with jsonschema 4.23.0:
 
-```sh no-run: needs network access to a Python package index and the #3138 proof script
+```sh no-run: needs network access to a Python package index and a local OpenWiz checkout containing the #3138 proof script
 python3 -m venv /tmp/ow-3138-evidence
 /tmp/ow-3138-evidence/bin/pip install 'jsonschema==4.23.0'
 /tmp/ow-3138-evidence/bin/python -I docs/evidence/3138/test_contracts.py

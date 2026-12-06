@@ -74,8 +74,11 @@ def tree(folder):
         if stat.S_ISDIR(meta.st_mode):
             continue
         rel = path.relative_to(folder).as_posix()
-        files[rel] = (stat.S_IMODE(meta.st_mode), hashlib.sha256(path.read_bytes()).hexdigest()
-                      if stat.S_ISREG(meta.st_mode) else 'not a regular file')
+        if stat.S_ISREG(meta.st_mode):
+            data, opened = hot_swap.read_regular_bytes(path, MAX_PAYLOAD_BYTES, label='component file')
+            files[rel] = (stat.S_IMODE(opened.st_mode), hashlib.sha256(data).hexdigest())
+        else:
+            files[rel] = (stat.S_IMODE(meta.st_mode), 'not a regular file')
     return files
 
 
@@ -141,7 +144,10 @@ def keep(state, kind, ident, version, checksum, files):
     folder = store(state, kind, ident, version)
     if folder.exists():
         install.private(folder)
-        require((folder / DIGEST).read_text() == checksum, 'a different payload for the same version')
+        digest_path = folder / DIGEST
+        install.private(digest_path, False)
+        stored, _ = hot_swap.read_regular_bytes(digest_path, 128, label='component digest')
+        require(stored.decode('utf-8') == checksum, 'a different payload for the same version')
         return
     for level in (folder.parent.parent.parent, folder.parent.parent, folder.parent):
         install.directory(level)
@@ -181,7 +187,8 @@ def stage(place, source, shipped, wanted):
     staged.mkdir(mode=0o700)
     try:
         for rel, origin in [(rel, source / rel) for rel in wanted] + [(rel, place / rel) for rel in carried]:
-            write_staged(staged, rel, origin.read_bytes(), stat.S_IMODE(origin.lstat().st_mode))
+            data, meta = hot_swap.read_regular_bytes(origin, MAX_PAYLOAD_BYTES, label='component file')
+            write_staged(staged, rel, data, stat.S_IMODE(meta.st_mode))
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)
         raise
