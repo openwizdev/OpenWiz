@@ -271,6 +271,8 @@ The never-list in docs/agents/huntr.md applies in full.
 | --- | --- | --- | --- | --- |
 | `name:fetcher` | surface | `tests/red-team/fetcher/` | 0 | `openwizdev/OpenWiz` |
 | `name:market-installs` | surface | `tests/red-team/market/` | 0 | `openwizdev/OpenWiz` |
+| `name:key-handling` | surface | `tests/red-team/keys/` | 0 | `openwizdev/OpenWiz` |
+| `name:subscriber-requests` | surface | `tests/red-team/requests/` | 0 | `openwizdev/OpenWiz` |
 
 ## Attack models
 

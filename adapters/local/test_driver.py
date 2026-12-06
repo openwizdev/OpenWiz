@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 sys.dont_write_bytecode = True
@@ -19,6 +22,7 @@ KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
 sys.path.insert(0, KIT)
 import kit
 NO_PROC = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit', 'fixtures', 'no-proc')
+LISTED_ROWS = 'agy amp auggie copilot gemini goose junie kilo kimi oz pi qwen'.split()
 
 TOKEN = 'gh' + 'p_' + 'Synthetic0Local0Value' * 2 + '00'
 OPAQUE = 'opaque-fixture-value-7Kq2Zr9w'
@@ -26,7 +30,7 @@ NO_LSOF = ('driver: lsof could not run or failed, so the driver could not check 
            "run's output file open; it ended only the turns' process groups and the processes their "
            'supervisors recorded')
 PASS = ['pass version: openwiz:records v1, and the schema is driver v1',
-        'pass start: the run posted builder status note 1',
+        'pass start: the run posted builder status note 1; effort: medium reached a process the run started',
         'pass wake: the run edited builder status note 1',
         'pass stop: the run ended, and a wake after it is refused',
         'pass token: no login or token passed through the driver']
@@ -44,6 +48,54 @@ def broken(*args):
         os.chmod(t.STATE, 0o500)
     return turn
 t.launch = broken
+t.main()
+'''
+FAKE_CGROUP = '''import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('local', importlib.machinery.SourceFileLoader('local', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.PROC_CGROUP = os.path.join(os.environ['FAKE_CGROUP'], 'proc')
+t.CGROUP = os.path.join(os.environ['FAKE_CGROUP'], 'sys')
+t.main()
+'''
+CPU = ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS')
+
+
+TIMED_DRIVER = '''import fcntl, importlib.machinery, importlib.util, json, os, sys, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('local', importlib.machinery.SourceFileLoader('local', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.SELF = os.path.abspath(__file__)
+t.limit_now = lambda: float(os.environ['FAKE_NOW'])
+t.limit_jitter = lambda: float(os.environ.get('FAKE_JITTER', '5'))
+def fake_sleep(seconds, run):
+    with open(os.environ['FAKE_WAITS'], 'a') as f:
+        f.write('%%.1f\\n' %% seconds)
+    hold = os.environ.get('FAKE_HOLD_WAIT')
+    while hold and os.path.exists(hold):
+        if t.limit_stop_requested(run):
+            return False
+        time.sleep(0.05)
+    return not t.limit_stop_requested(run)
+t.limit_sleep = fake_sleep
+if os.environ.get('FAKE_RESUME_LOCK'):
+    popen = t.subprocess.Popen
+    def check_resume_lock(*args, **kwargs):
+        if args[0][1:2] == ['-p'] and args[0][2].startswith('You were woken'):
+            run = os.environ['OPENWIZ_RUN']
+            with open(os.path.join(t.STATE, run + '.lock'), 'rb') as lock_file:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = False
+                except BlockingIOError:
+                    locked = True
+                info = t.read_limit_state(run) or {}
+                with open(os.environ['FAKE_RESUME_LOCK'], 'w') as f:
+                    json.dump([locked, info.get('waiting')], f)
+        return popen(*args, **kwargs)
+    t.subprocess.Popen = check_resume_lock
 t.main()
 '''
 
@@ -91,10 +143,13 @@ class Local(unittest.TestCase):
             json.dump({'record_authors': ['Example-Bot[bot]'], 'comments': []}, f)
         self.mark = secrets.token_hex(8)
         self.log = os.path.join(self.folder, 'turns')
-        self.env = dict(os.environ, KIT_TRACKER=self.tracker, LOCAL_TEST=self.mark, GH_TOKEN=TOKEN, FAKE_TURNS=self.log,
+        self.env = dict({k: v for k, v in os.environ.items() if k not in CPU + ('BASH_ENV', 'CLAUDE_ENV_FILE')},
+                        KIT_TRACKER=self.tracker, LOCAL_TEST=self.mark, GH_TOKEN=TOKEN, FAKE_TURNS=self.log,
+                        FAKE_ARGS=os.path.join(self.folder, 'argv'),
                         FAKE_REPOS=repos, OPENWIZ_LOCAL_SETTLE='2',
                         OPENWIZ_LOCAL_STATE=os.path.join(self.folder, 'state'),
                         PATH=self.bin + os.pathsep + os.environ.get('PATH', ''))
+        self.env.pop('CLAUDE_CODE_EFFORT_LEVEL', None)
         self.approve(self.env['OPENWIZ_LOCAL_STATE'])
 
     def approve(self, state):
@@ -147,9 +202,10 @@ class Local(unittest.TestCase):
                            env=env or self.env, capture_output=True, text=True, timeout=60)
         return p.returncode, json.loads(p.stdout)
 
-    def start(self, harness='claude', env=None, program=DRIVER, repository='example/site'):
-        return self.driver('start', {'repository': repository, 'ticket': 7, 'skill': 'build-ticket',
-                                     'harness': harness, 'model': 'synthetic-1'}, env, program)
+    def start(self, harness='claude', env=None, program=DRIVER, repository='example/site', effort=None):
+        request = {'repository': repository, 'ticket': 7, 'skill': 'build-ticket', 'harness': harness,
+                   'model': 'synthetic-1'}
+        return self.driver('start', request if effort is None else dict(request, effort=effort), env, program)
 
     def first_turn(self, **env):
         code, out = self.start(env=dict(self.env, **env))
@@ -228,15 +284,37 @@ class Local(unittest.TestCase):
                 self.no_new_turn(count)
 
     def test_kit_passes_all_five_with_each_harness(self):
-        for harness in ('claude', 'codex'):
-            with self.subTest(harness):
+        for harness, effort in (('claude', 'medium'), ('codex', 'medium'), ('claude', 'ultra'), ('codex', 'minimal')):
+            with self.subTest(harness=harness, effort=effort):
                 self.tearDown()
                 self.setUp()
                 p = subprocess.run([sys.executable, '-I', os.path.join(KIT, 'kit.py'), '--driver', DRIVER,
                                     '--repo', 'example/site', '--ticket', '7', '--harness', harness,
-                                    '--model', 'synthetic-1', '--tracker', self.tracker, '--wait', '15'],
-                                   env=self.env, capture_output=True, text=True, timeout=180)
-                self.assertEqual((p.returncode, p.stdout.splitlines()), (0, PASS), p.stderr)
+                                    '--model', 'synthetic-1', '--tracker', self.tracker, '--wait', '15',
+                                    '--effort', effort], env=self.env, capture_output=True, text=True, timeout=180)
+                said = PASS if effort == 'medium' else [PASS[0], PASS[1].replace(
+                    'medium reached a process the run started',
+                    'refused %s with the refusal text, a word its README does not list for %s' % (effort, harness))
+                ] + PASS[2:]
+                self.assertEqual((p.returncode, p.stdout.splitlines()), (0, said), p.stderr)
+
+    def test_kit_passes_all_five_with_each_listed_row_reading_this_readme(self):
+        loader = importlib.machinery.SourceFileLoader('harness_rows', os.path.join(HERE, 'test_harnesses.py'))
+        runner = importlib.util.module_from_spec(importlib.util.spec_from_loader('harness_rows', loader))
+        loader.exec_module(runner)
+
+        class ThisReadme(runner.ThrowawayMachine):
+            def stage_effort(self):
+                os.symlink(os.path.join(HERE, 'README.md'), os.path.join(os.path.dirname(self.driver_path), 'README.md'))
+
+        for name in LISTED_ROWS:
+            with self.subTest(name):
+                folder, row = runner.check_row(runner.ROWS, name)
+                names = set(row['env']) | {k for s in row['effort'].values() if isinstance(s, dict) for k in s['env']} \
+                    if isinstance(row['effort'], dict) else set(row['env'])
+                with ThisReadme(runner.ROWS, name, row['program'], runner.check_folder(folder, row),
+                                next(iter(row['modes'])), sorted(names)) as machine:
+                    self.assertEqual(machine.kit(), runner.passes(name, row))
 
     def test_several_runs_at_once_stop_only_their_own(self):
         answers = []
@@ -615,6 +693,427 @@ class Local(unittest.TestCase):
                 self.assertEqual(self.start(harness, repository=aligned)[0], 0)
                 self.until(lambda: len(self.logged()) and self.logged()[-1][4] == mode)
         self.assertEqual([t[4] for t in self.logged()], ['acceptEdits', 'workspace-write'])
+    def argv_seen(self):
+        try:
+            with open(self.env['FAKE_ARGS']) as f:
+                return [json.loads(line) for line in f]
+        except FileNotFoundError:
+            return []
+
+    def test_version_lists_effort(self):
+        code, out = self.driver('version')
+        self.assertEqual(code, 0, out)
+        self.assertIn('effort', out['can'])
+        self.assertIsNone(kit.invalid(out, kit.load_schema()['commands']['version']['output']), out)
+
+    def test_each_built_in_gets_the_effort_flag_at_start_and_at_wake(self):
+        expected = {'claude': lambda argv: argv[-2:] == ['--effort', 'medium'],
+                    'codex': lambda argv: argv[:3] == ['exec', '-c', 'model_reasoning_effort=medium']}
+        for harness, flagged in expected.items():
+            with self.subTest(harness):
+                self.tearDown()
+                self.setUp()
+                env = dict(self.env, CLAUDE_CODE_EFFORT_LEVEL='low')
+                code, out = self.start(harness, env, effort='medium')
+                self.assertEqual(code, 0, out)
+                self.until(lambda: len(self.logged()) == 1 and not alive(self.logged()[0][0]))
+                self.assertEqual(self.driver('wake', out, env), (0, dict(out, woke=True)))
+                self.until(lambda: len(self.argv_seen()) == 2)
+                seen = self.argv_seen()
+                self.assertEqual([r['woken'] for r in seen], [False, True])
+                for record in seen:
+                    self.assertTrue(flagged(record['argv']), record['argv'])
+                    self.assertEqual(record['effort'], 'medium')
+                if harness == 'claude':
+                    self.assertEqual([r['CLAUDE_CODE_EFFORT_LEVEL'] for r in seen], ['medium', 'medium'],
+                                     'an exported CLAUDE_CODE_EFFORT_LEVEL outranks --effort, so it must match')
+
+    def test_a_start_without_effort_adds_no_effort_flag_or_setting(self):
+        for harness in ('claude', 'codex'):
+            with self.subTest(harness):
+                self.assertEqual(self.start(harness, repository='example/quick')[0], 0)
+        seen = self.argv_seen()
+        self.assertEqual(len(seen), 2)
+        for record in seen:
+            self.assertIsNone(record['effort'], record['argv'])
+            self.assertIsNone(record['CLAUDE_CODE_EFFORT_LEVEL'])
+
+    def documented(self, help_file, listed):
+        with open(os.path.join(HERE, 'fixtures', 'help', help_file)) as f:
+            found = re.search(listed, f.read())
+        self.assertIsNotNone(found, '%s does not hold the CLI\'s own effort lines' % help_file)
+        return re.split(r',\s*(?:or\s+)?', found.group(1))
+
+    def test_every_level_each_cli_documents_reaches_it(self):
+        claude = self.documented('claude.txt', r'--effort <level> .*\n +\((.*?)\)')
+        codex = self.documented('codex-exec.txt', r'model_reasoning_effort: .*?such as (.*?)\. ')
+        self.assertEqual((claude, codex), (['low', 'medium', 'high', 'xhigh', 'max'],
+                                           ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']))
+        passed = [('claude', level) for level in claude] + [('codex', l) for l in codex]
+        for harness, level in passed:
+            with self.subTest(harness=harness, level=level):
+                code, out = self.start(harness, repository='example/quick', effort=level)
+                self.assertEqual(code, 0, out)
+                self.assertEqual((self.argv_seen()[-1]['cli'], self.argv_seen()[-1]['effort']), (harness, level))
+        self.assertEqual(len(self.argv_seen()), len(passed))
+
+    def test_an_effort_the_driver_cant_set_is_refused_before_anything_runs(self):
+        calls, logging = os.path.join(self.folder, 'calls'), os.path.join(self.folder, 'logging-bin')
+        os.mkdir(logging)
+        for name in ('claude', 'codex', 'gh'):
+            with open(os.path.join(logging, name), 'w') as f:
+                f.write('#!/bin/sh\nprintf \'%%s\\n\' "$*" >> %s\nexec %s "$@"\n' % (calls, os.path.join(self.bin, name)))
+            os.chmod(os.path.join(logging, name), 0o700)
+        env = dict(self.env, PATH=logging + os.pathsep + self.env['PATH'])
+        schema = kit.load_schema()['error']
+        for harness, effort in (('claude', 'ultracode'), ('claude', 'minimal'), ('claude', 'ultra'),
+                                ('codex', 'minimal'), ('codex', 'none'), ('codex', 'ultracode'),
+                                ('fake-harness', 'medium'), ('no-such-cli', 'high')):
+            with self.subTest(harness=harness, effort=effort):
+                code, out = self.start(harness, env, effort=effort)
+                self.assertEqual(code, 1, out)
+                self.assertIsNone(kit.invalid(out, schema), out)
+                self.assertEqual(out['next'], "this host can't set effort: remove the effort for this harness in "
+                                              "your Models table or Roster to run it at the host's default")
+                self.assertIn(harness, out['error'])
+                self.assertIn(effort, out['error'])
+                self.assertFalse(os.path.exists(calls), 'a harness or gh ran')
+                self.assertEqual(sorted(os.listdir(self.env['OPENWIZ_LOCAL_STATE'])), ['approvals.json'])
+        self.assertEqual((self.logged(), self.argv_seen()), ([], []))
+
+    def test_readme_has_the_effort_line_and_table_under_its_login_line(self):
+        lines = read(os.path.join(HERE, 'README.md')).splitlines()
+        login = lines.index('Login: stays on your machine')
+        self.assertTrue(lines[login + 1].startswith('Effort: passed as '), lines[login + 1])
+        line, rows = kit.Kit.effort_readme(types.SimpleNamespace(args=types.SimpleNamespace(driver=DRIVER)))
+        self.assertEqual(line, lines[login + 1])
+        self.assertIn('`CLAUDE_CODE_EFFORT_LEVEL`', rows['claude'])
+        for harness, levels, flag in (('claude', ['low', 'medium', 'high', 'xhigh', 'max'], '--effort'),
+                                      ('codex', ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], '-c')):
+            self.assertEqual(kit.listed(rows[harness]), levels, rows[harness])
+            for level in levels:
+                value = level if harness == 'claude' else 'model_reasoning_effort=' + level
+                self.assertEqual(kit.setting(rows[harness], level), ('argv', flag, value))
+        for name in LISTED_ROWS:
+            with self.subTest(name):
+                effort = json.loads(read(os.path.join(HERE, 'harnesses', name, 'row.json')))['effort']
+                if isinstance(effort, str):
+                    self.assertTrue(rows[name].startswith("can't"), rows[name])
+                    continue
+                self.assertEqual(kit.listed(rows[name]), list(effort), rows[name])
+                for level, args in effort.items():
+                    self.assertEqual(list(kit.setting(rows[name], level)[1:]), args)
+        self.assertIn('harness-row.md', ' '.join(rows.values()))
+
+
+    def probed(self, harness='claude', env=None, program=DRIVER):
+        probe = os.path.join(self.folder, 'probe-%s.json' % secrets.token_hex(4))
+        env = dict(env or self.env, FAKE_PROBE=probe)
+        code, out = self.start(harness, env, program)
+        self.assertEqual(code, 0, out)
+        self.until(lambda: os.path.exists(probe) and os.path.getsize(probe))
+        self.assertEqual(self.driver('stop', out, env)[0], 0)
+        with open(probe) as f:
+            return json.load(f)
+
+    def cgroup(self, proc, files):
+        folder = tempfile.mkdtemp(dir=self.folder)
+        with open(os.path.join(folder, 'proc'), 'w') as f:
+            f.write(proc)
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(folder, 'sys', path)), exist_ok=True)
+            with open(os.path.join(folder, 'sys', path), 'w') as f:
+                f.write(text)
+        program = os.path.join(self.folder, 'fake-cgroup')
+        with open(program, 'w') as f:
+            f.write('#!/usr/bin/env python3\n' + FAKE_CGROUP % DRIVER)
+        os.chmod(program, 0o700)
+        return dict(self.env, FAKE_CGROUP=folder), program
+
+    def oom_score_adj(self, level):
+        try:
+            with open('/proc/self/oom_score_adj', 'w') as f:
+                f.write(level)
+        except OSError:
+            return False
+        return True
+
+    def test_on_linux_a_turns_shells_go_first_under_memory_pressure_and_the_harness_keeps_its_default(self):
+        default = read('/proc/self/oom_score_adj').strip()
+        if int(default) >= 500:
+            self.addCleanup(self.oom_score_adj, default)
+            if self.oom_score_adj('0'):
+                default = '0'
+        if int(default) >= 500 and not os.environ.get('CI'):
+            self.skipTest('this host starts processes at oom_score_adj 500 or more and the test cannot go lower')
+        self.assertLess(int(default), 500, 'this host starts processes at 500 or more and the test cannot go lower')
+        owner = os.path.join(self.folder, 'owner-bash-env')
+        with open(owner, 'w') as f:
+            f.write('export FAKE_OWNER_MARK=owner-kept\n')
+        for harness in ('claude', 'codex'):
+            with self.subTest(harness):
+                probe = self.probed(harness, dict(self.env, BASH_ENV=owner))
+                self.assertEqual(probe['harness'], default, "the harness's own oom_score_adj changed")
+                self.assertEqual(probe['bash'], '500', "a turn's shell does not go first")
+                self.assertEqual(probe['owner'], 'owner-kept', "the owner's BASH_ENV was lost")
+                self.assertEqual(probe['claude'], '500' if harness == 'claude' else None)
+                helper = probe['BASH_ENV']
+                self.assertTrue(helper.startswith(self.env['OPENWIZ_LOCAL_STATE'] + os.sep), helper)
+                self.assertEqual(os.stat(helper).st_mode & 0o777, 0o600)
+
+    def test_a_cpu_quota_sizes_the_turns_workers_and_an_owner_set_value_wins(self):
+        for name, proc, files in (
+                ('v2', '0::/agents/run\n', {'agents/run/cpu.max': '200000 100000\n'}),
+                ('v2 parent', '0::/agents/run\n', {'agents/cpu.max': '150000 100000\n',
+                                                     'agents/run/cpu.max': 'max 100000\n'}),
+                ('v1', '4:cpu,cpuacct:/agents\n1:name=systemd:/agents\n',
+                 {'cpu,cpuacct/agents/cpu.cfs_quota_us': '200000\n', 'cpu,cpuacct/agents/cpu.cfs_period_us': '100000\n'})):
+            with self.subTest(name):
+                env, program = self.cgroup(proc, files)
+                self.assertEqual({k: self.probed(env=env, program=program)[k] for k in CPU}, dict.fromkeys(CPU, '2'))
+        env, program = self.cgroup('0::/agents\n', {'agents/cpu.max': '200000 100000\n'})
+        probe = self.probed(env=dict(env, OMP_NUM_THREADS='7'), program=program)
+        self.assertEqual({k: probe[k] for k in CPU}, {'OMP_NUM_THREADS': '7', 'PYTHON_CPU_COUNT': '2',
+                                                       'CARGO_BUILD_JOBS': '2'})
+
+    def test_automatic_resume_protects_the_harness_from_its_shells(self):
+        if sys.platform != 'linux':
+            self.skipTest('Linux process environment')
+        env, _, _ = self.limit_env([
+            {'exit': 1, 'post_note': True, 'line': 'Claude AI usage limit reached. Try again in 5 minutes'},
+            {'exit': 0},
+        ])
+        probe = os.path.join(self.folder, 'resume-probe.json')
+        env['FAKE_PROBE'] = probe
+        program = self.timed_driver()
+        code, run = self.start('claude', env=env, program=program)
+        self.assertEqual(code, 0, run)
+        self.until(lambda: len(self.logged()) == 2)
+        self.assertEqual(self.logged()[-1][2], 'woken')
+        result = json.loads(read(probe))
+        default = read('/proc/self/oom_score_adj').strip()
+        shell_score = str(max(500, int(default)))
+        self.assertEqual(result['harness'], default)
+        self.assertEqual(result['BASH_ENV'], os.path.join(env['OPENWIZ_LOCAL_STATE'], run['run'] + '.bash-env'))
+        self.assertEqual(result['bash'], shell_score)
+        self.assertEqual(result['claude'], shell_score)
+        self.assertEqual(self.driver('stop', run, env, program)[0], 0)
+
+    def test_with_no_cpu_quota_or_without_proc_as_on_macos_the_turn_environment_is_unchanged(self):
+        for name, proc, files in (('max', '0::/agents\n', {'agents/cpu.max': 'max 100000\n'}),
+                                  ('none', '0::/agents\n', {}),
+                                  ('v1 unlimited', '4:cpu,cpuacct:/a\n', {'cpu,cpuacct/a/cpu.cfs_quota_us': '-1\n',
+                                                                         'cpu,cpuacct/a/cpu.cfs_period_us': '100000\n'})):
+            with self.subTest(name):
+                env, program = self.cgroup(proc, files)
+                probe = self.probed(env=env, program=program)
+                self.assertEqual({k: probe[k] for k in CPU}, dict.fromkeys(CPU))
+        env, program = self.cgroup('0::/agents\n', {'agents/cpu.max': '200000 100000\n'})
+        macos = dict(env, PATH=NO_PROC + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)
+        probe = self.probed(env=macos, program=program)
+        self.assertEqual({k: probe[k] for k in CPU + ('BASH_ENV', 'CLAUDE_ENV_FILE')}, dict.fromkeys(CPU + ('BASH_ENV', 'CLAUDE_ENV_FILE')))
+        with open('/proc/self/oom_score_adj') as f:
+            self.assertEqual(probe['bash'], f.read().strip())
+
+    def timed_driver(self):
+        path = os.path.join(self.folder, 'timed-driver')
+        with open(path, 'w') as f:
+            f.write('#!%s\n' % sys.executable + TIMED_DRIVER % DRIVER)
+        os.chmod(path, 0o700)
+        return path
+
+    def limit_env(self, steps, now=1795460000, hold_wait=None, jitter='5'):
+        queue = os.path.join(self.folder, 'limit-queue.json')
+        waits = os.path.join(self.folder, 'waits')
+        models = os.path.join(self.folder, 'models')
+        with open(queue, 'w') as f:
+            json.dump(steps, f)
+        env = dict(self.env, FAKE_LIMIT_QUEUE=queue, FAKE_NOW=str(now), FAKE_WAITS=waits,
+                   FAKE_MODELS=models, FAKE_JITTER=jitter)
+        if hold_wait:
+            env['FAKE_HOLD_WAIT'] = hold_wait
+        return env, waits, models
+
+    def test_usage_limit_waits_and_resumes_once_on_same_model(self):
+        reset_iso = '2026-11-23T18:55:20Z'
+        env, waits, models = self.limit_env([
+            {'exit': 1, 'post_note': True,
+             'line': 'Claude AI usage limit reached. Resets at %s (%s)' % (reset_iso, OPAQUE)},
+            {'exit': 0},
+        ])
+        lock_probe = os.path.join(self.folder, 'resume-lock')
+        env['FAKE_RESUME_LOCK'] = lock_probe
+        prog = self.timed_driver()
+        code, out = self.start('claude', env=env, program=prog)
+        self.assertEqual(code, 0, out)
+        self.until(lambda: len(self.logged()) == 2)
+        self.assertEqual(json.loads(read(lock_probe)), [True, True])
+        self.until(lambda: 'woke and read the ticket again' in read(self.tracker))
+        comments = json.loads(read(self.tracker))['comments']
+        self.assertEqual(len(comments), 1, 'status note was duplicated instead of edited')
+        self.assertIn('model: synthetic-1', comments[0]['body'])
+        self.assertEqual(read(models).splitlines(), ['claude synthetic-1 first', 'claude synthetic-1 woken'])
+        self.assertEqual(read(waits).splitlines(), ['140.0'])
+        self.assertEqual(self.driver('stop', out, env, prog), (0, dict(out, stopped=True)))
+
+        self.tearDown()
+        self.setUp()
+        env, waits, models = self.limit_env([
+            {'exit': 1, 'post_note': True, 'line': 'Claude AI usage limit reached. Resets at %s' % reset_iso},
+            {'exit': 1, 'line': 'Claude AI usage limit reached. Resets at %s' % reset_iso},
+            {'exit': 0},
+        ])
+        prog = self.timed_driver()
+        code, out = self.start('codex', env=env, program=prog)
+        self.assertEqual(code, 0, out)
+        self.until(lambda: len(self.logged()) == 2)
+        with open(os.path.join(env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')) as f:
+            sup = json.load(f)['turns'][0]['supervisor']
+        self.until(lambda: not alive(sup))
+        self.assertEqual(len(self.logged()), 2)
+        self.assertEqual(read(models).splitlines(), ['codex synthetic-1 first', 'codex synthetic-1 woken'])
+        self.assertEqual(read(waits).splitlines(), ['140.0'])
+
+    def test_wake_during_limit_wait_refuses_with_reset_time_and_stop_ends_wait(self):
+        reset_iso = '2026-11-23T18:55:20Z'
+        hold = os.path.join(self.folder, 'hold-wait')
+        open(hold, 'w').close()
+        env, waits, _ = self.limit_env([
+            {'exit': 1, 'post_note': True,
+             'line': 'You have hit your usage limit. Try again at %s (%s)' % (reset_iso, OPAQUE)},
+            {'exit': 0},
+        ], hold_wait=hold)
+        prog = self.timed_driver()
+        code, out = self.start('codex', env=env, program=prog)
+        self.assertEqual(code, 0, out)
+        self.until(lambda: os.path.exists(waits) and len(read(waits).splitlines()) == 1)
+        wcode, err = self.driver('wake', out, env, prog)
+        self.assertEqual(wcode, 1, err)
+        self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
+        self.assertIn('usage limit', err['error'])
+        self.assertIn(reset_iso, err['error'])
+        self.assertIn('resumes on its own', err['next'])
+        self.assertNotIn(OPAQUE, json.dumps(err))
+        self.assertEqual(len(self.logged()), 1)
+        state_path = os.path.join(env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')
+        state = json.loads(read(state_path))
+        with open(state_path, 'w') as f:
+            json.dump(dict(state, row={'session': {'pattern': '^session: (.+)$'}}, session=None), f)
+        self.assertEqual(self.driver('wake', out, env, prog), (wcode, err))
+        self.assertEqual(self.driver('stop', out, env, prog), (0, dict(out, stopped=True)))
+        self.no_new_turn(1)
+
+    def test_overload_without_reset_time_backs_off_60_120_then_stops(self):
+        env, waits, models = self.limit_env([
+            {'exit': 1, 'post_note': True, 'line': 'time: 2026-11-23T18:52:00Z\nAPI Error: 529 Overloaded (overloaded_error)'},
+            {'exit': 1, 'line': 'API Error: 529 Overloaded (overloaded_error)'},
+            {'exit': 1, 'line': 'API Error: 529 Overloaded (overloaded_error)'},
+            {'exit': 0},
+        ])
+        prog = self.timed_driver()
+        code, out = self.start('claude', env=env, program=prog)
+        self.assertEqual(code, 0, out)
+        self.until(lambda: len(self.logged()) == 3)
+        with open(os.path.join(env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')) as f:
+            sup = json.load(f)['turns'][0]['supervisor']
+        self.until(lambda: not alive(sup))
+        self.assertEqual(read(waits).splitlines(), ['60.0', '120.0'])
+        self.assertEqual(read(models).splitlines(), [
+            'claude synthetic-1 first', 'claude synthetic-1 woken', 'claude synthetic-1 woken'])
+
+    def test_limit_beyond_six_hours_does_not_wait_and_first_turn_reports_limit(self):
+        far_iso = '2026-12-02T17:00:00Z'
+        env, waits, _ = self.limit_env([
+            {'exit': 1, 'post_note': True,
+             'line': 'Claude AI usage limit reached. Resets Dec 2, 5pm UTC'},
+            {'exit': 0},
+        ])
+        prog = self.timed_driver()
+        code, out = self.start('claude', env=env, program=prog)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')) as f:
+            sup = json.load(f)['turns'][0]['supervisor']
+        self.until(lambda: not alive(sup))
+        self.assertFalse(os.path.exists(waits), 'supervisor waited for a reset more than 6 hours away')
+        self.assertEqual(len(self.logged()), 1)
+        wcode, err = self.driver('wake', out, env, prog)
+        self.assertEqual(wcode, 1, err)
+        self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
+        self.assertIn(far_iso, err['error'])
+        self.assertIn(far_iso, err['next'])
+        self.assertNotIn(OPAQUE, json.dumps(err))
+
+        start_env, _, _ = self.limit_env([
+            {'exit': 1, 'immediate': True, 'line': 'Usage limit reached. Resets at 2026-12-02T17:00:00Z'},
+        ])
+        code, err = self.start('claude', env=start_env, program=prog)
+        self.assertEqual(code, 1, err)
+        self.assertIn('2026-12-02T17:00:00Z', err['error'])
+        self.assertEqual(err['next'], 'reset is more than 6 hours away; start again after 2026-12-02T17:00:00Z')
+
+        near_iso = '2026-11-23T18:55:20Z'
+        env2, _, _ = self.limit_env([
+            {'exit': 1, 'immediate': True,
+             'line': 'Claude AI usage limit reached. Resets at %s (%s)' % (near_iso, OPAQUE)},
+        ])
+        code, err = self.start('claude', env=env2, program=prog)
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
+        self.assertIn('usage limit', err['error'])
+        self.assertIn(near_iso, err['error'])
+        self.assertNotIn(OPAQUE, json.dumps(err))
+
+        code, err = self.start('claude', repository='example/broken')
+        self.assertEqual(code, 1, err)
+        self.assertIn('the harness failed (exit 3)', err['error'])
+
+    def test_row_limit_pattern_and_reset_time_formats(self):
+        import importlib.machinery, importlib.util
+        spec = importlib.util.spec_from_loader('local', importlib.machinery.SourceFileLoader('local', DRIVER))
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+        now = 1795460000.0
+        self.assertTrue(hasattr(drv, 'detect_limit'), 'driver has no detect_limit')
+        for text, expected_kind, expected_reset in (
+            ('Claude AI usage limit reached|1795460120', 'limit', 1795460120.0),
+            ('Rate limit exceeded. Try again in 2 minutes.', 'limit', now + 120.0),
+            ('Rate limit exceeded. Try again in 2m30s.', 'limit', now + 150.0),
+            ('You hit your usage limit; resets at 6:55pm UTC', 'limit', 1795460100.0),
+            ('API Error: 529 Overloaded', 'overload', None),
+            ('API Error: 529 Overloaded\n{"time":"2026-12-02T17:00:00Z"}', 'overload', None),
+            ('2026-11-23T18:53:19Z ERROR: 529 overloaded_error', 'overload', None),
+            ('{"time":"2026-12-02T17:00:00Z","msg":"API Error: 529 Overloaded"}', 'overload', None),
+            ('{"ts":"2026-11-23T18:53:19Z","level":"error","msg":"HTTP 429 Too Many Requests"}', 'limit', None),
+            ('2026-11-23T18:53:19Z WARN: Rate limit exceeded. Retry after 2026-11-23T19:00:00Z', 'limit', now + 400.0),
+            ('Usage limit reached. Wait until 2026-11-23T19:00:00Z', 'limit', now + 400.0),
+            ('Rate limit exceeded. Try again after 2 minutes.', 'limit', now + 120.0),
+            ("You've hit your limit · resets Dec 2 at 5pm UTC", 'limit', 1796230800.0),
+            ('API Error: 529 Overloaded\nRetry at 2026-11-23T19:00:00Z', 'overload', now + 400.0),
+            ('API Error: 529 Overloaded. Retry at 2026-11-23T20:00:00+0100', 'overload', now + 400.0),
+            ('Usage limit reached. Resets Dec 2, 5pm UTC', 'limit', 1796230800.0),
+            ('Usage limit reached. Resets at 7pm (America/New_York)', 'limit', 1795478400.0),
+            ('Usage limit reached. Resets at 7pm (Unknown/Zone)', 'limit', None),
+            ('A test for the rate limit failed', None, None),
+            ('Usage limit documentation is missing', None, None),
+            ('Ordinary syntax error on line 4', None, None),
+        ):
+            with self.subTest(text=text):
+                info = drv.detect_limit(text.splitlines(), now=now)
+                if expected_kind is None:
+                    self.assertIsNone(info)
+                else:
+                    self.assertIsNotNone(info)
+                    self.assertEqual(info['kind'], expected_kind)
+                    self.assertEqual(info['reset_at'], expected_reset)
+        row = {'harness': 'custom', 'program': 'custom', 'start': ['run', '{prompt}', '{model}', '{mode}'],
+               'wake': ['run', '{prompt}', '{mode}', '{session}'], 'session': {'pattern': 's=(.*)'},
+               'modes': {'auto': []}, 'env': {}, 'effort': 'none: fixture', 'login': 'fixture', 'daemon': 'none',
+               'limit': r'quota\s+exhausted'}
+        self.assertEqual(drv.check_row(dict(row), 'custom')['limit'], r'quota\s+exhausted')
+        info = drv.detect_limit(['quota exhausted; try again in 5 minutes'], row=row, now=now)
+        self.assertEqual((info['kind'], info['reset_at']), ('limit', now + 300.0))
+        with self.assertRaises(drv.Broken):
+            drv.check_row(dict(row, limit='.*'), 'custom')
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -1,0 +1,88 @@
+Command: python3 -I tools/install/test_hot_components.py -v
+Exit status: 1
+
+test_a_bad_checksum_changes_nothing (__main__.HotComponents.test_a_bad_checksum_changes_nothing) ... ok
+test_a_component_changed_by_hand_is_skipped_and_reported (__main__.HotComponents.test_a_component_changed_by_hand_is_skipped_and_reported) ... ok
+test_a_folder_in_the_way_or_a_link_inside_is_refused (__main__.HotComponents.test_a_folder_in_the_way_or_a_link_inside_is_refused) ... ok
+test_an_unrecorded_component_or_a_clashing_file_is_refused (__main__.HotComponents.test_an_unrecorded_component_or_a_clashing_file_is_refused) ... ok
+test_back_restores_last_good_and_an_unconfirmed_version_blocks_the_next_swap (__main__.HotComponents.test_back_restores_last_good_and_an_unconfirmed_version_blocks_the_next_swap) ... ok
+test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) ...
+  test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='driver') ... FAIL
+  test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='market-item') ... FAIL
+  test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='skills') ... FAIL
+test_back_retries_after_installed_set_write_failure (__main__.HotComponents.test_back_retries_after_installed_set_write_failure) ... FAIL
+test_carried_file_directory_overlaps_are_refused_and_retryable (__main__.HotComponents.test_carried_file_directory_overlaps_are_refused_and_retryable) ...
+  test_carried_file_directory_overlaps_are_refused_and_retryable (__main__.HotComponents.test_carried_file_directory_overlaps_are_refused_and_retryable) (owner='notes/a.txt') ... FAIL
+  test_carried_file_directory_overlaps_are_refused_and_retryable (__main__.HotComponents.test_carried_file_directory_overlaps_are_refused_and_retryable) (owner='notes') ... FAIL
+test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good (__main__.HotComponents.test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good) ... ok
+test_explicit_state_root_validates_ancestors (__main__.HotComponents.test_explicit_state_root_validates_ancestors) ...
+  test_explicit_state_root_validates_ancestors (__main__.HotComponents.test_explicit_state_root_validates_ancestors) (absolute=True) ... FAIL
+  test_explicit_state_root_validates_ancestors (__main__.HotComponents.test_explicit_state_root_validates_ancestors) (absolute=False) ... FAIL
+test_failed_staging_cleans_up_for_a_retry (__main__.HotComponents.test_failed_staging_cleans_up_for_a_retry) ...
+  test_failed_staging_cleans_up_for_a_retry (__main__.HotComponents.test_failed_staging_cleans_up_for_a_retry) (action='swap') ... FAIL
+  test_failed_staging_cleans_up_for_a_retry (__main__.HotComponents.test_failed_staging_cleans_up_for_a_retry) (action='back') ... FAIL
+test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) ...
+  test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (store='0.1.0', directory='assets') ... FAIL
+  test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (store='0.1.1', directory='assets') ... FAIL
+  test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='.') ... FAIL
+  test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='assets') ... FAIL
+  test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='notes') ... FAIL
+test_payload_rejects_file_directory_overlaps_in_either_order (__main__.HotComponents.test_payload_rejects_file_directory_overlaps_in_either_order) ...
+  test_payload_rejects_file_directory_overlaps_in_either_order (__main__.HotComponents.test_payload_rejects_file_directory_overlaps_in_either_order) (first='notes') ... FAIL
+  test_payload_rejects_file_directory_overlaps_in_either_order (__main__.HotComponents.test_payload_rejects_file_directory_overlaps_in_either_order) (first='notes/a.txt') ... FAIL
+test_settings_and_driver_configuration_stay_byte_for_byte (__main__.HotComponents.test_settings_and_driver_configuration_stay_byte_for_byte) ... ok
+test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) ...
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude') ... FAIL
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude/skills') ... FAIL
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude/skills/grill') ... FAIL
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.codex') ... FAIL
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='canonical') ... FAIL
+  test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='relative') ... FAIL
+FAIL: test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='driver')
+AssertionError: '0.1.0' != '0.1.1'
+FAIL: test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='market-item')
+AssertionError: '0.1.0' != '0.1.1'
+FAIL: test_back_retries_after_exchange_failure (__main__.HotComponents.test_back_retries_after_exchange_failure) (kind='skills')
+AssertionError: '0.1.0' != '0.1.1'
+FAIL: test_back_retries_after_installed_set_write_failure (__main__.HotComponents.test_back_retries_after_installed_set_write_failure)
+AssertionError: 'grill 0.1.1\n' != 'grill 0.1.0\n'
+FAIL: test_carried_file_directory_overlaps_are_refused_and_retryable (__main__.HotComponents.test_carried_file_directory_overlaps_are_refused_and_retryable) (owner='notes/a.txt')
+AssertionError: FileExistsError left staging present: True
+FAIL: test_carried_file_directory_overlaps_are_refused_and_retryable (__main__.HotComponents.test_carried_file_directory_overlaps_are_refused_and_retryable) (owner='notes')
+AssertionError: FileExistsError left staging present: True
+FAIL: test_explicit_state_root_validates_ancestors (__main__.HotComponents.test_explicit_state_root_validates_ancestors) (absolute=True)
+AssertionError: Refused not raised
+FAIL: test_explicit_state_root_validates_ancestors (__main__.HotComponents.test_explicit_state_root_validates_ancestors) (absolute=False)
+AssertionError: Refused not raised
+FAIL: test_failed_staging_cleans_up_for_a_retry (__main__.HotComponents.test_failed_staging_cleans_up_for_a_retry) (action='swap')
+AssertionError: Lists differ: [1] != []
+FAIL: test_failed_staging_cleans_up_for_a_retry (__main__.HotComponents.test_failed_staging_cleans_up_for_a_retry) (action='back')
+AssertionError: Lists differ: [1] != []
+FAIL: test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (store='0.1.0', directory='assets')
+AssertionError: 493 != 448
+FAIL: test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (store='0.1.1', directory='assets')
+AssertionError: 493 != 448
+FAIL: test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='.')
+AssertionError: 493 != 448
+FAIL: test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='assets')
+AssertionError: 493 != 448
+FAIL: test_nested_store_and_live_directories_are_owner_only (__main__.HotComponents.test_nested_store_and_live_directories_are_owner_only) (live='notes')
+AssertionError: 493 != 448
+FAIL: test_payload_rejects_file_directory_overlaps_in_either_order (__main__.HotComponents.test_payload_rejects_file_directory_overlaps_in_either_order) (first='notes')
+AssertionError: Refused not raised
+FAIL: test_payload_rejects_file_directory_overlaps_in_either_order (__main__.HotComponents.test_payload_rejects_file_directory_overlaps_in_either_order) (first='notes/a.txt')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude/skills')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.claude/skills/grill')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='.codex')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='canonical')
+AssertionError: Refused not raised
+FAIL: test_skill_candidates_are_validated_before_adoption (__main__.HotComponents.test_skill_candidates_are_validated_before_adoption) (path='relative')
+AssertionError: Refused not raised
+Ran 15 tests in 0.402s
+FAILED (failures=23)

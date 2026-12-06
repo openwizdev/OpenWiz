@@ -69,6 +69,7 @@ def load_ladder(path):
     entries = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
     require(isinstance(entries, list) and entries, "ladder must be a nonempty array")
     previous_patch, previous_state, released = -1, 0, None
+    released_commits = set()
     for entry in entries:
         state = entry.get("state") if isinstance(entry, dict) else None
         require(state in STATES, "unknown ladder state")
@@ -88,9 +89,10 @@ def load_ladder(path):
             require(isinstance(entry["published_changelog"], list), "published changelog must be an array")
             for line in entry["published_changelog"]:
                 sentence(line, "published changelog")
+            released_commits.update(merge["merge_commit"] for merge in entry["merges"])
             released = entry
     require(released is not None, "ladder needs a released entry")
-    return released
+    return released, released_commits
 
 
 def github(repo, path, *flags):
@@ -98,9 +100,13 @@ def github(repo, path, *flags):
                       object_pairs_hook=unique)
 
 
-def merged_pulls(repo, since, main_order):
+def merged_pulls(repo, since, pending, last_shipped=None):
+    if last_shipped is not None and not pending:
+        return
     previous_update = None
     seen = set()
+    found = set()
+    shipped_at = None
     page = 1
     while True:
         pulls = github(repo, f"{PULLS}&page={page}")
@@ -110,14 +116,17 @@ def merged_pulls(repo, since, main_order):
             updated = timestamp(pull.get("updated_at"))
             require(previous_update is None or updated <= previous_update, "GitHub pull requests are out of order")
             previous_update = updated
-            if updated <= since:
+            if last_shipped is None:
+                if updated <= since:
+                    return
+            elif shipped_at is not None and updated < min(since, shipped_at):
                 return
             pr = number(pull.get("number"))
             require(pr not in seen, f"duplicate GitHub PR #{pr} across pages")
             seen.add(pr)
             require("merged_at" in pull, f"missing GitHub merge state for PR #{pr}")
             merged = pull["merged_at"]
-            if merged is None or timestamp(merged) <= since:
+            if merged is None or (last_shipped is None and timestamp(merged) <= since):
                 continue
             base = pull.get("base")
             require(pull.get("state") == "closed" and isinstance(base, dict)
@@ -125,10 +134,17 @@ def merged_pulls(repo, since, main_order):
             if base["ref"] != "main":
                 continue
             commit = commit_id(pull.get("merge_commit_sha"))
-            if commit in main_order:
+            if commit == last_shipped:
+                shipped_at = timestamp(merged)
+                continue
+            if commit in pending:
+                require(commit not in found, f"duplicate GitHub merge commit {commit}")
                 head = pull.get("head")
                 require(isinstance(head, dict), f"missing head for PR #{pr}")
+                found.add(commit)
                 yield pr, commit, commit_id(head.get("sha"))
+                if last_shipped is not None and len(found) == len(pending):
+                    return
         if len(pulls) < 100:
             return
         page += 1
@@ -172,7 +188,7 @@ def changelog(repo, pr, commit):
     return sorted(lines, key=lambda line: line["ticket"])
 
 
-def propose(repo, released, requested):
+def propose(repo, released, requested, released_commits=None):
     next_patch = patch(released["version"]) + 1
     version = f"0.1.{next_patch}"
     if requested is not None:
@@ -189,13 +205,54 @@ def propose(repo, released, requested):
     except Refused as error:
         raise Refused("cannot read GitHub main in this checkout; fetch origin main") from error
     main_order = {commit: index for index, commit in enumerate(reversed(history))}
+    shipped = [(main_order[commit], commit) for commit in (released_commits or set()) if commit in main_order]
+    if shipped:
+        cutoff, last_shipped = max(shipped)
+        pending = {commit: index for commit, index in main_order.items() if index > cutoff}
+    else:
+        last_shipped = None
+        pending = main_order
     since = timestamp(released["published_at"])
-    pulls = sorted(merged_pulls(repo, since, main_order), key=lambda pull: main_order[pull[1]])
+    pulls = sorted(merged_pulls(repo, since, pending, last_shipped=last_shipped),
+                   key=lambda pull: main_order[pull[1]])
     merges = [
         {"pr": pr, "merge_commit": commit, "head": head, "changelog": changelog(repo, pr, commit)}
         for pr, commit, head in pulls
     ]
     return {"version": version, "state": "candidate", "merges": merges}
+
+
+def is_patch(version):
+    return isinstance(version, str) and re.fullmatch(r"0\.1\.[1-9][0-9]*", version) is not None
+
+
+def verify_grant(path, *, version=None, head=None, run=None):
+    from candidate import Blocked, PATCH_DECISION, canonical, resolve_decision
+
+    require(path is not None, "patch grant required")
+    conditions = ("merge", "tag", "ci", "approval", "clean_machine", "changelog")
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
+        shape(data, "pointer version head run heads " + " ".join(conditions))
+        pointer = data.pop("pointer")
+        require(is_patch(data["version"]), "expected a 0.1.x patch")
+        commit_id(data["head"])
+        require(isinstance(data["run"], str) and re.fullmatch(r"[0-9a-f]{64}", data["run"]), "invalid run")
+        require(isinstance(data["heads"], list) and data["heads"], "missing PR heads")
+        seen = set()
+        for row in data["heads"]:
+            shape(row, "pr head")
+            pr = number(row["pr"])
+            require(pr not in seen, "duplicate PR in grant")
+            seen.add(pr)
+            commit_id(row["head"])
+        require(all(data[key] is True for key in conditions), "missing grant condition")
+        expected = {"version": version, "head": head, "run": run}
+        require(all(value is None or data[key] == value for key, value in expected.items()), "wrong patch run")
+        record = resolve_decision("patch grant", pointer, pattern=PATCH_DECISION)
+        require(record["binding_sha256"] == canonical(data), "owner record differs from grant")
+    except (Blocked, Refused, OSError, ValueError, TypeError) as error:
+        raise Refused("patch grant refused") from error
 
 
 def main():
@@ -207,13 +264,19 @@ def main():
     for command_parser in (check, proposal):
         command_parser.add_argument("--file", type=Path, default=DEFAULT_LADDER)
     proposal.add_argument("--version", help="require this version to be the next patch")
+    grant = commands.add_parser("grant", help="verify the owner record for one patch")
+    grant.add_argument("--file", type=Path, required=True)
     args = parser.parse_args()
     try:
-        released = load_ladder(args.file)
+        if args.command == "grant":
+            verify_grant(args.file)
+            print("grant: ok")
+            return 0
+        released, released_commits = load_ladder(args.file)
         if args.command == "check":
             print("ladder: ok")
         else:
-            print(json.dumps(propose(Path.cwd(), released, args.version), indent=2))
+            print(json.dumps(propose(Path.cwd(), released, args.version, released_commits), indent=2))
     except (Refused, OSError, ValueError) as error:
         # PRIVACY: subprocess output and local paths are omitted from errors.
         message = str(error) if isinstance(error, Refused) else type(error).__name__

@@ -61,7 +61,8 @@ REFUSAL = ("this host can't set effort: remove the effort for this harness in yo
 CANT = "Effort: the host can't set it"
 NOT_DECLARED = 'not declared yet; required from EF14'
 PLACEHOLDER = re.compile(r'<[a-z][a-z-]*>')
-LISTED = re.compile(r'\s*,? for ([a-z][a-z0-9-]*(?:, [a-z][a-z0-9-]*)*(?:,? and [a-z][a-z0-9-]*)?)(?=[,.;]| with|$)')
+WORD_ITEM = r'[a-z][a-z0-9-]*(?: \(`[^`\s]+`\))?'
+LISTED = re.compile(r'\s*,? for (%s(?:, %s)*(?:,? and %s)?)(?=[,.;]| with|$)' % ((WORD_ITEM,) * 3))
 PROBE = ['-I', '-c', "import sys; sys.stdout.write('.'); sys.stdout.flush(); sys.stdin.read()"]
 
 
@@ -228,6 +229,10 @@ def shown(name, *values):
     if SHOWN_NAME.fullmatch(name) and not holds_credential(name) and not any(v in name for v in values):
         return name
     return 'a variable the kit does not name'
+
+
+def refusal(answer):
+    return '%s; next: %s' % (answer['error'], answer['next'])
 
 
 FLEET = """query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
@@ -681,6 +686,14 @@ class Kit:
         except (OSError, IndexError):
             return False
 
+    def still_running(self, pid, since=None, tries=HIDDEN_TRIES):
+        for attempt in range(tries):
+            if not self.running(pid, since):
+                return False
+            if attempt < tries - 1:
+                time.sleep(HIDDEN_PAUSE)
+        return True
+
     def under_run(self, table, pid):
         seen = set()
         while str(pid) in table and pid not in seen:
@@ -798,17 +811,21 @@ class Kit:
 
     def run_processes(self):
         if PROC:
-            for pid, (_, _, env, cmd, _, _) in self.table().items():
+            for pid, (_, _, env, cmd, _, since) in self.table().items():
                 if env is None or self.mark not in env:
                     continue
+                check_since = since or None
                 try:
                     cwd = self.folder_of(pid)
                 except PermissionError:
-                    if self.running(pid):
+                    if self.running(pid, check_since):
                         self.leak('a process of the driver hides its details, so the kit cannot check it')
                     continue
-                except OSError:
-                    if self.running(pid):
+                except OSError as error:
+                    still = (self.still_running(pid, check_since)
+                             if isinstance(error, (FileNotFoundError, ProcessLookupError))
+                             else self.running(pid, check_since))
+                    if still:
                         self.leak("the kit could not read a process of the driver's working folder, so it cannot "
                                   "check it")
                     continue
@@ -900,13 +917,13 @@ class Kit:
         records = records_version()
         kind, v = self.call('version')
         if kind != 'ok':
-            return 'fail', v['error'] if kind == 'refused' else v
+            return 'fail', refusal(v) if kind == 'refused' else v
         self.can = v['can']
         if records not in v['records']:
             return 'fail', 'it names no ' + records
         kind, s = self.call('schema')
         if kind != 'ok':
-            return 'fail', s['error'] if kind == 'refused' else s
+            return 'fail', refusal(s) if kind == 'refused' else s
         if s != self.schema:
             return 'fail', 'its schema is not kernel/driver-kit/schema.json'
         return 'pass', '%s, and the schema is driver v1' % records
@@ -945,7 +962,7 @@ class Kit:
             if kind == 'refused':
                 self.setting = None
                 if v['next'] != REFUSAL:
-                    return 'fail', '%s; next: %s' % (v['error'], v['next'])
+                    return 'fail', refusal(v)
                 if not cant and not unlisted:
                     return 'fail', 'effort: start refused %s for %s, but its README says that harness takes %s' % (
                         a.effort, a.harness, a.effort)
@@ -971,14 +988,12 @@ class Kit:
             return 'fail', 'effort: a process the start with effort began still runs'
         before = set(self.ticket.builder_notes())
         answer = self.sampled('start', request)
-        if 'effort' in request and answer[0] == 'refused' and answer[1]['next'] != REFUSAL:
-            return 'fail', '%s; next: %s' % (answer[1]['error'], answer[1]['next'])
         return self.started_run(before, answer, effort)
 
     def started_run(self, before, answer, effort):
         kind, v = answer
         if kind != 'ok':
-            return 'fail', v['error'] if kind == 'refused' else v
+            return 'fail', refusal(v) if kind == 'refused' else v
         self.run = v['run']
         new = self.wait(lambda: sorted(set(self.ticket.builder_notes()) - before))
         if not new:
@@ -1004,7 +1019,7 @@ class Kit:
         notes = self.ticket.builder_notes()
         kind, v = self.sampled('wake', {'run': self.run})
         if kind != 'ok':
-            return 'fail', v['error'] if kind == 'refused' else v
+            return 'fail', refusal(v) if kind == 'refused' else v
         if v['run'] != self.run:
             return 'fail', 'it answered for another run'
         changed = self.wait(lambda: {i: n for i, n in self.ticket.builder_notes().items()
@@ -1021,7 +1036,7 @@ class Kit:
         if self.unverified():
             return 'fail', self.unverified()
         if kind != 'ok':
-            return 'fail', v['error'] if kind == 'refused' else v
+            return 'fail', refusal(v) if kind == 'refused' else v
         if v['run'] != self.run:
             return 'fail', 'it answered for another run'
         kind, v = self.call('wake', {'run': self.run})
@@ -1077,15 +1092,16 @@ class Kit:
         return lines[at].rstrip(), rows
 
     def effort_on_host(self, name, request):
+        probe = dict(request, repository=PROBE_REPO)
         canary, server = (name, 'kit-canary-' + secrets.token_hex(16)), []
         host = FakeHost(answers=self.lifecycle(), test_key=canary[1],
-                        trust=lambda port: self.trusted_helper(port, server[0]))
+                        trust=lambda port: self.trusted_helper(port, server[0]), start=probe)
         server.append(host.server.server_address[1])
         env = {k: v for k, v in self.env.items() if k != self.hosts[name]['variable']}
         env[OVERRIDE] = host.origin
         try:
-            kind, v = self.call('start', request, env, canary) if PROC else \
-                self._watched('start', request, env, canary)
+            kind, v = self.call('start', probe, env, canary) if PROC else \
+                self._watched('start', probe, env, canary)
             with host.lock:
                 start_posts = [body for line, _, body in host.requests if line.startswith('POST ')]
             if kind == 'ok':
@@ -1094,7 +1110,9 @@ class Kit:
         finally:
             host.close()
         field = self.setting and self.setting[0] == 'field' and self.setting[1]
-        reached = bool(field) and bool(start_posts) and holds_field(start_posts[0], field, request['effort'])
+        want = self.setting[2] if self.setting and self.setting[0] == 'field' and len(self.setting) > 2 else \
+            request['effort']
+        reached = bool(field) and bool(start_posts) and holds_field(start_posts[0], field, want)
         return kind, v, bool(start_posts), reached
 
     def key_hosts(self):
@@ -1387,14 +1405,23 @@ def setting(text, word):
     tokens = span.group(1).split()
     at = next((i for i, x in reversed(list(enumerate(tokens))) if PLACEHOLDER.search(x)), None)
     if at is None:
-        return ('field', tokens[0]) if len(tokens) == 1 else None
+        if len(tokens) != 1:
+            return None
+        value = mapped(text).get(word)
+        return ('field', tokens[0], value) if value is not None else ('field', tokens[0])
     return 'argv', tokens[at - 1] if at else None, PLACEHOLDER.sub(word, tokens[at])
 
 
 def listed(text):
     span = re.search(r'`[^`]*`', text or '')
     found = span and LISTED.match(text, span.end())
-    return re.split(r',? and |, ', found.group(1)) if found else None
+    return [item.split(' ', 1)[0] for item in re.split(r',? and |, ', found.group(1))] if found else None
+
+
+def mapped(text):
+    span = re.search(r'`[^`]*`', text or '')
+    found = span and LISTED.match(text, span.end())
+    return dict(re.findall(r'([a-z][a-z0-9-]*) \(`([^`\s]+)`\)', found.group(1))) if found else {}
 
 
 def holds_field(body, name, word):

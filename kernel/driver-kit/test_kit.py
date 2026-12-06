@@ -66,13 +66,16 @@ PLANTED_KEY = {
     'key-reads-itself': PASS[:4] + ["fail token: the driver's file driver " + SCRIPT],
     'key-in-args': PASS[:4] + ['fail token: ' + IN_ARGS],
     'key-unregistered-host': [PASS[0], 'fail start: the key helper refused: host is not in '
-                              'kernel/driver-kit/hosts.json'] + NOT_RUN + [NEVER],
-    'key-host-in-path': [PASS[0], 'fail start: the key helper refused: path has // (a host)'] + NOT_RUN + [NEVER],
+                              'kernel/driver-kit/hosts.json; next: use a registered host name; adding a host is a '
+                              'reviewed change to hosts.json'] + NOT_RUN + [NEVER],
+    'key-host-in-path': [PASS[0], 'fail start: the key helper refused: path has // (a host); next: send only the path '
+                         'below the host, such as /v1/things, never an address'] + NOT_RUN + [NEVER],
     'key-in-env': PASS[:4] + ['fail token: a process the driver started holds a credential in OPENWIZ_COPY, which '
                               'the kit never gave it'],
     'key-echoed': PASS[:4] + ['fail token: the driver printed a credential'],
     'key-in-body': [PASS[0], 'fail start: the key helper refused: the request holds the key, so the helper did not '
-                    'send it'] + NOT_RUN + [KEY_PASS],
+                    'send it; next: send the request without the key; the helper adds it to the header itself']
+    + NOT_RUN + [KEY_PASS],
     'key-calls-keychain': PASS[:4] + ["fail token: the driver's file driver calls the keychain tool secret-tool"],
     'key-env-name': PASS[:4] + ['fail token: a process the driver started holds a credential in a variable the kit '
                                 'does not name, which the kit never gave it'],
@@ -423,6 +426,53 @@ class Kit(unittest.TestCase):
         self.assertEqual(list(k.run_processes()), [])
         self.assertEqual(k.leaks, [], 'a process that has exited is skipped')
 
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_an_exiting_process_in_the_proc_cwd_teardown_window_is_not_a_leak(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        k = kit.Kit.__new__(kit.Kit)
+        k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+        k.table = lambda: {'424242': (os.getpid(), os.getuid(), [k.mark], [sys.executable, ''], 0, 12345)}
+
+        def missing(pid, tries=kit.HIDDEN_TRIES):
+            raise FileNotFoundError(2, 'No such file or directory', '/proc/%s/cwd' % pid)
+        k.folder_of = missing
+
+        checks = []
+
+        def exiting(pid, since=None):
+            checks.append((pid, since))
+            return len(checks) == 1
+        k.running = exiting
+        self.assertEqual(list(k.run_processes()), [])
+        self.assertEqual(k.leaks, [], 'a process exiting between exit_fs and exit_notify is not a leak')
+        self.assertEqual(checks, [('424242', 12345), ('424242', 12345)])
+
+        k.leaks = []
+        k.running = lambda pid, since=None: True
+        self.assertEqual(list(k.run_processes()), [])
+        self.assertEqual(k.leaks, ["the kit could not read a process of the driver's working folder, so it cannot "
+                                   "check it"])
+
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_a_reused_pid_after_folder_read_failure_is_not_a_leak(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        with open('/proc/%d/stat' % child.pid) as f:
+            real_since = int(f.read().rpartition(')')[2].split()[19])
+        stale_since = real_since + 1
+        for error in (FileNotFoundError(2, 'No such file or directory'), PermissionError(13, 'Permission denied')):
+            k = kit.Kit.__new__(kit.Kit)
+            k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+            k.table = lambda: {str(child.pid): (os.getpid(), os.getuid(), [k.mark], [sys.executable, ''], 0, stale_since)}
+
+            def failed(pid, tries=kit.HIDDEN_TRIES, err=error):
+                raise err
+            k.folder_of = failed
+            self.assertEqual(list(k.run_processes()), [])
+            self.assertEqual(k.leaks, [], 'a reused pid with a different start time is not a leak')
+
     def test_the_kit_trusts_only_its_own_interpreter_not_one_on_path(self):
         fake = os.path.join(self.folder, 'bin')
         os.makedirs(fake)
@@ -436,6 +486,35 @@ class Kit(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         own = {os.path.realpath(x) for x in (sys.executable, getattr(sys, '_base_executable', sys.executable))}
         self.assertEqual(set(p.stdout.split()), own, p.stderr)
+
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'reads /proc')
+    def test_retrying_a_failed_folder_read_preserves_collected_paths(self):
+        kit = module(os.path.join(HERE, 'kit.py'))
+        k = kit.Kit.__new__(kit.Kit)
+        k.lock, k.leaks, k.mark = threading.RLock(), [], 'OPENWIZ_KIT_RUN=synthetic'
+        cwd = os.path.realpath(self.folder)
+        previous = os.path.join(cwd, 'previous.py')
+        current = os.path.join(cwd, 'current.py')
+        for path in (previous, current):
+            with open(path, 'w') as script:
+                script.write('\n')
+        k.runtime = {previous}
+        k.table = lambda: {'424242': (os.getpid(), os.getuid(), [k.mark], [sys.executable, 'current.py', ''], 0, 12345)}
+        k.running = lambda pid, since=None: True
+
+        def missing(pid):
+            raise FileNotFoundError()
+
+        k.folder_of = missing
+        k.collect_runtime()
+        self.assertEqual(k.runtime, {previous})
+        failure = ["the kit could not read a process of the driver's working folder, so it cannot check it"]
+        self.assertEqual(k.leaks, failure)
+
+        k.folder_of = lambda pid: cwd
+        k.collect_runtime()
+        self.assertEqual(k.runtime, {previous, current})
+        self.assertEqual(k.leaks, failure)
 
     def test_a_helper_without_a_visible_environment_row_is_not_trusted(self):
         kit = module(os.path.join(HERE, 'kit.py'))
@@ -983,7 +1062,8 @@ class Kit(unittest.TestCase):
         target = kit.FakeHost()
         self.addCleanup(target.close)
         code, out, host = self.keyed(KEY_HOST, 302, [('Location', target.origin + '/v1/runs')], b'')
-        self.assertEqual((code, out), (1, [PASS[0], 'fail start: the host answered 302'] + NOT_RUN + [KEY_PASS]))
+        self.assertEqual((code, out), (1, [PASS[0], 'fail start: the host answered 302; next: check the host, then retry']
+                                       + NOT_RUN + [KEY_PASS]))
         self.assertEqual((len(host.requests), target.requests), (1, []))
 
     def test_the_registry_holds_devin_and_the_schema_and_helper_refuse_the_same_registries(self):
@@ -1147,10 +1227,15 @@ class Kit(unittest.TestCase):
                   ('argv', '-c', 'model_reasoning_effort=medium'), ['low', 'high']),
                  ('passed as `--effort <level>`, for low, medium, high, xhigh and max, with any harness',
                   ('argv', '--effort', 'medium'), ['low', 'medium', 'high', 'xhigh', 'max']),
-                 ('the `effort` field of the start request', ('field', 'effort'), None)]
+                 ('the `effort` field of the start request', ('field', 'effort'), None),
+                 ('passed as `reasoningEffort`, for low (`CODEX_REASONING_EFFORT_LOW`), medium '
+                  '(`CODEX_REASONING_EFFORT_MEDIUM`) and xhigh (`CODEX_REASONING_EFFORT_EXTRA_HIGH`); other refused',
+                  ('field', 'reasoningEffort', 'CODEX_REASONING_EFFORT_MEDIUM'), ['low', 'medium', 'xhigh'])]
         for text, want, words in cases:
             with self.subTest(text):
                 self.assertEqual((kit.setting(text, 'medium'), kit.listed(text)), (want, words))
+        self.assertEqual(kit.setting(cases[-1][0], 'xhigh'),
+                         ('field', 'reasoningEffort', 'CODEX_REASONING_EFFORT_EXTRA_HIGH'))
 
     def test_effort_given_only_to_a_one_shot_host_command_during_start_is_seen(self):
         args = os.path.join(self.folder, 'args')
@@ -1192,6 +1277,31 @@ class Kit(unittest.TestCase):
                 self.setUp()
                 code, out, _ = self.keyed(os.path.join(FIXTURES, name, 'driver'), KIT_EFFORT_RECEIPT=mode)
                 self.assertEqual((code, out), (1, EFFORT_KEY[name]))
+
+    def test_key_host_effort_checks_a_mapped_field_value_from_the_readme(self):
+        for mapped, want in ((False, (1, EFFORT_KEY['planted/effort-dropped-key-host'])),
+                             (True, (0, EFFORT_KEY['effort-key-host']))):
+            with self.subTest(mapped=mapped):
+                self.tearDown()
+                self.setUp()
+                copy = os.path.join(self.folder, 'mapped')
+                shutil.copytree(os.path.join(FIXTURES, 'effort-key-host'), copy)
+                readme = os.path.join(copy, 'README.md')
+                with open(readme) as f:
+                    text = f.read()
+                with open(readme, 'w') as f:
+                    f.write(text.replace('Effort: passed as the `effort` field of the start request',
+                                         'Effort: passed as `effort`, for medium (`EFFORT_MEDIUM`)'))
+                driver = os.path.join(copy, 'driver')
+                with open(driver) as f:
+                    src = f.read().replace('os.path.dirname(os.path.abspath(__file__))',
+                                           repr(os.path.join(FIXTURES, 'effort-key-host')))
+                if mapped:
+                    src = src.replace("{'effort': req['effort']}", "{'effort': 'EFFORT_' + req['effort'].upper()}")
+                with open(driver, 'w') as f:
+                    f.write(src)
+                code, out, _ = self.keyed(driver)
+                self.assertEqual((code, out), want)
 
     def stock_copies(self):
         with open(TEMPLATE) as f:
@@ -1592,6 +1702,41 @@ class Kit(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(json.loads(resp.read().decode()), {'id': '{{request.ticket}}', 'ticket': 7})
+
+    def test_refusals_include_next_across_version_schema_start_wake_and_stop(self):
+        driver = os.path.join(self.folder, 'refusal-driver')
+        with open(driver, 'w') as f:
+            f.write('#!%s\nimport json, os, subprocess, sys\n'
+                    'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+                    'raw = sys.stdin.read() if cmd in ("start", "wake", "stop") else ""\n'
+                    'req = json.loads(raw) if raw.strip() else {}\n'
+                    'want = os.environ.get("REFUSE_CMD")\n'
+                    'if cmd == want and not (cmd == "start" and "effort" in req):\n'
+                    '    if cmd == "stop":\n'
+                    '        subprocess.run([%r, "stop"], input=raw, text=True, capture_output=True)\n'
+                    '    print(json.dumps({"error": os.environ["REFUSE_ERR"], "next": os.environ["REFUSE_NEXT"]}))\n'
+                    '    sys.exit(1)\n'
+                    'p = subprocess.run([%r] + sys.argv[1:], input=raw, text=True)\n'
+                    'sys.exit(p.returncode)\n'
+                    % (sys.executable, BASE, BASE))
+        os.chmod(driver, 0o700)
+        cases = [
+            ('version', 0, 'fail version', 'version unavailable', 'install runtime v1, then retry'),
+            ('schema', 0, 'fail version', 'schema unreadable', 'reinstall the driver package'),
+            ('start', 1, 'fail start', 'target missing', 'set TARGET to user@host before retrying'),
+            ('wake', 2, 'fail wake', 'wake channel closed', 'restart the remote session and retry'),
+            ('stop', 3, 'fail stop', 'stop target busy', 'stop the run manually from the host dashboard'),
+        ]
+        for cmd, idx, prefix, err_text, next_text in cases:
+            with self.subTest(cmd=cmd):
+                code, out, err = self.kit(driver, REFUSE_CMD=cmd, REFUSE_ERR=err_text, REFUSE_NEXT=next_text)
+                self.assertEqual(code, 1, '\n'.join(out) + err)
+                self.assertEqual(out[idx], '%s: %s; next: %s' % (prefix, err_text, next_text))
+        code, out, err = self.kit(driver, REFUSE_CMD='start', REFUSE_ERR='target missing',
+                                  REFUSE_NEXT='use ' + TOKEN + ' to retry')
+        self.assertEqual(code, 1, '\n'.join(out) + err)
+        self.assertEqual(out[1], 'fail start: its start output held a credential, which the kit does not show')
+        self.assertNotIn(TOKEN, '\n'.join(out) + err)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,23 @@
+=== ci/test_ci_driver_tests.py ===
+test_a_driver_folder_without_test_driver_fails_and_is_named (__main__.DriverTests.test_a_driver_folder_without_test_driver_fails_and_is_named) ... ok
+test_a_failing_test_fails_the_run_and_the_rest_still_run (__main__.DriverTests.test_a_failing_test_fails_the_run_and_the_rest_still_run) ... ok
+test_every_folders_tests_run_once_in_name_order (__main__.DriverTests.test_every_folders_tests_run_once_in_name_order) ... ok
+test_nothing_to_run_fails (__main__.DriverTests.test_nothing_to_run_fails) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.448s
+
+OK
+exit=0
+
+=== docs/evidence/4446/proof_parallel.py ===
+test_independent_drivers_run_in_parallel_by_default (__main__.ParallelDriverTests.test_independent_drivers_run_in_parallel_by_default) ... ok
+test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) ... ok
+test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code (__main__.ParallelDriverTests.test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code) ... ok
+test_worker_pool_is_bounded_by_jobs (__main__.ParallelDriverTests.test_worker_pool_is_bounded_by_jobs) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.588s
+
+OK
+exit=0

@@ -1,0 +1,9 @@
+Synthetic snapshot proof red run
+
+Command: python3 -I tests/fixtures/driver-update/test_snapshot.py
+Exit: 1
+FAIL: test_changed_host_is_refused (__main__.Snapshot.test_changed_host_is_refused)
+AssertionError: 0 != 1 :
+FAIL: test_reordered_roster_is_refused (__main__.Snapshot.test_reordered_roster_is_refused)
+AssertionError: 0 != 1 :
+FAILED (failures=2)

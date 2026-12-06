@@ -1,0 +1,7 @@
+Synthetic snapshot proof red run
+
+FAIL: test_local_snapshots (__main__.ModelIntegrityCases.test_local_snapshots) (case='changed-file')
+AssertionError: Items in the second set but not the first:
+FAIL: test_local_snapshots (__main__.ModelIntegrityCases.test_local_snapshots) (case='wrong-revision')
+AssertionError: False != True
+FAILED (failures=2)

@@ -18,9 +18,15 @@ CANT = ("this host can't set effort: remove the effort for this harness in your 
 LEVELS = 'Reasoning / thinking levels'
 RUN = {'run': r'run-[0-9a-f]{12}'}
 ID = re.compile(r'[A-Za-z0-9_.:-]{1,100}')
-UP = ('running', 'ready', 'idle')  # the sandbox states a wake may prompt in; any other refuses it
-STATES = UP + ('stopped', 'archived')
+UP = ('running', 'ready', 'idle')
+DOWN = ('stopped', 'archived')
+STATES = UP + DOWN + ('stopping', 'archiving')
 QUEUED_WAIT = 45  # seconds for boat to queue a turn; the kit gives a command 120
+RESUME_WAIT = 60
+STOP_WAIT = 15
+PERIODS = ('minute', 'hour', 'day')
+FRESH = 'start a new run with `start`; the driver never starts a fresh agent for an old run'
+NEW_RUN = 'start a new run (the driver stopped the sandbox itself, and a wake starts only one that boat\'s auto-stop stopped)'
 INSTALL_WAIT = 60  # seconds for the sandbox to install the pinned skills
 PUSH_CHECK_WAIT = 30
 DEFAULT_SETTLE_SECONDS, MAX_SETTLE_SECONDS = 20, 60
@@ -874,6 +880,200 @@ def start(req):
     return {'run': run}
 
 
+def boat_says_it_was_deleted(error):
+    return error.args[0] == 'boat info failed: sandbox_not_found'
+
+
+def sandbox_facts(sandbox):
+    found = {}
+    for x in boat('wake it again', 'info', sandbox):
+        found = x.get('sandbox') if isinstance(x.get('sandbox'), dict) else x
+    return found
+
+
+def utc(stamp):
+    said = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z', stamp) if isinstance(stamp, str) else None
+    try:
+        return said and (tuple(time.strptime(said.group(1), '%Y-%m-%dT%H:%M:%S')[:6]), float(said.group(2) or 0))
+    except ValueError:
+        return None
+
+
+# External: boat keeps a sandbox's auto-stop deadline (`archiveAfter`) and the time it last stopped (`stoppedAt`)
+# in `boat info`; its auto-stop begins within about 5 seconds after that deadline, and a `boat stop` sent while
+# the sandbox runs comes before it. https://docs.boat.dev/long-running-tasks/auto-stop
+def boats_own_auto_stop_stopped_it(facts):
+    deadline, stopped = utc(facts.get('archiveAfter')), utc(facts.get('stoppedAt'))
+    return bool(deadline and stopped and stopped >= deadline)
+
+
+def asked(*args):
+    try:
+        return subprocess.run([boat_program()] + list(args) + ['--json'], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=RESUME_WAIT)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+# External: `boat conversations <sandbox> --json` prints one JSON line per conversation, each with its `id` and
+# whether a turn is `running`. https://docs.boat.dev/api/reference/agent/list-sandbox-conversations
+def conversation_ids_or_refuse(run, sandbox):
+    not_read = Refused("run %s: boat's list of its sandbox's conversations could not be read, so its stopped "
+                       'sandbox was not started and the run is not woken' % run,
+                       'check that `boat conversations %s --json` prints one conversation per line, then wake it '
+                       'again' % sandbox)
+    p = asked('conversations', sandbox)
+    if p is None or p.returncode != 0:
+        raise not_read
+    ids = []
+    for raw in p.stdout.splitlines():
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            raise not_read
+        if not isinstance(row, dict) or type(row.get('id')) is not str or type(row.get('running')) is not bool:
+            raise not_read
+        ids.append(row['id'])
+    return ids
+
+
+def used_up(run, period):
+    return Refused("run %s: boat's start limit for this %s is used up, so its stopped sandbox was not started and "
+                   'the run is not woken' % (run, period),
+                   'wake it again once `boat limits --all` shows a start left this %s' % period)
+
+
+# External: `boat limits --json` prints the API's payload, with `starts.minute.remaining` (and so each hour and
+# day); a create, a fork and a resume each count as one start. Past an included limit boat sells an extra start
+# unless `keepGoing.mode` is `fail` or `startLimitsWithWallet` is null; only then does boat itself refuse the
+# start, whatever another wake read a moment ago. https://docs.boat.dev/limits
+def starts_left_or_refuse(run):
+    not_read = Refused("run %s: boat's start limits could not be read, so its stopped sandbox was not started and "
+                       'the run is not woken' % run, 'check that `boat limits --json` runs, then wake it again')
+    try:
+        lines = boat('wake it again', 'limits')
+    except Refused:
+        raise not_read
+    left, boat_refuses_a_start_past_a_limit = {}, False
+    for x in lines:
+        starts = x.get('starts') if isinstance(x.get('starts'), dict) else {}
+        for period in PERIODS:
+            count = starts.get(period).get('remaining') if isinstance(starts.get(period), dict) else None
+            if type(count) is int:
+                left[period] = count
+        mode = x.get('keepGoing').get('mode') if isinstance(x.get('keepGoing'), dict) else None
+        if 'starts' in x:
+            boat_refuses_a_start_past_a_limit = mode == 'fail' or (
+                'startLimitsWithWallet' in x and x['startLimitsWithWallet'] is None)
+    if set(left) != set(PERIODS):
+        raise not_read
+    for period in PERIODS:
+        if left[period] < 1:
+            raise used_up(run, period)
+    if not boat_refuses_a_start_past_a_limit:
+        raise Refused("run %s: boat can charge for a start past the plan's included starts, so its stopped sandbox "
+                      'was not started and the run is not woken' % run,
+                      'run `boat billing extra-starts fail` so boat refuses a start past a limit, then wake it again')
+
+
+def its_turn_logs_were_removed_by_a_stop(run, state):
+    return not os.path.exists(path(run, '%d.log' % (len(state['turns']) - 1)))
+
+
+class NotReady(Refused):
+    pass
+
+
+def not_ready(run, stopped_again):
+    return NotReady('run %s: its sandbox did not get ready within %d seconds of `boat resume`, %s the run is not '
+                    'woken' % (run, RESUME_WAIT, 'so it was stopped again and' if stopped_again else 'and'),
+                    'check the sandbox in `boat list --all`, then ' + NEW_RUN)
+
+
+class NothingStarted(Refused):
+    pass
+
+
+# External: `boat resume` prints its last `ready` event only once the sandbox is ready and a test command ran in
+# it; a start past a full limit fails with `rate_limited` and its `window`, and counts as no start.
+# https://docs.boat.dev/cli-reference#boat-resume-id
+def resumed_and_ready_or_refuse(run, sandbox):
+    p = asked('resume', sandbox)
+    if p is None:
+        raise not_ready(run, True)
+    lines = parse(p.stdout)
+    errors = [x for x in lines if x.get('event') == 'error']
+    if errors and errors[-1].get('code') == 'rate_limited':
+        period = errors[-1].get('window')
+        full = used_up(run, period if period in PERIODS else 'minute, hour or day')
+        raise NothingStarted(*full.args) if sandbox_state(sandbox) in DOWN else full
+    if p.returncode != 0 or errors:
+        raise boat_error('resume', lines, p.stderr.strip()[-200:], 'wake it again')
+    if not lines or lines[-1].get('event') != 'ready' or sandbox_state(sandbox) not in UP:
+        raise not_ready(run, True)
+
+
+# External: `boat stop` answers while the sandbox is still `stopping` (`archiving`), and a refused stop keeps it
+# running. https://docs.boat.dev/cli-reference#boat-stop-id
+def stops_boat_has_not_finished(sandbox):
+    deadline = time.monotonic() + STOP_WAIT
+    while True:
+        try:
+            now = sandbox_state(sandbox)
+        except Refused:
+            now = 'unknown'
+        if now in DOWN:
+            return []
+        if time.monotonic() > deadline:
+            return [Refused('its sandbox %s was asked to stop, and boat still shows it %s after %d seconds'
+                            % (sandbox, now, STOP_WAIT),
+                            'check `boat info %s` until it shows stopped, and run `boat stop %s` yourself if it does '
+                            'not' % (sandbox, sandbox))]
+        time.sleep(0.5)
+
+
+def wake_stopped(run, state, now):
+    sandbox, talk = state['sandbox'], state['conversation']
+    lost = Refused("run %s: its sandbox no longer holds the run's agent session, so it was not woken and its "
+                   'sandbox is left stopped' % run, FRESH)
+    if its_turn_logs_were_removed_by_a_stop(run, state):
+        raise Refused('the sandbox of run %s is stopped, and a stop of the run removed its turn log, so the run is '
+                      'not woken' % run, 'a stopped run stays stopped: start a new run')
+    facts = sandbox_facts(sandbox)
+    if facts.get('name') != 'openwiz-' + run or not talk:
+        raise lost
+    if not boats_own_auto_stop_stopped_it(facts):
+        raise Refused('the sandbox of run %s is %s, not running, and boat does not show that its own auto-stop '
+                      'stopped it, so a stop of the run cannot be ruled out and the run is not woken' % (run, now),
+                      'a stopped run stays stopped: start a new run')
+    if talk not in conversation_ids_or_refuse(run, sandbox):
+        raise lost
+    starts_left_or_refuse(run)
+    try:
+        resumed_and_ready_or_refuse(run, sandbox)
+        turn, _ = prompt(state, run)
+        try:
+            saved(run, dict(state, turns=state['turns'] + [turn]))
+        except OSError:
+            unsaved(run, sandbox, turn, talk, 'wake', path(run, '%d.log' % len(state['turns'])), state['turns'])
+    except NothingStarted as e:
+        raise Refused(*e.args)
+    except Exception as e:
+        failures = shutdown(run, [], sandbox, talk, True, [path(run, '%d.log' % len(state['turns']))], state['turns'])
+        failures = failures or stops_boat_has_not_finished(sandbox)
+        if isinstance(e, NotReady):
+            e = not_ready(run, not failures)
+        what = e.args[0] if isinstance(e, Refused) else 'the driver failed: ' + type(e).__name__
+        if failures:
+            raise reported(what, failures, '') from e
+        if isinstance(e, Refused):
+            raise Refused(what, line(e.args[1].replace('wake it again', NEW_RUN))) from e
+        raise e
+    return {'run': run, 'woke': True}
+
+
 def wake(run):
     lock(run, False)
     state = saved(run)
@@ -898,7 +1098,15 @@ def wake(run):
     except OSError:
         raise Refused('the driver cannot save run %s; nothing was started' % run, UNWRITABLE + ', then wake it')
     # Ask boat, not only this machine's state: a stop that could write nothing here still stopped the sandbox.
-    now = sandbox_state(state['sandbox'])
+    try:
+        now = sandbox_state(state['sandbox'])
+    except Refused as e:
+        if boat_says_it_was_deleted(e):
+            raise Refused('run %s: its sandbox is gone from boat.dev (deleted), so it was not woken and nothing was '
+                          'started' % run, FRESH)
+        raise
+    if now in DOWN:
+        return wake_stopped(run, state, now)
     if now not in UP:
         raise Refused('the sandbox of run %s is %s, not running, so the run is not woken' % (run, now),
                       'a stopped run stays stopped: start a new run')

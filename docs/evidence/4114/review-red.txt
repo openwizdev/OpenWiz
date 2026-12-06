@@ -1,0 +1,9 @@
+Review of OpenWiz #4232 at 4ff3366
+
+Read the original PR body with the GitHub API and searched it with
+grep -Eq 'check_settings\.py|PASS: rejected all six mutations|same check passed'.
+The search returned 0 (found). The tracked paths at that head contained no
+check_settings.py.
+
+FAIL: the PR description cites an unavailable walkthrough check.
+Exit: 1

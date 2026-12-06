@@ -38,7 +38,9 @@ exit "${TOOL_EXIT:-0}"
 """
 
 
-class Helper(unittest.TestCase):
+class Base(unittest.TestCase):
+    helper = HOSTKEY
+
     def setUp(self):
         self.folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.folder, True)
@@ -63,7 +65,7 @@ class Helper(unittest.TestCase):
         return {k: v for k, v in env.items() if v is not None}
 
     def run_helper(self, request, raw=None, isolated=True, **env):
-        p = subprocess.run([sys.executable] + ['-I'] * isolated + [HOSTKEY], cwd=self.folder,
+        p = subprocess.run([sys.executable] + ['-I'] * isolated + [self.helper], cwd=self.folder,
                            input=json.dumps(request) if raw is None else raw, env=self.env(**env),
                            capture_output=True, text=True, timeout=60)
         for text in (p.stdout, p.stderr):
@@ -90,6 +92,47 @@ class Helper(unittest.TestCase):
         self.assertEqual(self.host.requests, [], 'a refused request reached the host')
         return out
 
+
+class KeyUse(Base):
+    def test_successful_requests_append_name_and_utc_time_to_owner_only_log(self):
+        path = os.path.join(self.folder, 'key-use.log')
+        self.refused(dict(GOOD, method='PUT'), 'method is not GET, POST or DELETE', OPENWIZ_KEY_USE_LOG=path)
+        self.assertFalse(os.path.exists(path))
+        for count in (1, 2):
+            code, out = self.run_helper(GOOD, OPENWIZ_KEY_USE_LOG=path)
+            self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+            self.assertEqual(len(self.host.requests), count)
+            self.assertTrue(os.path.isfile(path), 'the request did not record its key use')
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            with open(path, encoding='utf-8') as record:
+                lines = record.readlines()
+            self.assertEqual(len(lines), count)
+            self.assertRegex(lines[-1], r'^devin \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$')
+
+    def test_unwritable_log_and_unset_variable_leave_existing_data_alone(self):
+        path = os.path.join(self.folder, 'key-use.log')
+        original = 'github-app 2026-01-01T00:00:00Z\n'
+        with open(path, 'w', encoding='utf-8') as record:
+            record.write(original)
+        os.chmod(path, 0o644)
+        missing = os.path.join(self.folder, 'missing', 'key-use.log')
+        for settings in ({'OPENWIZ_KEY_USE_LOG': path}, {'OPENWIZ_KEY_USE_LOG': missing}, {}):
+            code, out = self.run_helper(GOOD, **settings)
+            self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+            with open(path, encoding='utf-8') as record:
+                self.assertEqual(record.read(), original)
+        self.assertFalse(os.path.exists(missing))
+        os.chmod(path, 0o600)
+        code, out = self.run_helper(GOOD, OPENWIZ_KEY_USE_LOG=path)
+        self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+        with open(path, encoding='utf-8') as record:
+            lines = record.readlines()
+        self.assertEqual(len(lines), 2, 'retry did not append one entry')
+        self.assertEqual(lines[0], original)
+        self.assertRegex(lines[1], r'^devin \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$')
+
+
+class Helper(Base):
     def test_a_good_request_reaches_the_registered_host_with_the_key_only_in_its_header(self):
         code, out = self.run_helper(GOOD)
         self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
@@ -397,6 +440,136 @@ class Keychain(unittest.TestCase):
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.assertIn('TLS', caught.exception.args[0])
         self.assertEqual([r[0] for r in host.requests], ['GET /control HTTP/1.1'])
+
+
+APPROVAL = {'repository': 'example-org/syn-driver', 'publisher': 'example-org', 'version': '1.2.3',
+            'sha256': 'ab' * 32}
+ENTRY = {'origin': 'https://api.synhost.example', 'variable': 'SYNHOST_API_KEY', 'keychain': 'openwiz-synhost'}
+SYN = {'host': 'synhost', 'method': 'POST', 'path': '/v1/runs', 'body': {'prompt': 'hi'}}
+UNKNOWN = 'host is not in kernel/driver-kit/hosts.json'
+
+
+class Installed(Base):
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.join(self.folder, 'root')
+        kitdir = os.path.join(self.root, 'kernel', 'driver-kit')
+        os.makedirs(kitdir)
+        for name in ('hostkey.py', 'hosts.json'):
+            shutil.copy(os.path.join(HERE, name), kitdir)
+        self.helper = os.path.join(kitdir, 'hostkey.py')
+        self.drivers = os.path.join(self.root, 'drivers')
+        os.mkdir(self.drivers, 0o700)
+
+    def install(self, name='synhost', approval=APPROVAL, entry=ENTRY, bound=None, mode=0o600, record=True):
+        folder = os.path.join(self.drivers, name)
+        os.mkdir(folder, 0o700)
+        if approval is not None:
+            self.write(os.path.join(folder, 'approval.json'), json.dumps(approval), 0o600)
+        if record:
+            body = json.dumps({'approval': approval if bound is None else bound, 'key_host': entry})
+            self.write(os.path.join(folder, 'key-host.json'), body, mode)
+        return folder
+
+    def write(self, path, text, mode):
+        with open(path, 'w') as f:
+            f.write(text)
+        os.chmod(path, mode)
+
+    def test_an_approved_installed_host_is_reached_like_a_registered_one(self):
+        self.install()
+        code, out = self.run_helper(SYN)
+        self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
+        self.assertEqual(self.host.requests[0][0], 'POST /v1/runs HTTP/1.1')
+
+    def test_the_registered_hosts_still_work_beside_an_installed_one(self):
+        self.install()
+        self.assertEqual(self.run_helper(GOOD)[0], 0)
+
+    def test_an_installed_driver_without_an_approved_record_is_not_a_host(self):
+        self.install(record=False)
+        self.refused(SYN, UNKNOWN)
+
+    def test_a_record_without_the_package_approval_is_not_a_host(self):
+        self.install(approval=None, bound=APPROVAL)
+        self.refused(SYN, UNKNOWN)
+
+    def test_a_record_bound_to_another_approval_is_refused(self):
+        for field, value in (('sha256', 'cd' * 32), ('version', '1.2.4'), ('repository', 'example-org/other'),
+                             ('publisher', 'someone-else')):
+            with self.subTest(field):
+                shutil.rmtree(os.path.join(self.drivers, 'synhost'), True)
+                self.install(bound=dict(APPROVAL, **{field: value}))
+                self.refused(SYN, 'approved key host for synhost does not match its installed approval')
+
+    def test_a_clash_with_a_registered_variable_or_keychain_entry_is_refused(self):
+        for field, value in (('variable', 'DEVIN_API_KEY'), ('keychain', 'openwiz-devin')):
+            with self.subTest(field):
+                shutil.rmtree(os.path.join(self.drivers, 'synhost'), True)
+                self.install(entry=dict(ENTRY, **{field: value}))
+                self.refused(SYN, 'is already used by another host')
+
+    def test_two_installed_hosts_that_share_a_name_in_the_system_refuse_both(self):
+        self.install()
+        self.install('other', entry=dict(ENTRY, origin='https://api.other.example'))
+        self.refused(SYN, 'is already used by another host')
+        self.refused(dict(SYN, host='other'), 'is already used by another host')
+
+    def test_an_installed_driver_named_like_a_registered_host_is_refused(self):
+        self.install('devin', entry=dict(ENTRY, variable='OTHER_API_KEY', keychain='openwiz-other'))
+        self.refused(GOOD, 'is already used by another host')
+
+    def test_a_record_off_its_shape_is_refused(self):
+        bad = [dict(ENTRY, origin='http://api.synhost.example'), dict(ENTRY, origin='https://api.synhost.example/x'),
+               dict(ENTRY, variable='lower'), dict(ENTRY, keychain='Has Space'), dict(ENTRY, extra='x'),
+               {'origin': ENTRY['origin'], 'variable': ENTRY['variable']}]
+        for entry in bad:
+            with self.subTest(entry):
+                shutil.rmtree(os.path.join(self.drivers, 'synhost'), True)
+                self.install(entry=entry)
+                self.refused(SYN, 'approved key host for synhost is not valid')
+
+    def test_a_record_that_is_not_private_or_not_a_regular_file_is_refused(self):
+        self.install(mode=0o644)
+        self.refused(SYN, 'approved key host for synhost is not valid')
+        folder = os.path.join(self.drivers, 'synhost')
+        os.unlink(os.path.join(folder, 'key-host.json'))
+        os.symlink(os.path.join(folder, 'approval.json'), os.path.join(folder, 'key-host.json'))
+        self.refused(SYN, 'approved key host for synhost is not valid')
+
+    def test_a_repeated_key_in_the_record_is_refused(self):
+        folder = self.install()
+        self.write(os.path.join(folder, 'key-host.json'),
+                   json.dumps({'approval': APPROVAL, 'key_host': ENTRY})[:-1] + ', "key_host": {}}', 0o600)
+        self.refused(SYN, 'approved key host for synhost is not valid')
+
+    def test_a_drivers_folder_that_is_not_private_or_is_a_link_grants_nothing(self):
+        self.install()
+        os.chmod(self.drivers, 0o755)
+        self.refused(SYN, UNKNOWN)
+        os.chmod(self.drivers, 0o700)
+        os.rename(self.drivers, self.drivers + '-real')
+        os.symlink(self.drivers + '-real', self.drivers)
+        self.refused(SYN, UNKNOWN)
+
+    def test_staging_and_backup_folders_are_never_hosts(self):
+        self.install('.staging-synhost-1')
+        self.install('.backup-synhost-1')
+        self.refused(dict(SYN, host='.staging-synhost-1'), UNKNOWN)
+
+    def test_every_request_refusal_still_applies_to_an_installed_host(self):
+        self.install()
+        self.refused(dict(SYN, method='PUT'), 'method is not GET, POST or DELETE')
+        self.refused(dict(SYN, path='//evil.example/x'), '//')
+        self.refused(dict(SYN, path='/v1/%s' % KEY), 'the request holds the key')
+        self.refused(dict(SYN, body=[1]), 'body is not an object')
+
+    def test_the_installed_hosts_variable_and_keychain_names_are_the_ones_used_for_the_key(self):
+        self.install()
+        self.host.close()
+        out = self.refused(SYN, 'no key in either SYNHOST_API_KEY or the keychain entry openwiz-synhost',
+                           OPENWIZ_HOSTKEY_TEST_ORIGIN=None, DEVIN_API_KEY=None)
+        self.assertIn('openwiz-synhost', out['error'])
 
 
 if __name__ == '__main__':

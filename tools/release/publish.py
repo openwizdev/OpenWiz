@@ -7,9 +7,11 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check import (ALIAS, MODES, Refused, alias, changelog_entry, command, git_env, public_path, require,
                    sha, shape, unique)
 
+import ladder
 from repository import repository, remote_url
 
 DESCRIPTION = """Publish an exact checked export, only on the maintainer's `publish VERSION`.
@@ -192,8 +194,14 @@ def publish(args):
             "backfill needs a historical report, and a historical report needs --backfill")
     repo = args.repo.resolve(strict=True)
     github = repository(repo)
-    remote = remote_url(github)
     head = data["export_head"]
+    if ladder.is_patch(args.version):
+        from candidate import canonical
+
+        require(args.grant is not None, "patch grant required")
+        require(github.lower() == "openwizdev/openwiz", "patch grant is for OpenWiz")
+        ladder.verify_grant(args.grant, version=args.version, head=head, run=canonical(data))
+    remote = remote_url(github)
     require(git(repo, "rev-parse", "HEAD").decode().strip() == head, "export head differs from report")
     require(not git(repo, "status", "--porcelain", "--untracked-files=all"), "export must be clean")
     contents = verify_files(repo, head, data)
@@ -260,6 +268,7 @@ def main():
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--approval")
+    parser.add_argument("--grant", type=Path, help="owner record binding this exact 0.1.x patch run")
     parser.add_argument("--backfill", action="store_true",
                         help="tag and release the exact checked historical public commit; never push main")
     args = parser.parse_args()

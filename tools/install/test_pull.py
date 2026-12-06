@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import importlib.util
+import io
 import json
 import os
-import re
 from pathlib import Path
+import shlex
 import subprocess
 import unittest
+from unittest.mock import patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_install as fixture
 
 HERE = Path(__file__).resolve().parent
 PREFIX = 'https://github.com/openwizdev/OpenWiz/releases/download/v0.0.99/'
+INTEGRITY_REFUSAL = 'fetch integrity refused: Packaged update: openwiz-<version>-<target>.tar.gz'
 
 FAKE_GH = '''#!/usr/bin/env python3
 import json, os, shutil, sys
@@ -118,7 +123,7 @@ class Pull(unittest.TestCase):
             pull.stage(target, '0.0.99', '2' * 40, '0' * 64, f.root, f.root / 'state', fetch=fetch)
         self.assertEqual((f.root / 'current').readlink(), before)
 
-    def test_stage_refuses_a_release_whose_files_do_not_match_its_sha256sums(self):
+    def test_packaged_stage_verifies_candidate_and_preserves_last_good(self):
         spec = importlib.util.spec_from_file_location('pull', Path(__file__).with_name('pull.py'))
         pull = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(pull)
@@ -126,34 +131,73 @@ class Pull(unittest.TestCase):
         f.setUp()
         self.addCleanup(f.doCleanups)
         f.run_install(f.bundle(version='0.0.98'))
-        before = (f.root / 'current').readlink()
-        new = f.bundle(source='2' * 40)
+        current = f.root / 'current'
+        selection = current.readlink()
+        subprocess.run([current / 'openwiz'], check=True)
+        settings = f.root / 'owner-settings.json'
+        settings.write_bytes(b'{"synthetic_preference":true}\n')
+        before = f.installed()
+        marker = f.base / 'candidate-ran'
+        program = f'#!/bin/sh\nprintf ran > {shlex.quote(str(marker))}\n'.encode()
+        new = f.bundle(source='2' * 40, override={'openwiz': program})
         raw, archive = new[0].read_bytes(), new[1].read_bytes()
         target, other = fixture.TARGETS[2], fixture.sha(b'synthetic other bytes')
         manifest_line = 'openwiz-0.0.99-%s.manifest.json' % target
-        cases = [
-            ('archive differs', release_sums(raw, b'synthetic other bytes'), 'SHA256SUMS does not match bundle.tar.gz'),
-            ('manifest differs', release_sums(b'synthetic other bytes', archive),
-             'SHA256SUMS does not match ' + manifest_line),
-            ('archive unlisted', ('%s  %s\n' % (fixture.sha(raw), manifest_line)).encode(),
-             'SHA256SUMS does not list bundle.tar.gz'),
-            ('manifest unlisted', ('%s  bundle.tar.gz\n' % fixture.sha(archive)).encode(),
-             'SHA256SUMS does not list ' + manifest_line),
-            ('malformed', release_sums(raw, archive) + b'not a checksum line\n', 'invalid SHA256SUMS line'),
-            ('duplicate', release_sums(raw, archive) + ('%s  bundle.tar.gz\n' % other).encode(),
-             'invalid SHA256SUMS line'),
-        ]
-        for name, sums, refusal in cases:
-            with self.subTest(name):
-                def fetch(url, limit):
-                    if url == PREFIX + 'SHA256SUMS':
-                        return sums
-                    return archive if url == PREFIX + 'bundle.tar.gz' else raw
-                with self.assertRaisesRegex(pull.Refused, '^' + re.escape(refusal) + '$'):
-                    pull.stage(target, '0.0.99', '2' * 40, fixture.sha(raw), f.root, f.root / 'state', fetch=fetch)
-                self.assertEqual((f.root / 'current').readlink(), before)
-                self.assertFalse((f.root / 'state/service/builds' / ('2' * 40)).exists())
+        sums = release_sums(raw, archive)
+        substituted = raw + b'\n'
+        changed_archive = archive[:-1] + bytes([archive[-1] ^ 1])
+        bad_member = json.loads(raw)
+        next(asset for asset in bad_member['assets'] if asset['path'] == 'openwiz')['sha256'] = other
+        bad_member = json.dumps(bad_member).encode()
+        build = f.root / 'state/service/builds' / ('2' * 40)
 
+        def run(manifest, bundle, checksums, pin=fixture.sha(raw)):
+            assets = {PREFIX + manifest_line: manifest, PREFIX + 'bundle.tar.gz': bundle,
+                      PREFIX + 'SHA256SUMS': checksums}
+
+            def fetch(url, limit):
+                self.assertIn(url, assets)
+                self.assertLessEqual(len(assets[url]), limit)
+                return assets[url]
+
+            argv = ['pull.py', 'stage', target, '0.0.99', '2' * 40, pin,
+                    str(f.root), str(f.root / 'state')]
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(sys, 'argv', argv), patch.object(pull, 'stage', partial(pull.stage, fetch=fetch)), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = pull.main()
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        cases = {
+            'manifest substituted': (substituted, archive, release_sums(substituted, archive)),
+            'archive changed': (raw, changed_archive, sums),
+            'archive changed with matching sums': (raw, changed_archive, release_sums(raw, changed_archive)),
+            'wrong archive named': (raw, archive, release_sums(raw, archive, archive_name='other.tar.gz')),
+            'manifest digest differs in sums': (raw, archive, release_sums(b'synthetic other bytes', archive)),
+            'archive unlisted': (raw, archive, f'{fixture.sha(raw)}  {manifest_line}\n'.encode()),
+            'manifest unlisted': (raw, archive, f'{fixture.sha(archive)}  bundle.tar.gz\n'.encode()),
+            'malformed sums': (raw, archive, sums + b'not a checksum line\n'),
+            'duplicate sums entry': (raw, archive, sums + f'{other}  bundle.tar.gz\n'.encode()),
+            'archive member differs from its manifest': (bad_member, archive, release_sums(bad_member, archive),
+                                                         fixture.sha(bad_member)),
+        }
+        for name, payload in cases.items():
+            with self.subTest(name):
+                result = run(*payload)
+                self.assertEqual(current.readlink(), selection)
+                self.assertEqual(f.installed(), before)
+                self.assertFalse(build.exists())
+                self.assertFalse(marker.exists())
+                self.assertEqual(result, (1, '', INTEGRITY_REFUSAL + '\n'))
+
+        code, stdout, stderr = run(raw, archive, sums)
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertIs(json.loads(stdout)['activated'], False)
+        self.assertEqual(current.readlink(), selection)
+        self.assertEqual(settings.read_bytes(), before['owner-settings.json'])
+        self.assertFalse(marker.exists())
+        subprocess.run([build / 'openwiz'], check=True)
+        self.assertEqual(marker.read_text(), 'ran')
 
     def test_pre_ap11_selected_build_reports_status_and_upgrades_to_a_cli_only_candidate(self):
         spec = importlib.util.spec_from_file_location('pull', Path(__file__).with_name('pull.py'))
@@ -197,9 +241,10 @@ class Pull(unittest.TestCase):
         self.assertEqual((code, value.get('source'), value.get('version')), (0, legacy, '0.0.98'), value)
 
         legacy_raw = raw.replace(legacy.encode(), b'3' * 40).replace(b'0.0.98', b'0.0.99')
-        with self.assertRaisesRegex(pull.Refused, 'unknown asset role'):
+        with self.assertRaises(pull.Refused) as error:
             pull.stage(target, '0.0.99', '3' * 40, fixture.sha(legacy_raw), f.root, f.root / 'state',
                        fetch=lambda url, limit: legacy_raw)
+        self.assertEqual(str(error.exception), INTEGRITY_REFUSAL)
 
         new = f.bundle(source='2' * 40)
         new_raw, archive = new[0].read_bytes(), new[1].read_bytes()
@@ -257,9 +302,10 @@ class Pull(unittest.TestCase):
         self.assertEqual((code, value.get('source'), value.get('version')), (0, old, '0.0.98'), value)
 
         old_raw = raw.replace(old.encode(), b'3' * 40).replace(b'0.0.98', b'0.0.99')
-        with self.assertRaisesRegex(pull.Refused, 'incomplete program or skill runtime'):
+        with self.assertRaises(pull.Refused) as error:
             pull.stage(target, '0.0.99', '3' * 40, fixture.sha(old_raw), f.root, f.root / 'state',
                        fetch=lambda url, limit: old_raw)
+        self.assertEqual(str(error.exception), INTEGRITY_REFUSAL)
 
         new = f.bundle(source='2' * 40)
         new_raw, archive = new[0].read_bytes(), new[1].read_bytes()

@@ -63,6 +63,20 @@ The check saves both generated files under `<staging>/generated/`, a hash mismat
 
 For a combined release `entry` is a list, newest first, of `{version, spec, date, tested}`. The spec is the version's parent issue with its `## Changelog headline`; the lines are that milestone's `changes/<ticket>.md` files (moved ClosedWiz lines through `moved.json`), in ticket order, at most five. Each version's heading `## <version> · <date>` appears once, newer than every published one; range headings refuse.
 
+The same source check runs in CI before merge (#1768). A pull request passes the changelog lines from its changed-file list:
+
+```sh
+python3 -I tools/release/entry.py --repo "$CHECKOUT" -- changes/<ticket>.md
+```
+
+A merge group passes the directory and the group's base, the parent of the merge commit:
+
+```sh
+python3 -I tools/release/entry.py --repo "$CHECKOUT" --base "$BASE" changes/
+```
+
+`--base` checks each line that differs from that commit. The pull request file list is the pull request's own changes, so a line edited on the base after the branch point is not rechecked. A ticket with no version milestone fails with `entry: ticket <N> has no version milestone`. A moved line with no OpenWiz ticket, and a recorded exclusion, follow the same rules as note generation.
+
 ### Published commits
 
 `--historical COMMIT --approved-plan-sha256 SHA --public-repo CLONE` verifies a version already on public `main` instead of staging one. The plan carries `"historical": {"export_head", "changelog_heading", "entry_sha256"}` instead of `entry`, must equal that commit's tree exactly, and runs the same checks. `release publish --backfill` publishes from that report.
@@ -126,6 +140,41 @@ Row 19 is checked once by `evaluate` and once by `publish`, after row 18 and bef
 
 Before these, `publish` alone reads its own record: a complete publication returns `published`, a recorded incomplete one refuses `publication_incomplete`, and an interrupted attempt is settled by read-back instead of re-checked. No separate check looks for an existing release: one can only be created on the tag, which row 17 requires absent.
 
+## Patch batching
+
+[The release ladder](https://github.com/openwizdev/OpenWiz/issues/3533) proposes the next 0.1.x patch from verified merges. A batch needs a fresh owner grant for that exact run. The first release of a minor series stays with the owner.
+
+Run `python3 -I tools/release/ladder.py grant --file <grant.json>` to check the grant. The file has these fields:
+
+| Field | Value |
+| --- | --- |
+| `pointer` | The owner's unedited private comment, using the [record pointer](../../contracts/open-development.v1.md#the-pointer). |
+| `version` | The exact patch version, such as `0.1.3`. |
+| `head` | The full commit to be tagged. |
+| `heads` | The batch's nonempty array of objects with `pr` (positive pull request number) and `head` (full pull request head SHA), one per pull request, in the order approved. |
+| `run` | The candidate digest for the candidate route, or the digest of the checked export report for the direct export route. |
+| `merge`, `tag`, `ci`, `approval`, `clean_machine`, `changelog` | All must be true. They record permission to merge and tag and the four checks the owner requires. |
+
+The owner record binds the entire grant except `pointer`: put `Release patch grant: <sha256>` on its own line beneath the [release decision header](../../contracts/release-candidate.v1.md#two-actual-decisions-p1). The digest is SHA-256 over UTF-8 JSON with recursively sorted keys, compact separators and no ASCII escaping. Use the same JSON encoding for the checked report's run digest. The grant check reads the owner comment and its history through GitHub. A missing, edited, revoked, ambiguous or unreadable record refuses the run.
+
+Pass the same file as `--grant` to `release candidate evaluate`, `release candidate publish` or `release publish` for a 0.1.x patch. Direct invocation uses the same checks. The two publish routes compare the approved version, release head and run with the exact state or report selected for publication. Existing release approvals and checks still apply.
+
 ## Prebuilt artifacts
 
-The manual `Packages` workflow builds Apple silicon Mac, Intel Mac and Linux x86_64 archives at the exact source commit, each with its `openwiz.build-products.v1` inventory (`build_products.py`, `package.py`), manifest, `SHA256SUMS` and stable `openwiz-<target>.manifest.json` and `.sha256` aliases. It never publishes. A release must carry all three targets' exact files. The installer side is in `contracts/install.v1.md` and `contracts/setup.v1.md`.
+The manual `Packages` workflow builds Apple silicon Mac, Intel Mac, Linux x86_64 and Linux arm64 archives at the exact source commit, each with its `openwiz.build-products.v1` inventory (`build_products.py`, `package.py`), manifest, `SHA256SUMS` and stable `openwiz-<target>.manifest.json` and `.sha256` aliases. It never publishes. A release must carry all four targets' exact files. The installer side is in `contracts/install.v1.md` and `contracts/setup.v1.md`.
+
+## Pulling a release
+
+```sh
+python3 -I tools/release/pull.py --repo OWNER/NAME --record "$HOT_UPDATE_JSON" \
+  --live-check live-check.yml --threshold "$OWNER_THRESHOLD" --notes-issue "$NOTES_ISSUE"
+python3 -I tools/release/test_pull.py          # the proof, on a fake gh
+```
+
+`pull.py` watches the latest release's signals: the newest completed scheduled run of the `--live-check` workflow since the release shipped, and the public issues labelled `--label` (default `regression`) opened since then. A failed or timed-out newest run is `live-check-failed`; reports reaching `--threshold` are `regression-threshold`. Otherwise it reports the release healthy and changes nothing.
+
+It follows GitHub's pagination for workflow runs, regression reports, releases and owner-note comments. Regression evidence gives the full count and includes up to 100 report links.
+
+On breakage it asks the grant reader (`grant.py check pull`, [release grant](../../contracts/release-grant.v1.md)). Only when the owner's recorded grant allows pulls does it mark the highest earlier stable release that is not pulled as latest again, rewrite the [release record](../../contracts/hot-update.v1.md#rollback-triggers-and-pulled-releases) with that version as `latest` and the bad one in `pulled` with its `last_good` and reason, and open one fix-forward issue with the evidence. Publishing the rewritten record through the verified update check is the release pipeline's step, not this tool's. Without the grant, as on today's Approval rules, it pulls nothing, leaves one `Needs you` comment on `--notes-issue` (not repeated on later runs) and exits 2.
+
+It never removes a release or a tag, and calls nothing but `gh api`. A release already listed as pulled, or reinstated as a pulled release's `last_good`, is not pulled again automatically; a missing or malformed record, or no good earlier release, stops it with exit 1 before any change.

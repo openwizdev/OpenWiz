@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,54 @@ class LadderTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
                         LADDER_CALLS=str(self.calls), LADDER_ROUTES=str(self.routes))
         self.routes.write_text("{}", encoding="utf-8")
+
+    def test_grant_checks_the_owner_record_and_preserves_inputs_on_retry(self):
+        body = {
+            "version": "0.1.3", "run": "a" * 64, "head": "b" * 40,
+            "heads": [{"pr": 7, "head": "c" * 40}],
+            "merge": True, "tag": True, "ci": True, "approval": True,
+            "clean_machine": True, "changelog": True,
+        }
+        pointer = "https://github.com/jparker2006/ClosedWiz/issues/9000#issuecomment-9301"
+        binding = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        record = {"id": 9301, "issue_url": "https://api.github.com/repos/jparker2006/ClosedWiz/issues/9000",
+                  "body": f"Private record: Jake, 2026-01-05\nRelease patch grant: {binding}\n",
+                  "user": {"login": "jparker2006"}, "created_at": CUTOFF, "updated_at": CUTOFF}
+        decision = "api repos/jparker2006/ClosedWiz/issues/comments/9301"
+        history = "api --paginate --slurp repos/jparker2006/ClosedWiz/issues/9000/comments?per_page=100"
+        grant = self.root / "grant.json"
+
+        def run(payload=body, routes=None):
+            grant.write_text(json.dumps(dict(payload, pointer=pointer)))
+            self.routes.write_text(json.dumps({decision: record, history: [[record]]} if routes is None else routes))
+            return self.invoke("grant", "--file", str(grant), seed=True)
+
+        result = run()
+        self.assertEqual((result.returncode, result.stdout), (0, "grant: ok\n"), result.stderr)
+        for fields in (
+            {"version": "0.1.4"}, {"version": "0.2.0"}, {"head": "d" * 40}, {"run": "e" * 64},
+            {"heads": [{"pr": 8, "head": "c" * 40}]}, {"heads": body["heads"] * 2},
+            {"ci": False}, {"tag": 1},
+        ):
+            with self.subTest(fields=fields):
+                self.assert_refused(run(dict(body, **fields)), "grant")
+        incomplete = dict(body)
+        del incomplete["changelog"]
+        self.assert_refused(run(incomplete), "grant")
+        self.assert_refused(run(routes={decision: record}), "grant")
+        self.assert_refused(run(routes={decision: record, history: [{}]}), "grant")
+        self.assert_refused(run(routes={decision: record, history: [[record], [record]]}), "grant")
+        revoked = dict(record, id=9302, body="Release decision revoked: 9301", created_at=RECENT, updated_at=RECENT)
+        self.assert_refused(run(routes={decision: record, history: [[record, revoked]]}), "grant")
+        ambiguous = dict(record, body=record["body"] + "Release patch grant: invalid replacement\n")
+        self.assert_refused(run(routes={decision: ambiguous, history: [[ambiguous]]}), "grant")
+        edited = dict(record, updated_at=RECENT)
+        self.assert_refused(run(routes={decision: edited, history: [[edited]]}), "grant")
+        self.assertEqual(run().returncode, 0)
+        self.assertEqual(json.loads(grant.read_text()), dict(body, pointer=pointer))
+        self.assertEqual(json.loads(self.file.read_text()), self.entries)
+        grant.unlink()
+        self.assert_refused(self.invoke("grant", "--file", str(grant), seed=True), "grant")
 
     def write_ladder(self):
         self.file.write_text(json.dumps(self.entries), encoding="utf-8")
@@ -138,6 +187,31 @@ class LadderTests(unittest.TestCase):
         })
         self.assertEqual(self.file.read_bytes(), original)
         self.assertEqual(self.git("show-ref"), git_state)
+
+    def test_propose_includes_main_merges_between_last_released_commit_and_published_at(self):
+        before, unrelated, first, second = self.history()
+        earlier = "2026-01-05T10:00:00Z"
+        commented = "2026-01-05T12:05:00Z"
+        self.entries[0]["merges"] = [
+            {"pr": 8100, "head": f"{8100:040x}", "merge_commit": before, "changelog": []},
+        ]
+        self.write_ladder()
+        self.github_history(second, [
+            self.pull(8100, before, merged_at=earlier, updated_at=commented),
+            self.pull(8102, second, merged_at=RECENT, updated_at=RECENT),
+            self.pull(8103, unrelated, merged_at=OLD, updated_at=OLD),
+            self.pull(8101, first, merged_at=OLD, updated_at=OLD),
+        ], files={8101: ["changes/4101.md"], 8102: []})
+        result = self.invoke("propose")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "version": "0.1.1", "state": "candidate", "merges": [
+                {"pr": 8101, "merge_commit": first, "head": f"{8101:040x}",
+                 "changelog": [{"ticket": 4101, "kind": "fixed",
+                                "sentence": "The inventory keeps saved rows."}]},
+                {"pr": 8102, "merge_commit": second, "head": f"{8102:040x}", "changelog": []},
+            ],
+        })
 
     def test_propose_uses_the_last_released_patch_and_walks_pages(self):
         before, _, first, second = self.history()

@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_reports_reusable_calls_with_unverifiable_runners (__main__.WorkflowLintTests.test_reports_reusable_calls_with_unverifiable_runners)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/synthetic/OpenWiz/tools/ci-route/test_lint_workflows.py", line 72, in test_reports_reusable_calls_with_unverifiable_runners
+    self.assertEqual(result.returncode, 1, 'An unverifiable reusable workflow passed the lint')
+AssertionError: 0 != 1 : An unverifiable reusable workflow passed the lint
+
+----------------------------------------------------------------------
+Ran 1 test in 0.048s
+
+FAILED (failures=1)

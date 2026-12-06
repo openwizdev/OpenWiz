@@ -1,0 +1,23 @@
+$ python3 -I tools/install/test_pull.py Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [manifest substituted]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: manifest checksum [33 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [archive changed]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: SHA256SUMS does no[46 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [archive changed with matching sums]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: archive checksum m[32 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [wrong archive named]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: SHA256SUMS does no[45 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [manifest digest differs in sums]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: SHA256SUMS does no[86 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [archive unlisted]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: SHA256SUMS does no[45 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [manifest unlisted]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: SHA256SUMS does no[85 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [malformed sums]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: invalid SHA256SUMS[30 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [duplicate sums entry]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: invalid SHA256SUMS[30 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAIL: test_packaged_stage_verifies_candidate_and_preserves_last_good (__main__.Pull.test_packaged_stage_verifies_candidate_and_preserves_last_good) [archive member differs from its manifest]
+AssertionError: Tuples differ: (1, '', 'package pull: refused: asset checksum mis[30 chars]d\n') != (1, '', 'fetch integrity refused: Packaged update:[33 chars]z\n')
+FAILED (failures=10)
+exit 1

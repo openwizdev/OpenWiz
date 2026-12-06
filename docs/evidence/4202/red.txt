@@ -1,0 +1,39 @@
+
+running 5 tests
+usage_history::tests::missing_history_returns_empty_without_writing --- FAILED
+usage_history::tests::record_preserves_fresh_appends_new_and_trims_at_14_day_boundary --- FAILED
+usage_history::tests::failed_update_preserves_prior_history --- FAILED
+usage_history::tests::reading_leaves_existing_file_untouched --- FAILED
+.
+failures:
+
+---- usage_history::tests::missing_history_returns_empty_without_writing stdout ----
+
+thread 'usage_history::tests::missing_history_returns_empty_without_writing' (2659) panicked at crates/cli/src/usage_history.rs:192:35:
+missing history should load empty: HistoryError("not implemented")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- usage_history::tests::record_preserves_fresh_appends_new_and_trims_at_14_day_boundary stdout ----
+
+thread 'usage_history::tests::record_preserves_fresh_appends_new_and_trims_at_14_day_boundary' (2661) panicked at crates/cli/src/usage_history.rs:231:14:
+seed history: HistoryError("not implemented")
+
+---- usage_history::tests::failed_update_preserves_prior_history stdout ----
+
+thread 'usage_history::tests::failed_update_preserves_prior_history' (2658) panicked at crates/cli/src/usage_history.rs:275:79:
+seed: HistoryError("not implemented")
+
+---- usage_history::tests::reading_leaves_existing_file_untouched stdout ----
+
+thread 'usage_history::tests::reading_leaves_existing_file_untouched' (2660) panicked at crates/cli/src/usage_history.rs:212:35:
+load existing: HistoryError("not implemented")
+
+
+failures:
+    usage_history::tests::failed_update_preserves_prior_history
+    usage_history::tests::missing_history_returns_empty_without_writing
+    usage_history::tests::reading_leaves_existing_file_untouched
+    usage_history::tests::record_preserves_fresh_appends_new_and_trims_at_14_day_boundary
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.01s
+

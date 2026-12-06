@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
@@ -181,32 +183,36 @@ def write_private(path, data):
         handle.write(data)
 
 
+class IntegrityRefused(Exception):
+    pass
+
+
+def integrity_check(condition, reason):
+    if not condition:
+        raise IntegrityRefused(reason)
+
+
 def download(target, folder, fetch, version=None, early=False, which=shutil.which):
     name = 'openwiz-' + target
     if early:
         found, origin, asset_fetch, release_ver = pull.published_early(target, fetch=fetch, version=version, which=which)
-        sums, raw, manifest, _ = found
-        installer.require(ARCHIVE_NAME.fullmatch(manifest['archive']), 'invalid published archive name')
-        prefix = '' if origin == 'early' else pull.BASE + 'download/v' + manifest['version'] + '/'
-        location = (pull.PRO_REPO + '/v' + release_ver + '/' + manifest['archive']
-                    if origin == 'early' else prefix + manifest['archive'])
     else:
         origin = 'public'
         asset_fetch = fetch
-        sums, raw, manifest, _ = pull.published(target, fetch, version)
-        release_ver = manifest['version']
-        installer.require(ARCHIVE_NAME.fullmatch(manifest['archive']), 'invalid published archive name')
-        prefix = pull.BASE + 'download/v' + manifest['version'] + '/'
-        location = prefix + manifest['archive']
+        found = pull.published(target, fetch, version)
+        release_ver = found[2]['version']
+    sums, raw, manifest, _ = found
+    integrity_check(ARCHIVE_NAME.fullmatch(manifest['archive']), 'invalid published archive name')
+    prefix = '' if origin == 'early' else pull.BASE + 'download/v' + manifest['version'] + '/'
     archive = asset_fetch(prefix + manifest['archive'], manifest['archive_bytes'])
-    installer.require(len(archive) == manifest['archive_bytes'], 'incomplete archive download')
-    installer.require(installer.sha(archive) == manifest['archive_sha256'], 'archive checksum mismatch at '
-                      + location)
+    integrity_check(len(archive) == manifest['archive_bytes'], 'incomplete archive download')
+    integrity_check(installer.sha(archive) == manifest['archive_sha256'], 'archive checksum mismatch')
     listed = release_sums(asset_fetch(prefix + 'SHA256SUMS', 64 * 1024))
-    for file, data in (('openwiz-%s-%s.manifest.json' % (manifest['version'], target), raw),
-                       (manifest['archive'], archive)):
-        installer.require(file in listed, 'SHA256SUMS does not list ' + file)
-        installer.require(listed[file] == installer.sha(data), 'SHA256SUMS does not match ' + file)
+    stem = 'openwiz-%s-%s' % (manifest['version'], target)
+    for file, expected, data in ((stem + '.manifest.json', stem + '.manifest.json', raw),
+                                 (manifest['archive'], stem + '.tar.gz', archive)):
+        integrity_check(file in listed, 'SHA256SUMS does not list ' + expected)
+        integrity_check(listed[file] == installer.sha(data), 'SHA256SUMS does not match ' + expected)
     folder = fresh_private(folder)
     write_private(folder / (name + '.sha256'), sums)
     write_private(folder / (name + '.manifest.json'), raw)
@@ -229,7 +235,7 @@ def release_sums(data):
     listed = {}
     for line in data.decode('ascii', 'replace').splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([A-Za-z0-9_.-]+)', line)
-        installer.require(match and match[2] not in listed, 'invalid SHA256SUMS line')
+        integrity_check(match and match[2] not in listed, 'invalid SHA256SUMS line')
         listed[match[2]] = match[1]
     return listed
 
@@ -347,16 +353,18 @@ def selected(root, state_root=None):
     root = Path(root)
     installer.require(root.is_absolute(), 'the install root must be an absolute path')
     installer.path_guard(root)
-    installer.private(root)
     state = Path(state_root) if state_root else root / 'state'
     installer.require(state.is_absolute(), 'the state root must be an absolute path')
     installer.path_guard(state)
-    installer.private(state)
+    installer.require(root.exists(), 'no packaged install here')
+    installer.private(root)
     link = root / 'current'
     installer.require(link.is_symlink() and link.lstat().st_uid == os.getuid(), 'no packaged install here')
     build = Path(os.readlink(link))
     installer.require(build.is_absolute() and build.parent == state / 'service/builds'
                       and re.fullmatch('[0-9a-f]{40}', build.name), 'foreign current selection')
+    installer.require(state.exists(), 'no packaged install here')
+    installer.private(state)
     installer.path_guard(build)
     installer.private(build)
     manifest = build / 'install-manifest.json'
@@ -478,6 +486,43 @@ def remove(root, state_root, yes, home, codex_home=None):
         os.close(lock)
 
 
+def check_bin_link(path, target, *, unlink_if_selected=None):
+    directory = os.O_RDONLY | os.O_DIRECTORY
+    with ExitStack() as stack:
+        parents = []
+        try:
+            fd = os.open(path.parents[2], directory)
+            stack.callback(os.close, fd)
+            for part in ('.local', 'bin'):
+                fd = os.open(part, directory | os.O_NOFOLLOW, dir_fd=fd)
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid():
+                    return None
+                parents.append((info.st_dev, info.st_ino))
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return None
+            raise
+        try:
+            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if info.st_uid != os.getuid() or not stat.S_ISLNK(info.st_mode):
+                return None
+            if os.readlink(path.name, dir_fd=fd) != target:
+                return None
+            after = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if not os.path.samestat(info, after) or info.st_ctime_ns != after.st_ctime_ns:
+                return None
+            snapshot = (*parents, info.st_dev, info.st_ino, info.st_ctime_ns)
+            if unlink_if_selected is not None:
+                if snapshot != unlink_if_selected:
+                    return None
+                os.unlink(path.name, dir_fd=fd)
+            return snapshot
+        except FileNotFoundError:
+            return None
+
+
 def remove_unlocked(root, state, state_root, yes, home, codex_home, made=None):
     builds = state / 'service/builds'
     for folder in (state / 'service', builds, root / 'skills'):
@@ -513,6 +558,10 @@ def remove_unlocked(root, state, state_root, yes, home, codex_home, made=None):
     delete += [root / name for name in marked_beside(root)]
     delete += [builds / name for name in installer.entries(builds) if verified_build(builds / name)]
     delete += [state / name for name in SETTINGS if os.path.lexists(state / name)]
+    home_path = Path(home)
+    bin_link = home_path / '.local' / 'bin' / 'openwiz'
+    bin_target = str(root / 'current' / 'openwiz')
+    selected_bin_link = check_bin_link(bin_link, bin_target) if home_path.is_absolute() else None
     if made in delete:
         delete.remove(made)
     folders = (root / 'skills', builds, state / 'service', state, root)
@@ -527,7 +576,9 @@ def remove_unlocked(root, state, state_root, yes, home, codex_home, made=None):
             rows.append(row)
     value = {'schema': 'openwiz.install-remove.v1', 'root': str(root), 'state_root': str(state),
              'delete': [str(path) for path in delete], 'skills': rows}
-    if not delete:
+    if selected_bin_link:
+        value['delete'].append(str(bin_link))
+    if not value['delete']:
         return dict(value, outcome='not installed', reason='Nothing here is OpenWiz\'s; nothing was changed.'), 1
     hand = (' Your agents still hold OpenWiz\'s skill copies: delete the listed folders by name from each path '
             'in skills, and each folder in its beside; other skills there are yours.' if rows else '')
@@ -543,15 +594,31 @@ def remove_unlocked(root, state, state_root, yes, home, codex_home, made=None):
             shutil.rmtree(path)
         else:
             os.unlink(path)
+    bin_removed = False
+    bin_error = None
+    if selected_bin_link:
+        try:
+            bin_removed = check_bin_link(bin_link, bin_target, unlink_if_selected=selected_bin_link) is not None
+        except OSError:
+            bin_error = 'Could not safely check or remove the PATH link at %s.' % bin_link
+        if not bin_removed:
+            value['delete'].remove(str(bin_link))
     for folder in folders:
         try:
             os.rmdir(folder)
         except OSError:
             pass
     kept = [str(folder) for folder in folders if os.path.lexists(folder)]
-    return dict(value, outcome='removed', kept=kept, next='Deleted exactly the listed entries; '
-                + ('%s still hold other files and stay.' % ', '.join(kept) if kept else 'no folder was left.')
-                + hand), 0
+    folders_note = ('%s still hold other files and stay.' % ', '.join(kept) if kept else 'no folder was left.')
+    next_step = 'Deleted exactly the listed entries; ' + folders_note
+    if selected_bin_link and os.path.lexists(bin_link):
+        kept.append(str(bin_link))
+    if bin_error:
+        return dict(value, outcome='partial', kept=kept, reason=bin_error,
+                    next=next_step + ' Run install remove again to retry the PATH link.' + hand), 5
+    if selected_bin_link and not bin_removed:
+        next_step += ' The PATH link changed or was removed during uninstall and was skipped.'
+    return dict(value, outcome='removed', kept=kept, next=next_step + hand), 0
 
 
 def main(argv=None, fetch=None, host=None, stdout=None):
@@ -624,14 +691,18 @@ def main(argv=None, fetch=None, host=None, stdout=None):
             value, code = link(args.root, args.yes, args.state_root), 0
         else:
             value, code = status(args.root, args.state_root)
-    except (installer.Refused, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as refusal:
-        reason = str(refusal) if isinstance(refusal, installer.Refused) else (
+    except (IntegrityRefused, installer.Refused, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as refusal:
+        reason = str(refusal) if isinstance(refusal, (IntegrityRefused, installer.Refused)) else (
             'the step could not be completed safely (%s%s)' % (type(refusal).__name__,
                                                              ': ' + refusal.strerror if getattr(refusal, 'strerror', None) else ''))
         kept = ('; the last good build and owner settings are retained'
                 if installed(getattr(args, 'root', None) or '.') else '; no build was selected or changed')
-        print(json.dumps({'schema': 'openwiz.install-error.v1', 'outcome': 'refused', 'command': args.command,
-                          'reason': reason + kept}), file=out)
+        error = {'schema': 'openwiz.install-error.v1', 'outcome': 'refused', 'command': args.command,
+                 'reason': reason + kept}
+        if isinstance(refusal, IntegrityRefused) or (args.command == 'download' and reason in (
+                'invalid published manifest checksum', 'manifest checksum mismatch')):
+            error['message'] = 'fetch integrity refused: Install line: openwiz-<version>-<target>.tar.gz'
+        print(json.dumps(error), file=out)
         return 5
     print(json.dumps(value, separators=(',', ':')), file=out)
     return code
