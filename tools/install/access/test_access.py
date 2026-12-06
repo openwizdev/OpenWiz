@@ -543,6 +543,16 @@ class Access(unittest.TestCase):
         with self.assertRaises(collector.Refused):
             collect(rejected)
 
+    def test_rsa_key_emits_spki_pem_accepted_by_system_openssl(self):
+        pem = access.rsa_key(self.provider.keys[0])
+        self.assertTrue(pem.startswith(b'-----BEGIN PUBLIC KEY-----\n'))
+        self.assertTrue(pem.endswith(b'-----END PUBLIC KEY-----\n'))
+        key_path = self.root / 'pub.pem'
+        key_path.write_bytes(pem)
+        checked = subprocess.run(['/usr/bin/openssl', 'pkey', '-pubin', '-in', str(key_path), '-noout'],
+                                 capture_output=True, text=True, timeout=10, env={})
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
