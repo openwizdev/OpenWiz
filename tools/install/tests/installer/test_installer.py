@@ -205,13 +205,24 @@ class Download(Installer):
         target_dir.mkdir(mode=0o700)
         symlink = self.base / 'linked-dl'
         symlink.symlink_to(target_dir)
+        sym_parent = self.base / 'linked-parent'
+        sym_parent.symlink_to(target_dir)
+        under_sym_parent = sym_parent / 'dl'
+        dotdot = target_dir / '..' / 'escaped-dl'
+        unreadable = self.base / 'unreadable'
+        unreadable.mkdir(mode=0o700)
+        unreadable.chmod(0o000)
+        self.addCleanup(unreadable.chmod, 0o700)
         missing_parent = self.base / 'no-such-parent' / 'dl'
         cases = (
             ('relative', 'relative/dl', 'the download folder must be an absolute path'),
             ('nonempty', str(nonempty), 'the download folder must be new or empty'),
             ('file', str(file_path), 'the download folder must be new or empty'),
             ('loose permissions', str(loose), 'path must be private, owned and have the expected type'),
+            ('unreadable permissions', str(unreadable), 'path must be private, owned and have the expected type'),
             ('symlink', str(symlink), 'the download folder must be new or empty'),
+            ('symlinked parent', str(under_sym_parent), 'symlink or non-directory ancestor'),
+            ('dot-dot segment', str(dotdot), 'absolute plain path'),
             ('missing parent', str(missing_parent), 'the download folder parent must exist'),
         )
         for label, folder, expected in cases:
@@ -220,9 +231,12 @@ class Download(Installer):
                 code, value = self.run_entry('download', '--target', TARGET, '--dir', folder, '--version', 'v0.1.0')
                 self.assertEqual((code, value['outcome']), (5, 'refused'), value)
                 self.assertIn(expected, value['reason'])
+                self.assertNotIn('PermissionError', value['reason'])
                 self.assertEqual(Host.seen, [], f'{label}: fetched over network before rejecting --dir')
         self.assertEqual((nonempty / 'existing.txt').read_text(), 'keep')
         self.assertEqual(file_path.read_text(), 'keep')
+        self.assertFalse((target_dir / 'dl').exists())
+        self.assertFalse((self.base / 'escaped-dl').exists())
         self.assertFalse(missing_parent.parent.exists())
 
 
