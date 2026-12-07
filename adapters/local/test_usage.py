@@ -346,6 +346,54 @@ class LocalUsageTests(unittest.TestCase):
         self.assertEqual(proc.stdout, 'usage: pass\n')
         self.assertEqual(proc.stderr, '')
 
+    def test_claude_code_harness_alias_and_cross_alias_collision(self):
+        accounts = [
+            {'label': 'work', 'harness': 'claude-code',
+             'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'}},
+            {'label': 'personal', 'harness': 'claude-code',
+             'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-personal'}},
+        ]
+        profiles = json.dumps({
+            '.claude-work': 'fixture:claude-work.txt',
+            '.claude-personal': 'fixture:claude-personal.txt',
+        })
+        wrapped = self.wrapped(f'mod.usage_now = lambda: {FIXED_NOW}\n')
+        code, stdout, stderr = self.run_usage(
+            body={'accounts': accounts}, driver=wrapped, FAKE_CLAUDE_PROFILES=profiles,
+        )
+        self.assertEqual((code, stderr), (0, ''))
+        data = self.assert_valid_response(stdout)
+        self.assertEqual([l['lane'] for l in data['lanes']], ['local:claude-code:work', 'local:claude-code:personal'])
+        self.assertEqual([l['status'] for l in data['lanes']], ['signed-in', 'signed-in'])
+        self.assertEqual([l['source'] for l in data['lanes']], ['claude /usage', 'claude /usage'])
+        self.assertEqual(len(data['lanes'][0]['windows']), 3)
+        self.assertEqual(len(data['lanes'][1]['windows']), 4)
+        self.assertEqual(
+            [(c['argv'], c['config_dir']) for c in self.calls()],
+            [(['-p', '/usage'], os.path.join(self.home, '.claude-work')),
+             (['-p', '/usage'], os.path.join(self.home, '.claude-personal'))],
+        )
+
+        os.remove(self.log)
+        work_dir = os.path.join(self.home, '.claude-work')
+        os.makedirs(work_dir, exist_ok=True)
+        os.symlink(work_dir, os.path.join(self.home, '.claude-link'))
+        collide = [
+            {'label': 'a', 'harness': 'claude',
+             'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'}},
+            {'label': 'b', 'harness': 'claude-code',
+             'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-link'}},
+        ]
+        code, stdout, stderr = self.run_usage(body={'accounts': collide})
+        self.assertEqual((code, stderr), (0, ''))
+        data = self.assert_valid_response(stdout)
+        self.assertEqual(
+            [(l['lane'], l['status'], l.get('reason'), l.get('message')) for l in data['lanes']],
+            [('local:claude:a', 'unavailable', 'probe-failed', 'probe failed'),
+             ('local:claude-code:b', 'unavailable', 'probe-failed', 'probe failed')],
+        )
+        self.assertEqual(self.calls(), [])
+
 
 if __name__ == '__main__':
     unittest.main()
