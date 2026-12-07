@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -423,6 +424,15 @@ class ContractCopies(Fixture):
         result = self.check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('contracts/decisions.v1.md', result.stderr)
+
+    def test_help_names_openwiz_not_closedwiz(self):
+        for tool in (INSTALL, CHECK):
+            with self.subTest(tool=tool.name):
+                result = subprocess.run([sys.executable, '-I', str(tool), '--help'],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('OpenWiz', result.stdout)
+                self.assertNotIn('ClosedWiz', result.stdout)
 
 
 if __name__ == '__main__':
