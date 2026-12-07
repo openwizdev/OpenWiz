@@ -8,6 +8,6 @@ test_unmappable_answers_are_probe_failed_never_zero (__main__.CodexUsageTests.te
 test_usage_check_passes_on_the_fakes (__main__.CodexUsageTests.test_usage_check_passes_on_the_fakes) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 21.077s
+Ran 8 tests in 21.650s
 
 OK

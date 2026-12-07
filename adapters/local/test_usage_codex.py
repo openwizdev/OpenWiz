@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""The local driver's Codex usage row, on a fake `codex app-server` (no real codex runs)."""
 import json
 import os
 import runpy
@@ -32,7 +31,6 @@ class CodexUsageTests(unittest.TestCase):
         os.makedirs(self.home)
         self.state = os.path.join(self.tmp.name, 'state')
         self.log = os.path.join(self.tmp.name, 'codex.jsonl')
-        # Only the fakes and the interpreter's own folder: no real codex or claude can be found.
         self.env = {'PATH': os.pathsep.join((FAKE_CODEX, FAKE_CLAUDE, os.path.dirname(sys.executable))),
                     'HOME': self.home, 'OPENWIZ_LOCAL_STATE': self.state, 'FAKE_CODEX_LOG': self.log}
 
@@ -56,7 +54,6 @@ class CodexUsageTests(unittest.TestCase):
         return [r['method'] for r in rows if 'method' in r]
 
     def test_signed_in_lane_comes_from_rate_limits_read_only(self):
-        # catches: no Codex probe, a wrong handshake, a write method, or a wrong window mapping.
         out, raw = self.run_usage()
         self.assertEqual(out['lanes'], [{
             'lane': 'local:codex:main', 'label': 'main', 'driver': 'local', 'source': 'codex app-server',
@@ -69,7 +66,6 @@ class CodexUsageTests(unittest.TestCase):
             self.assertNotIn(private, raw)
 
     def test_fake_fails_on_any_write_method(self):
-        # catches: a fake that would let account/rateLimitResetCredit/consume pass unnoticed.
         msgs = [{'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 't', 'version': '0'}}},
                 {'id': 2, 'method': 'account/rateLimitResetCredit/consume', 'params': {}}]
         proc = subprocess.run([os.path.join(FAKE_CODEX, 'codex'), 'app-server'], capture_output=True, text=True,
@@ -79,7 +75,6 @@ class CodexUsageTests(unittest.TestCase):
             self.methods()
 
     def test_signed_out_is_signed_out_with_no_message(self):
-        # catches: a signed-out Codex reported as unavailable, zero, or with a message.
         out, _ = self.run_usage(FAKE_CODEX_MODE='signed-out')
         lane = out['lanes'][0]
         self.assertEqual((lane['status'], lane['windows']), ('signed-out', []))
@@ -88,7 +83,6 @@ class CodexUsageTests(unittest.TestCase):
         self.assertEqual(self.methods(), READ_ONLY)
 
     def test_unmappable_answers_are_probe_failed_never_zero(self):
-        # catches: a bad, partial, hung or non-ChatGPT answer turned into a zero or a guess.
         for mode in ('garbage', 'exit', 'no-windows', 'over-100', 'odd-window', 'same-window', 'api-key'):
             with self.subTest(mode=mode):
                 out, raw = self.run_usage(FAKE_CODEX_MODE=mode, FAKE_LEAK_MARKER=TOKEN)
@@ -104,14 +98,12 @@ class CodexUsageTests(unittest.TestCase):
         self.assertEqual(self.methods(), [])
 
     def test_partial_and_null_reset_windows(self):
-        # catches: a missing secondary window or a null reset dropped as an error or invented.
         out, _ = self.run_usage(FAKE_CODEX_MODE='primary-only')
         self.assertEqual([w['label'] for w in out['lanes'][0]['windows']], ['5h'])
         out, _ = self.run_usage(FAKE_CODEX_MODE='no-reset')
         self.assertEqual(out['lanes'][0]['windows'][1], {'label': 'Weekly', 'used_percent': 42, 'resets_at': None})
 
     def test_hang_is_bounded_and_leaves_no_process(self):
-        # catches: a hung app-server that blocks usage or outlives it.
         started = time.monotonic()
         out, _ = self.run_usage(FAKE_CODEX_MODE='hang', timeout=60)
         self.assertLess(time.monotonic() - started, 40)
@@ -120,16 +112,22 @@ class CodexUsageTests(unittest.TestCase):
         self.assertNotIn(os.path.join(FAKE_CODEX, 'codex'), ps)
 
     def test_claude_rows_and_state_are_unchanged_beside_codex(self):
-        # catches: the Codex row disturbing the Claude row, other harnesses, or the state folder.
         os.makedirs(self.state)
-        with open(os.path.join(self.state, 'run-0123456789ab.json'), 'w', encoding='utf-8') as f:
-            f.write('{"run": "run-0123456789ab", "stopped": true, "turns": []}')
+        state_file = os.path.join(self.state, 'run-0123456789ab.json')
+        original = '{"run": "run-0123456789ab", "stopped": true, "turns": []}'
+        with open(state_file, 'w', encoding='utf-8') as f:
+            f.write(original)
+        fail_out, _ = self.run_usage(FAKE_CODEX_MODE='exit')
+        self.assertEqual(fail_out['lanes'][0]['reason'], 'probe-failed')
+        with open(state_file, encoding='utf-8') as f:
+            self.assertEqual((os.listdir(self.state), f.read()), (['run-0123456789ab.json'], original))
         out, _ = self.run_usage({'accounts': [{'label': 'demo', 'harness': 'claude'},
                                               {'label': 'main', 'harness': 'codex'},
                                               {'label': 'row', 'harness': 'amp'}]})
         self.assertEqual([(l['lane'], l['status']) for l in out['lanes']], [
             ('local:claude:demo', 'signed-in'), ('local:codex:main', 'signed-in'), ('local:amp:row', 'unavailable')])
-        self.assertEqual(os.listdir(self.state), ['run-0123456789ab.json'])
+        with open(state_file, encoding='utf-8') as f:
+            self.assertEqual((os.listdir(self.state), f.read()), (['run-0123456789ab.json'], original))
 
     def test_usage_check_passes_on_the_fakes(self):
         proc = subprocess.run([sys.executable, '-I', USAGE_CHECK, '--driver', DRIVER], capture_output=True,

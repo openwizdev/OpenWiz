@@ -1832,9 +1832,6 @@ USAGE_CODEX_LABELS = {300: '5h', 10080: 'Weekly'}
 
 
 def usage_run_codex(codex_path, timeout):
-    # Codex's app-server over stdio: newline-delimited JSON-RPC. Only the three reads in
-    # USAGE_CODEX_READS are ever sent; never account/rateLimitResetCredit/consume or any write.
-    # Returns ('result', obj), ('error', message) or None.
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix='openwiz-usage-') as cwd:
         try:
@@ -1919,9 +1916,15 @@ def usage_codex_windows(result):
         if (type(pct) not in (int, float) or not 0 <= pct <= 100 or mins not in USAGE_CODEX_LABELS
                 or not (reset is None or (type(reset) is int and reset > 0))):
             return None
-        stamp = None if reset is None else usage_utc_stamp(datetime.fromtimestamp(reset, timezone.utc))
-        if reset is not None and stamp is None:
-            return None
+        if reset is None:
+            stamp = None
+        else:
+            try:
+                stamp = usage_utc_stamp(datetime.fromtimestamp(reset, timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                return None
+            if stamp is None:
+                return None
         windows.append({'label': USAGE_CODEX_LABELS[mins], 'used_percent': pct, 'resets_at': stamp})
     labels = [w['label'] for w in windows]
     return windows if windows and len(set(labels)) == len(labels) else None
