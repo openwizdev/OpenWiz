@@ -1,0 +1,6 @@
+Command: python3 -I docs/evidence/3909/proof.py
+Exit: 1
+FAIL: the three pro-style packs must pass the pack check on their own
+FAIL: plain-engineer: persona.json and theme.json must both be readable
+FAIL: product-manager: persona.json and theme.json must both be readable
+FAIL: staff-engineer: persona.json and theme.json must both be readable

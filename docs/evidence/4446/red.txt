@@ -1,0 +1,73 @@
+$ python3 -I docs/evidence/4446/proof_parallel.py  (before the fix)
+test_independent_drivers_run_in_parallel_by_default (__main__.ParallelDriverTests.test_independent_drivers_run_in_parallel_by_default) ... FAIL
+test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) ... 
+  test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='0') ... FAIL
+  test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='-1') ... FAIL
+  test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='abc') ... FAIL
+test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code (__main__.ParallelDriverTests.test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code) ... FAIL
+test_worker_pool_is_bounded_by_jobs (__main__.ParallelDriverTests.test_worker_pool_is_bounded_by_jobs) ... FAIL
+
+======================================================================
+FAIL: test_independent_drivers_run_in_parallel_by_default (__main__.ParallelDriverTests.test_independent_drivers_run_in_parallel_by_default)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 87, in test_independent_drivers_run_in_parallel_by_default
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+AssertionError: 1 != 0 : == adapters/alpha/test_driver.py
+== adapters/beta/test_driver.py
+== adapters/gamma/test_driver.py
+ok gamma line1
+ok gamma line2
+serial-timeout alpha
+serial-timeout beta
+driver-tests: failed: adapters/alpha/test_driver.py
+driver-tests: failed: adapters/beta/test_driver.py
+
+
+======================================================================
+FAIL: test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='0')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 157, in test_invalid_jobs_refuses_before_running_tests
+    self.assertIn('positive integer', result.stderr)
+AssertionError: 'positive integer' not found in 'usage: driver-tests.py [-h] [--root ROOT]\ndriver-tests.py: error: unrecognized arguments: --jobs 0\n'
+
+======================================================================
+FAIL: test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='-1')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 157, in test_invalid_jobs_refuses_before_running_tests
+    self.assertIn('positive integer', result.stderr)
+AssertionError: 'positive integer' not found in 'usage: driver-tests.py [-h] [--root ROOT]\ndriver-tests.py: error: unrecognized arguments: --jobs -1\n'
+
+======================================================================
+FAIL: test_invalid_jobs_refuses_before_running_tests (__main__.ParallelDriverTests.test_invalid_jobs_refuses_before_running_tests) (jobs='abc')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 157, in test_invalid_jobs_refuses_before_running_tests
+    self.assertIn('positive integer', result.stderr)
+AssertionError: 'positive integer' not found in 'usage: driver-tests.py [-h] [--root ROOT]\ndriver-tests.py: error: unrecognized arguments: --jobs abc\n'
+
+======================================================================
+FAIL: test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code (__main__.ParallelDriverTests.test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 138, in test_out_of_order_completion_keeps_readable_sorted_output_and_exit_code
+    self.assertEqual(result.returncode, 1)
+AssertionError: 2 != 1
+
+======================================================================
+FAIL: test_worker_pool_is_bounded_by_jobs (__main__.ParallelDriverTests.test_worker_pool_is_bounded_by_jobs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<checkout>/docs/evidence/4446/proof_parallel.py", line 105, in test_worker_pool_is_bounded_by_jobs
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+AssertionError: 2 != 0 : usage: driver-tests.py [-h] [--root ROOT]
+driver-tests.py: error: unrecognized arguments: --jobs 2
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 5.222s
+
+FAILED (failures=6)
+exit 1

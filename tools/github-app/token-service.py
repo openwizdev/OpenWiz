@@ -19,11 +19,14 @@ and never a token. mint-token.py stays byte-identical to the copy WizSkills'
 launch-fleet carries: this tool uses the same guards from app.py.
 """
 import base64
+import contextlib
 from datetime import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -136,6 +139,30 @@ def seal(token, answer_key):
     return base64.b64encode(sealed).decode("ascii")
 
 
+def log_key_use():
+    path = os.environ.get("OPENWIZ_KEY_USE_LOG")
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+            line = f"github-app {at}\n".encode("ascii")
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, size)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def mint(api, request, setting):
     repositories, permissions = request["repositories"], request["permissions"]
     owners = {name.split("/")[0].lower() for name in repositories}
@@ -170,6 +197,7 @@ def mint(api, request, setting):
         result = app.post(api["base"], f"/app/installations/{held.pop()}/access_tokens",
                           {"repositories": [name.split("/")[1] for name in repositories],
                            "permissions": permissions}, jwt)
+        log_key_use()
     except Refused:
         raise
     except urllib.error.HTTPError:
@@ -197,7 +225,7 @@ def mint(api, request, setting):
     except Refused:
         app.revoke(api["base"], token)
         raise
-    return sealed, expires_at
+    return sealed, expires_at, token
 
 
 def fresh(expires_at):
@@ -207,10 +235,11 @@ def fresh(expires_at):
 def serve(api, log, data, setting):
     now = time.time()
     line = {"schema": SCHEMA, "kind": "mint-log", "at": int(now), "requester": "-"}
+    token = None
     try:
         request = request_of(data)
         line.update(requester=request["requester"], repositories=request["repositories"])
-        sealed, expires_at = mint(api, request, setting)
+        sealed, expires_at, token = mint(api, request, setting)
         line.update(permissions=request["permissions"], outcome="minted", expires_at=expires_at)
         message = {"schema": SCHEMA, "kind": "answer", "sealed_token": sealed, "expires_at": expires_at,
                    "repositories": request["repositories"], "permissions": request["permissions"]}
@@ -220,10 +249,47 @@ def serve(api, log, data, setting):
     except Exception:
         line["outcome"] = "unavailable"
         message = refusal("unavailable")
+    try:
+        fcntl.flock(log, fcntl.LOCK_EX)
+        try:
+            message = audit(log, line, message)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(log, fcntl.LOCK_UN)
+    except Exception:
+        message = refusal("unavailable")
+    if token is not None and message["kind"] == "refusal":
+        app.revoke(api["base"], token)
+    return message, REFUSALS[message["refusal"]][0] if message["kind"] == "refusal" else 0
+
+
+def audit(log, line, message):
+    start = os.lseek(log, 0, os.SEEK_END)
+    try:
+        record(log, start, line)
+        if message["kind"] == "answer" and not fresh(message["expires_at"]):
+            message = refusal("expiry")
+            record(log, start, refused_line(line, "expiry"))
+    except Exception:
+        message = refusal("unavailable")
+        try:
+            record(log, start, refused_line(line, "unavailable"))
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.ftruncate(log, start)
+    return message
+
+
+def record(log, start, line):
     entry = (json.dumps(line) + "\n").encode()
+    os.ftruncate(log, start)
     app.require(os.write(log, entry) == len(entry))
     os.fsync(log)
-    return message, REFUSALS[message["refusal"]][0] if message["kind"] == "refusal" else 0
+
+
+def refused_line(line, code):
+    kept = {key: value for key, value in line.items() if key not in ("permissions", "expires_at")}
+    return dict(kept, outcome=code)
 
 
 def refusal(code):

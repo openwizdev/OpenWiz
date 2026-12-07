@@ -5,6 +5,22 @@ OPAQUE = 'opaque-fixture-value-7Kq2Zr9w'
 
 worker = sys.argv[1:2] == ['--worker']
 name, args = os.path.basename(sys.argv[0]), sys.argv[2 if worker else 1:]
+HELP = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'help', name + ('.txt' if name == 'claude' else '-exec.txt'))
+
+
+def documented():
+    with open(HELP) as f:
+        listed = re.search(r'--effort <level> .*\n +\((.*?)\)' if name == 'claude' else r'such as (.*?)\. ', f.read()).group(1)
+    return re.split(r',\s*(?:or\s+)?', listed)
+
+
+effort = None
+if name == 'claude' and args[-2:-1] == ['--effort']:
+    effort, args = args[-1], args[:-2]
+elif name == 'codex' and args[1:2] == ['-c'] and args[2:3] and args[2].startswith('model_reasoning_effort='):
+    effort, args = args[2].partition('=')[2], args[:1] + args[3:]
+if '--effort' in args or '-c' in args or (effort is not None and effort not in documented()):
+    sys.exit(2)
 if len(args) == 4:
     args = args + ['--permission-mode', '-'] if name == 'claude' else args[:3] + ['--sandbox', '-', args[3]]
 if name == 'claude' and len(args) == 6 and args[0] == '-p' and args[2:5:2] == ['--model', '--permission-mode']:
@@ -15,8 +31,45 @@ else:
     sys.exit(2)
 skill = re.search(r'with the ([a-z0-9-]+) skill', prompt).group(1)
 woken = prompt.startswith('You were woken')
+if not worker and os.environ.get('FAKE_ARGS'):
+    with open(os.environ['FAKE_ARGS'], 'a') as f:
+        f.write(json.dumps({'cli': name, 'argv': sys.argv[1:], 'effort': effort, 'woken': woken,
+                            'CLAUDE_CODE_EFFORT_LEVEL': os.environ.get('CLAUDE_CODE_EFFORT_LEVEL')}) + '\n')
 
+if not worker and os.environ.get('FAKE_PROBE'):
+    def shell(*argv):
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout.strip()
+    try:
+        with open('/proc/self/oom_score_adj') as f:
+            mine = f.read().strip()
+    except OSError:
+        mine = None
+    probe = {'harness': mine, 'bash': shell('bash', '-c', 'cat /proc/self/oom_score_adj'),
+             'owner': shell('bash', '-c', 'echo "$FAKE_OWNER_MARK"'),
+             'claude': shell('sh', '-c', '. "$CLAUDE_ENV_FILE"; cat /proc/self/oom_score_adj')
+             if os.environ.get('CLAUDE_ENV_FILE') else None}
+    probe.update({k: os.environ.get(k) for k in ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS',
+                                                 'BASH_ENV', 'CLAUDE_ENV_FILE')})
+    with open(os.environ['FAKE_PROBE'] + '.new', 'w') as f:
+        json.dump(probe, f)
+    os.replace(os.environ['FAKE_PROBE'] + '.new', os.environ['FAKE_PROBE'])
 if not worker:
+    if os.environ.get('FAKE_MODELS'):
+        with open(os.environ['FAKE_MODELS'], 'a') as f:
+            f.write('%s %s %s\n' % (name, model, 'woken' if woken else 'first'))
+    step = None
+    if os.environ.get('FAKE_LIMIT_QUEUE'):
+        qpath = os.environ['FAKE_LIMIT_QUEUE']
+        with open(qpath) as f:
+            steps = json.load(f)
+        if steps:
+            step = steps.pop(0)
+            with open(qpath + '.new', 'w') as f:
+                json.dump(steps, f)
+            os.replace(qpath + '.new', qpath)
+    if step and step.get('immediate'):
+        print(step['line'], flush=True)
+        sys.exit(step.get('exit', 1))
     quick = {'refuse': ('Fake harness: permission to use Bash was denied (%s).' % OPAQUE, 0),
              'expired': ('Fake harness: OAuth session expired (%s). Please run /login.' % OPAQUE, 0),
              'fail': ('Fake harness: it stopped with an error (%s).' % OPAQUE, 3), 'quick': ('Fake harness: nothing to do.', 0)}
@@ -38,6 +91,14 @@ if not worker:
         time.sleep(0.05)
     while os.environ.get('FAKE_HOLD') and os.path.exists(os.environ['FAKE_HOLD']):
         time.sleep(0.05)
+    if step and step.get('exit', 0) != 0:
+        if step.get('post_note'):
+            subprocess.run([sys.executable, sys.argv[0], '--worker'] + args,
+                           env=dict(os.environ, FAKE_TURN='0'), stdin=subprocess.DEVNULL, check=True)
+        child.kill()
+        child.wait()
+        print(step['line'], flush=True)
+        sys.exit(step['exit'])
     subprocess.Popen([sys.executable, sys.argv[0], '--worker'] + args, start_new_session=True,
                      env=dict(os.environ, FAKE_TURN=str(os.getpid())), stdin=subprocess.DEVNULL)
     sys.exit(0)

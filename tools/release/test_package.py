@@ -144,6 +144,8 @@ class Package(unittest.TestCase):
                    'adapters/devin/fixtures/kit-host.json': (ROOT / 'adapters/devin/fixtures/kit-host.json').read_bytes(),
                    'adapters/boat/driver': (ROOT / 'adapters/template/driver').read_bytes(),
                    'adapters/boat/schema.json': (ROOT / 'adapters/template/schema.json').read_bytes(),
+                   'adapters/cloudroom/driver': (ROOT / 'adapters/cloudroom/driver').read_bytes(),
+                   'adapters/cloudroom/schema.json': (ROOT / 'adapters/cloudroom/schema.json').read_bytes(),
                    'adapters/local/driver': b'#!/usr/bin/env python3\nprint("synthetic local driver")\n',
                    'adapters/local/schema.json': b'{"synthetic": "local schema"}\n',
                    'adapters/made-up/driver': b'#!/usr/bin/env python3\nprint("synthetic new driver")\n',
@@ -156,7 +158,8 @@ class Package(unittest.TestCase):
                 'kernel/driver-kit/README.md', 'kernel/driver-kit/test_kit.py',
                 'kernel/driver-kit/fixtures/fake-harness', 'kernel/records-kit/test_check.py',
                 'kernel/records/backfill.md')
-        releases = {'adapters/boat/release.json': [], 'adapters/local/release.json': [],
+        releases = {'adapters/boat/release.json': [], 'adapters/cloudroom/release.json': [],
+                    'adapters/local/release.json': [],
                     'adapters/devin/release.json': ['README.md', 'fixtures/kit-host.json'],
                     'adapters/made-up/release.json': ['fixtures/deep/host.json'],
                     'adapters/boat/fixtures/release.json': []}
@@ -170,13 +173,8 @@ class Package(unittest.TestCase):
                                *((path, b'synthetic, never carried\n') for path in left)]:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_bytes(data)
-            # A driver on disk that the source commit doesn't track is never carried.
             source = commit(root, 'skills', 'tools', 'kernel', *(p for p in [*carried, *listed, *left]
-                                                                 if p.startswith('adapters/') and '/cloudroom/' not in p))
-            (root / 'adapters/cloudroom').mkdir()
-            (root / 'adapters/cloudroom/driver').write_bytes(b'untracked synthetic driver\n')
-            (root / 'adapters/cloudroom/schema.json').write_bytes(b'{}\n')
-            (root / 'adapters/cloudroom/release.json').write_bytes(b'{"extra_files": []}\n')
+                                                                 if p.startswith('adapters/')))
             target = TARGETS[0]
             (root / 'job').mkdir()
             (root / 'tracker.json').write_text(json.dumps({'record_authors': ['synthetic-author'], 'comments': []}))
@@ -232,6 +230,28 @@ class Package(unittest.TestCase):
                 'pass token: no login or token passed through the driver, and on start, wake and stop the devin key '
                 'reached its host only from the key helper, in its header'], keyed.stderr)
 
+    def test_an_untracked_selected_host_is_never_carried(self):
+        tracked = {'adapters/local/driver': b'#!/usr/bin/env python3\nprint("synthetic local driver")\n',
+                   'adapters/local/schema.json': b'{"synthetic": "local schema"}\n'}
+        with tempfile.TemporaryDirectory(prefix='openwiz-untracked-host-') as temporary:
+            root = Path(temporary)
+            runtime_root(self, root)
+            for path, data in tracked.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(data)
+            (root / 'adapters/local/release.json').write_bytes(b'{"extra_files": []}\n')
+            source = commit(root, 'skills', 'tools', 'adapters/local')
+            room = root / 'adapters/cloudroom'
+            room.mkdir()
+            (room / 'driver').write_bytes(b'untracked synthetic driver\n')
+            (room / 'schema.json').write_bytes(b'{}\n')
+            (room / 'release.json').write_bytes(b'{"extra_files": []}\n')
+            result, output = collected(root, source)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assets = {row['path'] for row in json.loads(Path(str(output) + '.json').read_bytes())['assets']}
+            self.assertEqual(sorted(p for p in assets if p.startswith('runtime/adapters/')),
+                             sorted('runtime/' + path for path in tracked))
+
     def test_every_driver_shipped_before_its_folder_decided_still_ships_the_same_files(self):
         hosts = ('boat', 'cloudroom', 'devin', 'factory', 'hermes', 'local', 'openclaw')
         before = {f'runtime/adapters/{host}/{name}' for host in hosts for name in ('driver', 'schema.json')}
@@ -245,6 +265,14 @@ class Package(unittest.TestCase):
             assets = {row['path'] for row in json.loads(Path(str(output) + '.json').read_bytes())['assets']}
             self.assertEqual(sorted(before - assets), [])
             self.assertEqual([p for p in assets if p.startswith('runtime/adapters/template/')], [])
+            bundled = {
+                f'runtime/adapters/{folder.name}/{name}'
+                for folder in (ROOT / 'adapters').iterdir()
+                if folder.is_dir() and folder.name != 'template'
+                and (folder / 'driver').is_file() and (folder / 'schema.json').is_file()
+                for name in ('driver', 'schema.json')
+            }
+            self.assertEqual(sorted(bundled - assets), [])
 
     def test_a_malformed_release_json_stops_the_build_and_is_named(self):
         listed = lambda *names: json.dumps({'extra_files': names}).encode()
@@ -303,6 +331,82 @@ class Package(unittest.TestCase):
                 result, output = collected(root, commit(root, 'skills', 'tools', 'adapters'))
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(f'build-products: refused adapters/{folder}/release.json: ', result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_harness_rows_under_a_shipped_driver_ship_without_editing_release_json(self):
+        carried = {
+            'adapters/local/driver': b'#!/usr/bin/env python3\nprint("synthetic local driver")\n',
+            'adapters/local/schema.json': b'{"synthetic": "local schema"}\n',
+            'adapters/local/harnesses/already-listed/row.json': b'{"harness": "already-listed"}\n',
+            'adapters/local/harnesses/alpha/row.json': b'{"harness": "alpha"}\n',
+            'adapters/local/harnesses/beta.cli/row.json': b'{"harness": "beta.cli"}\n',
+        }
+        left = (
+            'adapters/local/harnesses/alpha/fake',
+            'adapters/local/harnesses/alpha/test_row.py',
+            'adapters/local/harnesses/alpha/README.md',
+            'adapters/local/harnesses/alpha/nested/row.json',
+            'adapters/local/fixtures/rows/example/row.json',
+            'adapters/unlisted/driver',
+            'adapters/unlisted/schema.json',
+            'adapters/unlisted/harnesses/gamma/row.json',
+        )
+        with tempfile.TemporaryDirectory(prefix='openwiz-harness-rows-') as temporary:
+            root = Path(temporary)
+            runtime_root(self, root)
+            for path, data in [*carried.items(), *((p, b'synthetic, never carried\n') for p in left)]:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(data)
+            (root / 'adapters/local/release.json').write_bytes(
+                json.dumps({'extra_files': ['harnesses/already-listed/row.json']}).encode() + b'\n')
+            source = commit(root, 'skills', 'tools', 'adapters')
+            untracked = root / 'adapters/local/harnesses/untracked/row.json'
+            untracked.parent.mkdir(parents=True)
+            untracked.write_bytes(b'{"harness": "untracked"}\n')
+            result, output = collected(root, source)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [r for r in json.loads(Path(str(output) + '.json').read_bytes())['assets']
+                    if r['path'].startswith('runtime/adapters/')]
+            self.assertEqual(sorted(r['path'] for r in rows), sorted('runtime/' + p for p in carried))
+            self.assertEqual(len(rows), len(carried))
+            for row in rows:
+                expected_mode = '0700' if row['path'].endswith('/driver') else '0600'
+                self.assertEqual(row['mode'], expected_mode, row['path'])
+
+        repo_rows = sorted(
+            'runtime/' + p.relative_to(ROOT).as_posix()
+            for p in (ROOT / 'adapters/local/harnesses').glob('*/row.json'))
+        self.assertGreater(len(repo_rows), 2)
+        with tempfile.TemporaryDirectory(prefix='openwiz-repo-harness-rows-') as temporary:
+            root = Path(temporary)
+            runtime_root(self, root)
+            shutil.copytree(ROOT / 'adapters', root / 'adapters')
+            result, output = collected(root, commit(root, 'skills', 'tools', 'adapters'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assets = {r['path'] for r in json.loads(Path(str(output) + '.json').read_bytes())['assets']}
+            self.assertEqual(sorted(set(repo_rows) - assets), [])
+
+    def test_a_bad_harness_row_under_a_shipped_driver_is_refused_and_named(self):
+        for folder, kind in (('Bad_Name', 'file'), ('linked', 'link')):
+            with self.subTest(folder=folder, kind=kind), \
+                    tempfile.TemporaryDirectory(prefix='openwiz-bad-harness-row-') as temporary:
+                root = Path(temporary)
+                runtime_root(self, root)
+                local = root / 'adapters/local'
+                local.mkdir(parents=True)
+                (local / 'driver').write_bytes(b'#!/usr/bin/env python3\n')
+                (local / 'schema.json').write_bytes(b'{}\n')
+                (local / 'release.json').write_bytes(b'{"extra_files": []}\n')
+                home = local / 'harnesses' / folder
+                home.mkdir(parents=True)
+                if kind == 'link':
+                    (home / 'real.json').write_bytes(b'{"harness": "linked"}\n')
+                    (home / 'row.json').symlink_to('real.json')
+                else:
+                    (home / 'row.json').write_bytes(b'{"harness": "bad"}\n')
+                result, output = collected(root, commit(root, 'skills', 'tools', 'adapters'))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f'build-products: refused adapters/local/harnesses/{folder}/row.json: ', result.stderr)
                 self.assertFalse(output.exists())
 
     def test_installed_build_carries_the_wizskills_root_files_its_skills_read(self):

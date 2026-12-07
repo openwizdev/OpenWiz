@@ -126,8 +126,18 @@ def sign_in(args):
     program = shutil.which('gh')
     if program is None:
         return result('login_gh_missing', None)
-    if any(os.environ.get(name) for name in TOKEN_VARIABLES):
-        return result('login_token_environment', None)
+    token_vars = [name for name in TOKEN_VARIABLES if os.environ.get(name)]
+    if token_vars:
+        names = ', '.join(token_vars)
+        noun = 'variables' if len(token_vars) > 1 else 'variable'
+        return result(
+            'login_token_environment',
+            None,
+            next=(
+                f'gh is using the {names} environment {noun}; OpenWiz needs your own saved gh login. '
+                f'Run `gh auth login`, then run OpenWiz with {names} unset.'
+            ),
+        )
     failure, login = setup.account()
     if failure is None:
         return result('login_reused', login, repository)

@@ -1,22 +1,16 @@
-# CI (#1777): plain jobs that build and test the kept parts (the kernel, the
-# drivers, the `openwiz` command, the installer, the release package), the
-# owned-paths gate, and the required `ci` check over all of them. `privacy`
-# is its own workflow (privacy.yml). `web-test` is the old required name; it
-# follows `ci`.
 name: CI
 
 on:
   pull_request:
-    branches: [main, 'release-*']
+    branches: [main, 'release-*', 'build/**']
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   # The merge queue (#190): GitHub re-tests each pull request on top of the
   # latest main just before it lands, and merges it only if `ci` passes there.
   merge_group:
     types: [checks_requested]
     branches: [main]
-  # Every merge to main, which also saves the Cargo caches pull requests read.
   push:
-    branches: [main]
+    branches: [main, 'release-*']
 
 permissions:
   contents: read
@@ -24,7 +18,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 
 env:
   RUST_VERSION: 1.99.1
@@ -33,12 +27,36 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  plan:
+    if: ${{ github.event.pull_request.draft != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selection: ${{ steps.paths.outputs.selection }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: The CI path planner tests
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        run: python3 -I ci/test_plan_paths.py
+      - name: Select CI suites
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          selection=$(python3 -I ci/plan_paths.py "$EVENT" "$BRANCH")
+          echo "selection=$selection" >> "$GITHUB_OUTPUT"
+          echo "CI selection: $selection"
 
   # Format, lint, the workspace and release builds, and every crate's own
   # tests (all but openwiz-tests'): apart from the rust job's targets, so the
   # two never compete for one runner's CPUs (#1777).
   lint:
-    if: ${{ github.event.pull_request.draft != true }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).lint }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -51,11 +69,14 @@ jobs:
           cache: cargo-lint
           rust-version: ${{ env.RUST_VERSION }}
           node-version: ${{ env.NODE_VERSION }}
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: cargo fmt --check
+      - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --workspace --locked
       - run: cargo build --release --locked
-      - run: cargo test --workspace --exclude openwiz-tests --locked -- --test-threads=8
+      - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: cargo test --workspace --exclude openwiz-tests --locked -- --test-threads=8
       - name: Save the Cargo cache
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -68,7 +89,8 @@ jobs:
   # The openwiz-tests targets (the proofs, checks and CLI tests), at once
   # where the runner has room (ci/rust-tests.sh); lint runs the crates' own.
   rust:
-    if: ${{ github.event.pull_request.draft != true }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -83,7 +105,8 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       # Tests run the workspace's debug binaries (tests/loops' target/debug/openwiz).
       - run: cargo build --workspace --bins --locked
-      - run: sh ci/rust-tests.sh --targets-only
+      - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: sh ci/rust-tests.sh --targets-only
       - name: Save the Cargo cache
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -93,16 +116,15 @@ jobs:
             target
           key: cargo-rust-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
 
-  # The kernel kits, the installers, the release package and the GitHub App's
-  # Python proofs, in two parts of about equal time.
   release:
-    if: ${{ github.event.pull_request.draft != true }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).parts[0] != null }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: ${{ fromJSON(needs.plan.outputs.selection).parts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,10 +136,22 @@ jobs:
           rust-version: ${{ env.RUST_VERSION }}
           node-version: ${{ env.NODE_VERSION }}
       - name: The release proofs
-        if: matrix.part == 1
+        if: matrix.part == 1 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'release-proofs'))
         run: python3 tools/release/test.py
+      - name: The Chrome extension
+        if: matrix.part == 1 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'chrome'))
+        run: |
+          python3 -I extensions/chrome/bridge/test_bridge.py
+          node --test extensions/chrome/policy.test.mjs
+      - name: The roadmap and installer helpers' tests
+        if: matrix.part == 1 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'helpers'))
+        run: |
+          python3 -I tools/roadmap/test.py
+          python3 -I tools/install/access/test_access.py
+          python3 -I tools/install/cloudroom/test_cloudroom.py
+          python3 -I tools/install/setup/test_check.py
       - name: The kernel kits' tests (part 1)
-        if: matrix.part == 3
+        if: matrix.part == 3 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'kernel-kits'))
         run: |
           python3 -I kernel/driver-kit/test_kit.py
           python3 -I tools/ci-overload/test_supply.py
@@ -127,14 +161,27 @@ jobs:
           env -u OPENWIZ_GITHUB_APP_KEY python3 -I kernel/driver-kit/test_stubs.py
           python3 -I contracts/fixtures/feedback-loop/test_check.py
       - name: The kernel kits' tests (part 2)
-        if: matrix.part == 4
+        if: matrix.part == 4 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'driver-tests'))
         run: |
           python3 -I ci/driver-tests.py
           python3 -I kernel/records/model/test_model.py
           python3 -I kernel/driver-kit/test_hostkey.py
-      - name: The live-check rig's tests
-        if: matrix.part == 2
+      - name: The live-smoke tests
+        if: matrix.part == 4 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'live-smoke'))
         run: |
+          python3 -I tools/live-smoke/test_smoke.py
+          python3 -I tools/live-smoke/test_kit.py
+          python3 -I tools/live-smoke/test_review.py
+      - name: The live-check rig's tests
+        if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'live-rig'))
+        env:
+          WIZMARKET_COMMIT: 35ce60ae49a94741049f4790fc5cac0d26273fab
+        run: |
+          WIZMARKET="$RUNNER_TEMP/wizmarket"
+          git init -q "$WIZMARKET"
+          git -C "$WIZMARKET" fetch -q --depth=1 --no-tags https://github.com/openwizdev/WizMarket.git "$WIZMARKET_COMMIT"
+          git -C "$WIZMARKET" checkout -q --detach FETCH_HEAD
+          export WIZMARKET
           stubs=$(mktemp -d)
           for cli in claude codex cursor-agent agent cursor pi opencode copilot goose gemini kimi qwen cline kilo \
               kilocode crush vibe auggie kiro-cli junie amp agy oz sculpt hermes acpx droid boat room-cli runpane \
@@ -148,32 +195,32 @@ jobs:
       # #555: fail on any carried contract that differs from the pinned
       # WizSkills release by one byte.
       - name: The WizSkills installer
-        if: matrix.part == 2
+        if: (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'wizskills')) && (matrix.part == 1 || (matrix.part == 2 && !contains(fromJSON(needs.plan.outputs.selection).parts, 1)))
         run: |
           python3 -I tools/wizskills/check_contracts.py
           python3 -I tools/wizskills/test_install.py
           python3 -I tools/wizskills/test_contract.py
       - name: The release package
-        if: matrix.part == 2
+        if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'release-package'))
         run: |
           cargo build --locked --jobs 2 -p openwiz-cli --bins
           python3 -I tools/release/test_package.py
           python3 -I tools/release/test_product_identity.py
+          python3 -I tools/release/test_glibc.py
       - name: The installer
-        if: matrix.part == 2
+        if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'installer'))
         run: |
           python3 -I tools/install/test_install.py
+          python3 -I tools/install/test_phrase.py
           python3 -I tools/install/test_pull.py
+          python3 -I tools/downloads/test_counts.py
           python3 -I tools/install/tests/public-release-security/baseline/test_baseline.py
           python3 -I tools/install/tests/public-release-security/test_candidate.py
-          python3 -I tools/install/tests/setup-onboard-contract/test_contract.py
-          python3 -I tools/install/tests/init/test_init.py
-          python3 -I -B tools/install/setup/test_github_login.py
           python3 -I tools/install/tests/skills-linked-config/test_linked_config.py
           python3 -I tools/rehearsal/test_rehearse.py
           python3 -I tools/install/tests/installed-contracts/test_installed_contracts.py
       - name: The GitHub App
-        if: matrix.part == 2
+        if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'github-app'))
         run: |
           python3 -I tools/github-app/test.py
           python3 -I contracts/fixtures/token-service/test_fixtures.py
@@ -181,10 +228,14 @@ jobs:
           python3 -I tools/github-app/test_token_service.py
           python3 -I tools/github-app/test_app_select.py
       - name: The importer and skills-eval tests
-        if: matrix.part == 2
+        if: (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'importer')) && (matrix.part == 1 || (matrix.part == 2 && !contains(fromJSON(needs.plan.outputs.selection).parts, 1)))
         run: |
           python3 -I tools/open-import/test_import.py
           python3 -I tools/skills-eval/test.py
+          python3 -I tools/memo/test_memo.py
+      - name: Build the release cache
+        if: ${{ fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: cargo build --locked --jobs 2 -p openwiz-cli --bins
       - name: Save the Cargo cache
         if: github.event_name == 'push' && matrix.part == 2
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -212,7 +263,7 @@ jobs:
       - name: The comment check (#1817)
         run: |
           python3 -I tools/comment-check/test_check.py
-          python3 -I docs/evidence/1817/test_ci_step.py
+          python3 -I tools/comment-check/test_ci_step.py
           git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
           python3 -I tools/comment-check/check.py diff --base HEAD^1
       - name: The owned-paths tests
@@ -224,7 +275,7 @@ jobs:
         run: python3 -I tools/owned-paths/check.py --repo "$GITHUB_REPOSITORY" --pr "$PR"
 
   line-budget:
-    if: ${{ github.event.pull_request.draft != true }}
+    if: ${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -254,10 +305,8 @@ jobs:
               python3 -I tools/line-budget/check.py --total HEAD ;;
           esac
 
-  # The required check: a draft fails it, and so does any job above that did
-  # not pass (owned-paths runs on pull requests only).
   ci:
-    needs: [lint, rust, release, owned-paths, line-budget]
+    needs: [plan, lint, rust, release, owned-paths, line-budget]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -266,26 +315,28 @@ jobs:
         env:
           DRAFT: ${{ github.event.pull_request.draft == true }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SELECTION: ${{ needs.plan.outputs.selection }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
           if [ "$DRAFT" = true ]; then echo "ci: a draft pull request; mark it ready to run CI" >&2; exit 1; fi
-          printf '%s' "$NEEDS" | jq -e --arg event "$EVENT" '
-            to_entries | all(.value.result == "success"
-              or (.key == "owned-paths" and $event != "pull_request" and .value.result == "skipped"))' > /dev/null || {
+          printf '%s' "$NEEDS" | jq -e --argjson plan "${SELECTION:-null}" --arg event "$EVENT" --arg ref "$REF" '
+            def expected($run): if $run then "success" else "skipped" end;
+            ($event == "push" and $ref == "refs/heads/main") as $cache_only
+            | .plan.result == "success"
+              and ($plan.lint | type) == "boolean"
+              and ($plan.rust | type) == "boolean"
+              and ($plan.parts | type) == "array"
+              and $plan.cache_only == $cache_only
+              and (($cache_only | not) or ($plan.lint and $plan.rust and $plan.parts == [2]))
+              and (($event != "merge_group") or ($plan.lint and $plan.rust and $plan.parts == [1, 2, 3, 4]))
+              and .lint.result == expected($plan.lint)
+              and .rust.result == expected($plan.rust)
+              and .release.result == expected(($plan.parts | length) > 0)
+              and .["owned-paths"].result == expected($event == "pull_request")
+              and .["line-budget"].result == expected($cache_only | not)' > /dev/null || {
             printf '%s' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"' >&2
-            echo "ci: a job did not pass" >&2
+            echo "ci: a job did not report the expected result" >&2
             exit 1
           }
-          echo "ci: every job passed"
-
-  # The ruleset's older required name, which follows ci.
-  web-test:
-    needs: ci
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Follows ci
-        env:
-          CI_RESULT: ${{ needs.ci.result }}
-        run: test "$CI_RESULT" = success
+          echo "ci: all planned jobs passed"

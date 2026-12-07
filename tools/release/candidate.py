@@ -40,9 +40,11 @@ immutable release with its complete assets, from a commit already on public
 byte back. An interrupted write is never repeated.
 """
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'install'))
 from check import Refused, command, git_env, refuse_ranges, require, sha, unique
 import entry
+import ladder
 from install import manifest_at
 from publish import git as remote_git, refs
 from repository import remote_url, repository
@@ -68,6 +70,7 @@ BODY = 'source build_id release_version included_versions changelog products art
 POINTER = re.compile(r'https://github\.com/' + re.escape(PRIVATE) + r'/(?:issues|pull)/([1-9][0-9]*)'
                      r'#issuecomment-([1-9][0-9]*)')
 DECISION = re.compile(r'Release decision: (ship|changelog) ([0-9a-f]{64})')
+PATCH_DECISION = re.compile(r'Release (patch grant): ([0-9a-f]{64})')
 REVOKED = re.compile(r'Release decision revoked: ([1-9][0-9]*)')
 WAIVABLE = {('app_permissions', '0.0.12')}
 PUBLIC_NAMES = {'0.1.0': 'OpenWiz 0.01'}
@@ -682,11 +685,22 @@ def epoch(text):
         block('unreadable')
 
 
-def revoked(issue, comment_id, decided_at, pattern=REVOKED):
+def revoked(issue, comment_id, decided_at, pattern=REVOKED, *, bound=None):
     try:
         rows = strict(gh('api', '--paginate', '--slurp', f'repos/{PRIVATE}/issues/{issue}/comments?per_page=100'))
     except (Refused, ValueError):
         block('unreadable')
+    if bound is not None:
+        if not isinstance(rows, list) or not rows or any(not isinstance(page, list) for page in rows):
+            block('unreadable')
+        items = [c for page in rows for c in page]
+        if any(not isinstance(c, dict) or type(c.get('id')) is not int
+               or any(not isinstance(c.get(key), str) for key in ('body', 'created_at', 'updated_at'))
+               for c in items) or len({c['id'] for c in items}) != len(items):
+            block('unreadable')
+        saved = next((c for c in items if c['id'] == bound['id']), {})
+        if any(saved.get(key) != bound.get(key) for key in ('body', 'created_at', 'updated_at', 'user')):
+            block('unreadable')
     rows = [c for page in rows for c in page] if rows and isinstance(rows[0], list) else rows
     later = False
     for c in rows:
@@ -701,7 +715,7 @@ def revoked(issue, comment_id, decided_at, pattern=REVOKED):
     return later
 
 
-def resolve_decision(kind, pointer):
+def resolve_decision(kind, pointer, *, pattern=DECISION):
     issue, comment_id, data = comment(pointer)
     body = data['body']
     lines = body.splitlines()
@@ -709,10 +723,12 @@ def resolve_decision(kind, pointer):
             or not re.match(r'Private record: Jake, [0-9]{4}-[0-9]{2}-[0-9]{2}', lines[0])
             or data.get('updated_at') != data['created_at']):
         block(f'{kind}_not_a_decision')
-    bindings = [m[2] for m in (DECISION.fullmatch(line) for line in lines) if m and m[1] == kind]
+    if pattern is PATCH_DECISION and sum(line.startswith('Release patch grant:') for line in lines) != 1:
+        block('patch_grant_ambiguous')
+    bindings = [m[2] for m in (pattern.fullmatch(line) for line in lines) if m and m[1] == kind]
     if len(bindings) != 1:
         block(f'{kind}_not_a_decision')
-    if revoked(issue, comment_id, epoch(data['created_at'])):
+    if revoked(issue, comment_id, epoch(data['created_at']), bound=data if pattern is PATCH_DECISION else None):
         block(f'{kind}_revoked')
     return {'pointer': pointer, 'record_sha256': sha(body.encode('utf-8')),
             'decided_at': epoch(data['created_at']), 'binding_sha256': bindings[0]}
@@ -908,6 +924,12 @@ def verify_products(record, inputs, ctx):
                         or sorted(name for _, name in selection) != sorted(a['path'] for a in runtime)
                         or any(name != 'runtime/' + repo for repo, name in selection
                                if repo.startswith(RELEASED) or name.startswith(tuple('runtime/' + r for r in RELEASED)))):
+                    return ['unverified']
+                import build_products
+                names = dict(build_products.RUNTIME_NAMES)
+                by_name = {name: repo for repo, name in names.items()}
+                if any(names.get(repo, 'runtime/' + repo) != name or by_name.get(name, repo) != repo
+                       for repo, name in selection):
                     return ['unverified']
                 if 'install' not in installed:
                     installed['install'] = rl4.install_locked(ctx['work'], source, tempfile.mkdtemp(dir=scratch))
@@ -1610,10 +1632,23 @@ def early_lead_time(state, version, public_at):
     }
 
 
+def check_patch_grant(record, path):
+    body = record['candidate']
+    if not ladder.is_patch(body['release_version']):
+        return
+    if path is None:
+        block('patch_grant_missing')
+    try:
+        ladder.verify_grant(path, version=body['release_version'], head=body['source']['commit'], run=canonical(body))
+    except Refused:
+        block('patch_grant_invalid')
+
+
 def evaluate(args):
     repo = Path(args.repo).resolve(strict=True)
     state = State(args.state)
     record = state.read()
+    check_patch_grant(record, args.grant)
     early_repo = args.early_repo if getattr(args, 'early_repo', None) is not None else EARLY_REPOSITORY
     rc = getattr(args, 'rc', 1)
     if early_repo is not None:
@@ -1794,6 +1829,7 @@ def publish(args):
         if lead is not None:
             result['early_lead_time'] = lead
         return result
+    check_patch_grant(record, args.grant)
     body = record['candidate']
     tag = 'v' + body['release_version']
     started = now()
@@ -2067,6 +2103,7 @@ def main(argv=None):
         made.add_argument('--repo', required=True)
         made.add_argument('--artifacts', required=True)
         made.add_argument('--literals', required=True, help='the private O3 named-terms file (D2)')
+        made.add_argument('--grant', type=Path, help='owner record binding this exact 0.1.x patch run')
         if name == 'evaluate':
             made.add_argument('--early-repo', default=None,
                               help='optional owner/name repository for early prerelease publication (default: off)')

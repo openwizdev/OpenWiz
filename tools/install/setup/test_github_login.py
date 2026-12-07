@@ -34,6 +34,16 @@ with open(here / 'calls.log', 'a') as log:
 def save():
     (here / 'scenario.json').write_text(json.dumps(scenario))
 args = sys.argv[1:]
+if args[:2] == ['auth', 'status']:
+    status_out = scenario.get('auth_status_out')
+    if status_out is not None:
+        print(status_out, file=sys.stderr)
+        sys.exit(1)
+    if scenario.get('account') is None and scenario.get('failure') is None:
+        print('You are not logged into any GitHub hosts. To log in, run: gh auth login', file=sys.stderr)
+        sys.exit(1)
+    print('github.com\n  Logged in', file=sys.stderr)
+    sys.exit(0)
 if args[:2] == ['auth', 'login']:
     mode = scenario['login']
     if mode == 'pending':
@@ -248,9 +258,32 @@ class SignIn(Recording):
         self.assertEqual(self.sign_ins(), [])
 
     def test_an_environment_token_is_refused_not_used_as_the_browser_login(self):
-        result = self.tool('sign-in', '--yes', env={'GH_TOKEN': 'synthetic-not-a-token'})
-        self.assertEqual(result['code'], 'login_token_environment')
+        secret = 'synthetic-not-a-token'
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'):
+            for args in (('sign-in',), ('sign-in', '--yes')):
+                with self.subTest(variable=name, args=args):
+                    result = self.tool(*args, env={name: secret})
+                    self.assertEqual((result['code'], result['login']), ('login_token_environment', None))
+                    step = result.get('next')
+                    self.assertIsInstance(step, str)
+                    self.assertTrue(step and '\n' not in step, step)
+                    self.assertIn(name, step)
+                    self.assertIn('gh auth login', step)
+                    self.assertIn('unset', step)
+                    self.assertNotIn(secret, step)
+        both = self.tool('sign-in', env={'GH_TOKEN': secret, 'GITHUB_TOKEN': secret})
+        self.assertEqual(both['code'], 'login_token_environment')
+        self.assertIn('GH_TOKEN', both['next'])
+        self.assertIn('GITHUB_TOKEN', both['next'])
+        self.assertNotIn(secret, both['next'])
         self.assertEqual(self.calls(), [])
+        guide = (HERE.parents[2] / 'docs/install.md').read_text(encoding='utf-8')
+        step3 = guide.split('3. **Setup and logins.**', 1)[1].split('\n4. **', 1)[0]
+        self.assertIn('`identity_unreadable`', step3)
+        self.assertIn('`login_token_environment`', step3)
+        self.assertIn('GITHUB_TOKEN', step3)
+        self.assertIn('gh auth login', step3)
+        self.assertIn('unset', step3)
 
     def test_the_selected_repository_access_is_read_back(self):
         self.prepare()
@@ -299,6 +332,30 @@ class ForeignHost(Recording):
             with self.subTest(failure=failure):
                 self.update_scenario(account=None, enterprise_account='synthetic-enterprise', failure=failure)
                 self.assertEqual(self.tool('sign-in', '--yes')['code'], 'identity_unreadable')
+        self.assertEqual(self.sign_ins(), [])
+
+    def test_signed_out_rate_limited_ip_still_offers_browser_sign_in(self):
+        self.prepare()
+        rate_limit = 'gh: API rate limit exceeded for 192.0.2.1. (HTTP 403)'
+        for status_out in (
+            'You are not logged into any GitHub hosts. To log in, run: gh auth login',
+            'You are not logged into any accounts on github.com',
+        ):
+            with self.subTest(status_out=status_out):
+                self.update_scenario(
+                    account=None,
+                    failure=rate_limit,
+                    auth_status_out=status_out,
+                )
+                preview = self.tool('sign-in')
+                self.assertEqual(preview['code'], 'login_needed')
+                self.assertEqual(self.sign_ins(), [])
+        self.update_scenario(
+            account='synthetic-owner',
+            failure=rate_limit,
+            auth_status_out=None,
+        )
+        self.assertEqual(self.tool('sign-in', '--yes')['code'], 'identity_unreadable')
         self.assertEqual(self.sign_ins(), [])
 
 

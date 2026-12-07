@@ -20,7 +20,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store
 
-DESCRIPTION = "OpenWiz setup: prepare one project and check each connection independently (#1105).\n\n  setup.py prepare --repository OWNER/NAME --project PRJ --operator NAME \\\n      --service-issue N --answer-thread THR --harness H --model M --effort E\n      With --host NAME other than cloud, omit --project and --answer-thread.\n      Without --yes: records the proposed settings and prints their effects,\n      operation id and fingerprint; nothing else is saved. With\n      --yes --operation ID: saves exactly that preview's settings.\n  setup.py check\n      Reads CloudRoom through the installed openwiz CLI, the agents' own\n      GitHub login through gh, and OpenWiz's App through GitHub's App API, and\n      records one result code per component. Reads only: the App's\n      installation token is minted to prove access, then discarded. Beside\n      each code it prints one `next` line: the exact command to run, or the\n      person's step (#2143).\n\nResults go to owner-only `<state>/setup/state.json` (store.py). Output is JSON with fixed public codes: never a token, key,\nprovider body or URL with credentials. No personal-token fallback for the App.\nPython 3.9+, standard library and /usr/bin/openssl only.\n"
+DESCRIPTION = "OpenWiz setup: prepare one project and check each connection independently (#1105).\n\n  setup.py prepare --repository OWNER/NAME --project PRJ --operator NAME \\\n      --service-issue N --answer-thread THR --harness H --model M --effort E\n      With --host NAME other than cloud, omit --project and --answer-thread.\n      Without --yes: records the proposed settings and prints their effects,\n      operation id and fingerprint; nothing else is saved. With\n      --yes --operation ID: saves exactly that preview's settings.\n  setup.py check [--host NAME]\n      Reads CloudRoom through the installed openwiz CLI (skipped when the\n      chosen or saved host is not cloud), the agents' own GitHub login through\n      gh, and OpenWiz's App through GitHub's App API, and records one result\n      code per component. Reads only: the App's installation token is minted to\n      prove access, then discarded. Beside each code it prints one `next` line:\n      the exact command to run, or the person's step (#2143).\n\nResults go to owner-only `<state>/setup/state.json` (store.py). Output is JSON with fixed public codes: never a token, key,\nprovider body or URL with credentials. No personal-token fallback for the App.\nPython 3.9+, standard library and /usr/bin/openssl only.\n"
 
 HERE = Path(__file__).resolve().parent
 PROFILE = {'metadata': 'read', 'contents': 'write', 'issues': 'write',
@@ -119,6 +119,16 @@ def github_com(path):
 
 
 UNAUTHENTICATED = re.compile(rb'gh: [^\n]* \(HTTP 401\)\n?')
+SIGNED_OUT_STATUS = re.compile(rb'not logged into (?:any GitHub hosts|(?:any accounts on )?github\.com)', re.IGNORECASE)
+
+
+def gh_signed_out(program):
+    try:
+        result = subprocess.run([program, 'auth', 'status', '--hostname', 'github.com'],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode != 0 and SIGNED_OUT_STATUS.search(result.stderr + result.stdout) is not None
 
 
 def github_com_read(path):
@@ -134,7 +144,10 @@ def github_com_read(path):
         value = json.loads(result.stdout, object_pairs_hook=store.unique) if len(result.stdout) <= 4 * 1024 * 1024 else None
     except (ValueError, store.Refused):
         value = None
-    return result.returncode, value, result.returncode == 1 and UNAUTHENTICATED.fullmatch(result.stderr) is not None
+    unauthenticated = result.returncode == 1 and UNAUTHENTICATED.fullmatch(result.stderr) is not None
+    if result.returncode == 1 and not unauthenticated and path == 'user':
+        unauthenticated = gh_signed_out(program)
+    return result.returncode, value, unauthenticated
 
 
 def not_found(code, value):
@@ -589,8 +602,8 @@ DOWNLOAD_PAGE = 'https://www.cloudroom.dev/download'
 INSTALLATIONS = 'https://github.com/settings/installations'
 
 
-def next_steps(results, state, project, openwiz, identity=None):
-    host = (project or {}).get('host', 'cloud')
+def next_steps(results, state, project, openwiz, identity=None, host=None):
+    host = host if host is not None else (project or {}).get('host', 'cloud')
     where = ['--state-dir', shlex.quote(str(state))]
     app_tool = HERE.parent / 'github-app/setup.py'
     if not app_tool.is_file():
@@ -599,17 +612,25 @@ def next_steps(results, state, project, openwiz, identity=None):
     def tool(path, *words):
         return '`' + ' '.join(['python3', '-I', shlex.quote(str(path)), *words, *where]) + '`'
 
-    def prepare(**changed):
+    def prepare(for_host=None, **changed):
+        target_host = host if for_host is None else for_host
         values = {'repository': 'OWNER/NAME', 'project': 'PRJ', 'operator': 'LOGIN', 'service_issue': 'N',
                   'answer_thread': 'THR', 'harness': 'HARNESS', 'model': 'MODEL', 'effort': 'EFFORT'}
         if project is not None:
             values.update({key: str(project[key]) for key in values})
         values.update(changed)
-        if host != 'cloud':
+        if target_host != 'cloud':
             del values['project'], values['answer_thread']
-            values['host'] = host
+            values['host'] = target_host
         return tool(HERE / 'setup.py', 'prepare', *[word for key, value in values.items() for word in (
             '--' + key.replace('_', '-'), shlex.quote(value))])
+
+    if project is not None:
+        prepare_first = prepare()
+    elif host != 'cloud':
+        prepare_first = prepare(host)
+    else:
+        prepare_first = f'{prepare("local")} (or {prepare("cloud")} for CloudRoom)'
 
     repository = project['repository'] if project is not None else 'OWNER/NAME'
     again = tool(HERE / 'setup.py', 'check')
@@ -641,18 +662,18 @@ def next_steps(results, state, project, openwiz, identity=None):
         'cloudroom_unreadable': f'CloudRoom could not be read: open the CloudRoom app, sign in, then run {again} again.',
         'cloudroom_partial': f'CloudRoom answered only in part: wait a minute, then run {again} again.',
         'cloudroom_reachable': 'None: CloudRoom is reachable.',
-        'harness_unselected': f'Choose the harness, model and effort when you prepare the project: {prepare()}.',
+        'harness_unselected': f'Choose the harness, model and effort when you prepare the project: {prepare_first}.',
         'harness_unreadable': f"CloudRoom's models could not be read: sign in to CloudRoom with {tool(cloudroom, 'sign-in')}, then run {again} again.",
         'harness_unavailable': f'CloudRoom does not offer that harness, model and effort now: list what it offers with {models}, then prepare again with one of them: {prepare(harness="HARNESS", model="MODEL", effort="EFFORT")}.',
         'harness_listed': 'None: CloudRoom offers the chosen harness, model and effort.',
-        'identity_unselected': f"Prepare the project first: {prepare()}. Then this check reads your agents' GitHub login.",
+        'identity_unselected': f"Prepare the project first: {prepare_first}. Then this check reads your agents' GitHub login.",
         'identity_signed_out': f"Preview GitHub's browser sign-in with {tool(HERE / 'github_login.py', 'sign-in')}, then run it again with --yes.",
         'identity_unreadable': f'GitHub could not be read: check `gh auth status`, then run {again} again.',
         'identity_bot': f'{gh_login}, not as a bot or organisation, then run {again} again.',
         'identity_no_push': f'The signed-in GitHub account cannot push to {repository}: {gh_login[0].lower() + gh_login[1:]} with an account that can, or ask its owner for write access.',
         'identity_account_mismatch': f"gh is signed in as another account than the one you chose: switch back with `gh auth switch`, or record this account instead: preview {skip_app}, then confirm with --yes --operation and the id it prints.",
         'identity_verified': 'None: your agents can push with this GitHub login.',
-        'project_unprepared': f'Choose the project for your first fleet: {prepare()}, then confirm with --yes --operation and the id it prints.',
+        'project_unprepared': f'Choose the project for your first fleet: {prepare_first}, then confirm with --yes --operation and the id it prints.',
         'project_runtime_missing': f'The project is pinned to another OpenWiz build: prepare it again from this build with {prepare()}.',
         'project_unreadable': f'GitHub or CloudRoom could not be read for the project: check `gh auth status` and the CloudRoom sign-in, then run {again} again.',
         'project_issue_refused': f'That issue is not an open issue in {repository}: open one for service records, then prepare again with its number: {prepare(service_issue="N")}.',
@@ -675,7 +696,7 @@ def next_steps(results, state, project, openwiz, identity=None):
         'app_verified': 'None: the App can act on the project.',
     }
     if host != 'cloud':
-        program = HARNESS_PROGRAMS.get(project['harness'], 'the chosen harness')
+        program = HARNESS_PROGRAMS.get((project or {}).get('harness'), 'the chosen harness')
         local_models = models[:-1] + f' --host {host}`'
         choose = prepare(harness='HARNESS', model='MODEL', effort='EFFORT')
         steps.update({
@@ -697,6 +718,13 @@ def next_steps(results, state, project, openwiz, identity=None):
 
 
 def check(args):
+    explicit_host = getattr(args, 'host', None)
+    if explicit_host is not None:
+        store.require(
+            isinstance(explicit_host, str) and len(explicit_host) <= 40
+            and store.HOST_NAME.fullmatch(explicit_host) is not None
+            and explicit_host != 'cloudroom',
+            'invalid host')
     setup = store.Store(args.state_dir)
     base = api_base(args.api_base)
     generation = setup.start_check()
@@ -709,7 +737,11 @@ def check(args):
             return check_one()
         except Exception:
             return failed
-    host = (project or {}).get('host', 'cloud')
+    saved_host = (project or {}).get('host', 'cloud')
+    if project is not None and explicit_host is not None:
+        store.require(explicit_host == saved_host,
+                      f'prepared project uses --host {saved_host}, not --host {explicit_host}')
+    host = explicit_host if explicit_host is not None else saved_host
     results = {'cloudroom': 'cloudroom_not_needed' if host != 'cloud' else
                guarded(lambda: check_cloudroom(openwiz, setup.state), 'cloudroom_unreadable'),
                'harness': guarded(lambda: check_harness(openwiz, project), 'harness_unreadable'),
@@ -733,7 +765,7 @@ def check(args):
             value['observations'][component] = {'code': code, 'revision': bound, 'at': now}
     setup.update(change)
     report = {'schema': 'openwiz.setup-check.v1', 'results': results,
-              'next': next_steps(results, setup.state, project, openwiz, before.get('identity'))}
+              'next': next_steps(results, setup.state, project, openwiz, before.get('identity'), host=host)}
     if host != 'cloud':
         report['host'] = host
     print(json.dumps(report, sort_keys=True))
@@ -801,6 +833,7 @@ def main():
     p.add_argument('--yes', action='store_true')
     p.add_argument('--operation')
     c = commands.choices['check']
+    c.add_argument('--host', help='where the agents run (default: saved project host, else cloud)')
     c.add_argument('--openwiz', help='installed openwiz CLI (default: this package\'s)')
     c.add_argument('--api-base', default=API, help='GitHub API; loopback HTTP for synthetic tests only')
     if sys.argv[1:2] == ['prepare']:

@@ -1,0 +1,35 @@
+FF.F
+======================================================================
+FAIL: test_changed_archive_byte_is_refused (__main__.InstallLineIntegrity.test_changed_archive_byte_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/fetch-integrity/test_install_line.py", line 109, in test_changed_archive_byte_is_refused
+    self.assert_integrity_refusal(release)
+  File "tools/fetch-integrity/test_install_line.py", line 93, in assert_integrity_refusal
+    self.assertEqual(result.get('message'), REFUSAL, result['reason'])
+AssertionError: None != 'fetch integrity refused: Install line: openwiz-<version>-<target>.tar.gz' : archive checksum mismatch at https://github.com/openwizdev/OpenWiz/releases/download/v0.0.99/openwiz-0.0.99-x86_64-unknown-linux-gnu.tar.gz; no build was selected or changed
+
+======================================================================
+FAIL: test_checksum_for_a_different_file_is_refused (__main__.InstallLineIntegrity.test_checksum_for_a_different_file_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/fetch-integrity/test_install_line.py", line 119, in test_checksum_for_a_different_file_is_refused
+    self.assert_integrity_refusal(release)
+  File "tools/fetch-integrity/test_install_line.py", line 93, in assert_integrity_refusal
+    self.assertEqual(result.get('message'), REFUSAL, result['reason'])
+AssertionError: None != 'fetch integrity refused: Install line: openwiz-<version>-<target>.tar.gz' : SHA256SUMS does not list openwiz-0.0.99-x86_64-unknown-linux-gnu.tar.gz; no build was selected or changed
+
+======================================================================
+FAIL: test_swapped_manifest_is_refused (__main__.InstallLineIntegrity.test_swapped_manifest_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/fetch-integrity/test_install_line.py", line 114, in test_swapped_manifest_is_refused
+    self.assert_integrity_refusal(release)
+  File "tools/fetch-integrity/test_install_line.py", line 93, in assert_integrity_refusal
+    self.assertEqual(result.get('message'), REFUSAL, result['reason'])
+AssertionError: None != 'fetch integrity refused: Install line: openwiz-<version>-<target>.tar.gz' : manifest checksum mismatch; no build was selected or changed
+
+----------------------------------------------------------------------
+Ran 4 tests
+
+FAILED (failures=3)

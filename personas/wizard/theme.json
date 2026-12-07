@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "wizard",
+  "light": {"background": "#FBF4E9", "surface": "#FFFDF8", "text": "#33271F", "muted": "#665448", "accent": "#8A431B", "border": "#D9C4AD"},
+  "dark": {"background": "#251A18", "surface": "#382822", "text": "#FFF2DD", "muted": "#D1B7A0", "accent": "#F3B66E", "border": "#685044"},
+  "sounds": {
+    "needs_you": {"waveform": "sine", "frequency_hz": 349, "duration_ms": 140, "gain": 0.05},
+    "status": {"waveform": "triangle", "frequency_hz": 294, "duration_ms": 70, "gain": 0.025}
+  },
+  "room": {"palette": ["#382822", "#F3B66E", "#D1B7A0"], "lighting": "Amber lamplight over wood and paper.", "mood": ["warm", "curious"]}
+}

@@ -16,20 +16,22 @@ URL = 'https://github.com/openwizdev/WizSkills.git'
 DEST = '.wizskills'
 LOCK = 'wizskills.lock'
 CONTRACT = 'contracts/wizskills.v1.md'
+INTEGRITY_REFUSAL = 'fetch integrity refused: WizSkills install: install.sh'
 GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
                 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM')
 
 
 class Stop(Exception):
-    def __init__(self, code, reason):
+    def __init__(self, code, reason, *, integrity=False):
         super().__init__(reason)
         self.code = code
         self.reason = reason
+        self.integrity = integrity
 
 
-def refuse(reason):
-    return Stop(1, f'wizskills: refused: {reason}')
+def refuse(reason, *, integrity=False):
+    return Stop(1, f'wizskills: refused: {reason}', integrity=integrity)
 
 
 def rules(root):
@@ -103,10 +105,10 @@ def git_input(args, env, data):
     return done.returncode, done.stdout
 
 
-def out(args, env, reason, cwd=None):
+def out(args, env, reason, cwd=None, *, integrity=False):
     code, stdout = git(args, env, cwd)
     if code != 0:
-        raise refuse(reason)
+        raise refuse(reason, integrity=integrity)
     return stdout.decode('utf-8', 'replace').strip()
 
 
@@ -119,23 +121,23 @@ def verify_install(dest, lock, workdir):
     env = git_env()
     mine = ['--git-dir', str(gitdir), '--work-tree', str(dest)]
     head = out([*mine, 'rev-parse', '--verify', '-q', 'HEAD^{commit}'], env,
-               f'{DEST} is not a WizSkills checkout')
+               f'{DEST} is not a WizSkills checkout', integrity=True)
     head_tree = out([*mine, 'rev-parse', '--verify', '-q', 'HEAD^{tree}'], env,
-                    f'{DEST} is not a WizSkills checkout')
+                    f'{DEST} is not a WizSkills checkout', integrity=True)
     if head != lock['commit'] or head_tree != lock['tree']:
-        raise refuse(f'{DEST} does not match the lock (another version or commit)')
+        raise refuse(f'{DEST} does not match the lock (another version or commit)', integrity=True)
     code, _ = git([*mine, 'diff-index', '--cached', '--quiet', '--no-ext-diff',
                    lock['commit'], '--'], env)
     if code != 0:
-        raise refuse(f'{DEST} does not match the lock (staged changes)')
+        raise refuse(f'{DEST} does not match the lock (staged changes)', integrity=True)
     actual, dirs = raw_tree(dest, workdir)
     if actual != lock['tree']:
-        raise refuse(f'{DEST} does not match the lock (files differ from the release tree)')
+        raise refuse(f'{DEST} does not match the lock (files differ from the release tree)', integrity=True)
     scratch = ['--git-dir', str(workdir / 'verify.git')]
     listed = out([*scratch, 'ls-tree', '-r', '-d', '--name-only', '-z', actual], env,
-                 f'{DEST} cannot be read')
+                 f'{DEST} cannot be read', integrity=True)
     if dirs - set(filter(None, listed.encode().split(b'\0'))):
-        raise refuse(f'{DEST} does not match the lock (extra directory)')
+        raise refuse(f'{DEST} does not match the lock (extra directory)', integrity=True)
 
 
 def raw_tree(dest, workdir):
@@ -158,7 +160,7 @@ def raw_tree(dest, workdir):
                 names.append(name)
         for name in subdirs + names:
             if name == b'.git' or b'\n' in name:
-                raise refuse(unreadable)
+                raise refuse(unreadable, integrity=True)
         for name in names:
             path = os.path.join(here, name)
             entry = os.path.normpath(os.path.join(rel, name))
@@ -169,26 +171,26 @@ def raw_tree(dest, workdir):
                 mode = b'100755' if st.st_mode & stat.S_IXUSR else b'100644'
                 files.append((mode, entry, path))
             else:
-                raise refuse(unreadable)
+                raise refuse(unreadable, integrity=True)
     index = []
     if files:
         code, stdout = git_input([*scratch, 'hash-object', '-w', '--no-filters', '--stdin-paths'],
                                  env, b''.join(path + b'\n' for _, _, path in files))
         blobs = stdout.split()
         if code != 0 or len(blobs) != len(files):
-            raise refuse(unreadable)
+            raise refuse(unreadable, integrity=True)
         index += [(mode, blob, entry) for (mode, entry, _), blob in zip(files, blobs)]
     for entry, target in links:
         code, stdout = git_input([*scratch, 'hash-object', '-w', '--no-filters', '--stdin'],
                                  env, target)
         if code != 0:
-            raise refuse(unreadable)
+            raise refuse(unreadable, integrity=True)
         index.append((b'120000', stdout.strip(), entry))
     code, _ = git_input([*scratch, 'update-index', '-z', '--index-info'], env,
                         b''.join(b'%s %s\t%s\0' % item for item in index))
     if code != 0:
-        raise refuse(unreadable)
-    return out([*scratch, 'write-tree'], env, unreadable), dirs
+        raise refuse(unreadable, integrity=True)
+    return out([*scratch, 'write-tree'], env, unreadable, integrity=True), dirs
 
 
 def fetch_release(repo, lock, vocab):
@@ -200,36 +202,36 @@ def fetch_release(repo, lock, vocab):
     if code != 0:
         raise Stop(3, f'wizskills: fetch failed: tag {tag}')
     on = ['--git-dir', str(repo)]
-    kind = out([*on, 'cat-file', '-t', f'refs/tags/{tag}'], env, 'release tag unreadable')
+    kind = out([*on, 'cat-file', '-t', f'refs/tags/{tag}'], env, 'release tag unreadable', integrity=True)
     if kind != 'tag':
-        raise refuse(f'release tag {tag} is not annotated')
+        raise refuse(f'release tag {tag} is not annotated', integrity=True)
     code, raw = git([*on, 'cat-file', 'tag', f'refs/tags/{tag}'], env)
     if code != 0:
-        raise refuse('release tag unreadable')
+        raise refuse('release tag unreadable', integrity=True)
     header, sep, message = raw.partition(b'\n\n')
     fields = dict(line.split(' ', 1) for line in header.decode('utf-8', 'replace').split('\n')
                   if ' ' in line)
     try:
         record = identity(message.decode('utf-8'), vocab['release_fields'], vocab)
     except (ValueError, UnicodeError):
-        raise refuse(f'release tag {tag} has no valid release record') from None
+        raise refuse(f'release tag {tag} has no valid release record', integrity=True) from None
     if (not sep or record['schema'] != vocab['release_schema']
             or fields.get('type') != 'commit' or fields.get('tag') != tag
             or fields.get('object') != record['commit']):
-        raise refuse(f'release tag {tag} has no valid release record')
+        raise refuse(f'release tag {tag} has no valid release record', integrity=True)
     if any(record[k] != lock[k] for k in vocab['lock_fields']):
-        raise refuse(f'release tag {tag} does not match the lock')
+        raise refuse(f'release tag {tag} does not match the lock', integrity=True)
     tree = out([*on, 'rev-parse', '--verify', '-q', f'{lock["commit"]}^{{tree}}'], env,
-               f'release tag {tag} does not match the lock')
+               f'release tag {tag} does not match the lock', integrity=True)
     if tree != lock['tree']:
-        raise refuse(f'release tag {tag} does not match the lock')
+        raise refuse(f'release tag {tag} does not match the lock', integrity=True)
     entry = out([*on, 'ls-tree', lock['commit'], '--', 'install.sh'], env,
-                'release has no install.sh')
+                'release has no install.sh', integrity=True)
     if not entry.startswith('100755 blob '):
-        raise refuse('release has no executable install.sh')
+        raise refuse('release has no executable install.sh', integrity=True)
     code, script = git([*on, 'cat-file', 'blob', entry.split()[2]], env)
     if code != 0:
-        raise refuse('release has no install.sh')
+        raise refuse('release has no install.sh', integrity=True)
     return script
 
 
@@ -271,7 +273,7 @@ def install(root):
         try:
             verify_install(dest, lock, check)
         except Stop as stop:
-            raise Stop(1, f'{stop.reason}; installed by the release installer, left in place')
+            raise Stop(1, f'{stop.reason}; installed by the release installer, left in place', integrity=stop.integrity)
     return 'installed'
 
 
@@ -285,6 +287,8 @@ def main(argv=None):
         result = install(root)
     except Stop as stop:
         print(stop.reason, file=sys.stderr)
+        if stop.integrity:
+            print(INTEGRITY_REFUSAL, file=sys.stderr)
         return stop.code
     except OSError:
         print('wizskills: local I/O failure', file=sys.stderr)

@@ -268,3 +268,67 @@ fn list_save_reads_the_saved_local_host_without_cloudroom() {
     assert_eq!(snapshot, listed["offered"]);
     assert!(!sandbox.0.join("calls").exists());
 }
+
+#[test]
+fn packaged_openwiz_models_reads_local_host_without_openwiz_state_dir() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Command;
+
+    let sandbox = project();
+    install(&sandbox, "claude");
+    let root = sandbox.0.join("packaged-root");
+    let state = root.join("state");
+    let commit = "a".repeat(40);
+    let build = state.join("service/builds").join(&commit);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(build.join("runtime"))
+        .unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state.join("setup"))
+        .unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(sandbox.0.join("empty-home"))
+        .unwrap();
+    fs::copy(super::fixture_cli(), build.join("openwiz")).unwrap();
+    fs::write(build.join("install-manifest.json"), "{}\n").unwrap();
+    fs::write(
+        build.join("runtime/openwiz-build.txt"),
+        format!("openwiz.package.v1\n0.2.0\n{commit}\nsynthetic\n"),
+    )
+    .unwrap();
+    fs::write(
+        state.join("setup/state.json"),
+        json!({
+            "schema": "openwiz.setup-state.v1",
+            "project": {
+                "repository": "synthetic/demo",
+                "host": "local",
+                "operator": "synth",
+                "service_issue": 1,
+                "harness": "claude-code",
+                "model": "claude-sonnet-4",
+                "effort": "medium"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&build, root.join("current")).unwrap();
+
+    let output = Command::new(root.join("current/openwiz"))
+        .args(["models", "--json"])
+        .env_clear()
+        .env("HOME", sandbox.0.join("empty-home"))
+        .env("PATH", sandbox.0.join("bin"))
+        .output()
+        .unwrap();
+    let options = report(output, 0, "new-thread.v1.schema.json", "options");
+    assert_eq!(options["source"], "local");
+    assert_eq!(options["harnesses"][0]["provider"], "claude-code");
+}

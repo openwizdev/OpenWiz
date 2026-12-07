@@ -1,0 +1,24 @@
+Red run (#3376, review R3 at d6ca9b1), before the schema fix.
+Command: python3 -I contracts/fixtures/settings/test_fixtures.py (exit 1)
+
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [entry] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [entry] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [entry] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [store path] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [store path] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [store path] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [folder] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [folder] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [folder] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [model] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [model] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [model] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [effort] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [effort] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [effort] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [project] (secret='Syn0q7X-kP2mN9-aZr4Tb-W8yLc3-Vd6Hf0-Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [project] (secret='Syn0q7X_kP2mN9_aZr4Tb_W8yLc3_Vd6Hf0_Jg5Ks1X')
+FAIL: test_an_unprefixed_base64url_credential_is_key_shaped [project] (secret='syn0q7x3kp2mn9azr4tbw8yl-c3vd6hf0jg5ks1xu')
+FAIL: test_every_invalid_fixture_is_refused_for_its_rule [base64url-entry.json]
+Ran 13 tests in 0.116s
+FAILED (failures=19)
