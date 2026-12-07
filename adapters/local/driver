@@ -1789,17 +1789,20 @@ def usage_resolve_claude_dir(account):
     if 'profile' not in account:
         existing = os.environ.get('CLAUDE_CONFIG_DIR')
         if existing:
-            return 'inherit', os.path.normpath(existing)
-        return 'inherit', os.path.normpath(os.path.join(home, '.claude')) if os.path.isabs(home) else 'default'
+            return 'inherit', os.path.normpath(existing), os.path.realpath(existing)
+        if os.path.isabs(home):
+            default_dir = os.path.normpath(os.path.join(home, '.claude'))
+            return 'inherit', default_dir, os.path.realpath(default_dir)
+        return 'inherit', 'default', 'default'
     prof = account['profile']
     if prof['variable'] != 'CLAUDE_CONFIG_DIR' or not os.path.isabs(home):
-        return 'invalid', None
+        return 'invalid', None, None
     root = os.path.normpath(home)
     prefix = root if root.endswith(os.sep) else root + os.sep
     expanded = os.path.normpath(os.path.join(root, prof['folder'][2:]))
     if not expanded.startswith(prefix) or holds_credential(expanded) or holds_credential('CLAUDE_CONFIG_DIR=' + expanded):
-        return 'invalid', None
-    return 'set', expanded
+        return 'invalid', None, None
+    return 'set', expanded, os.path.realpath(expanded)
 
 
 def usage_claude(account, checked_at, now, deadline, resolved, ambiguous):
@@ -1826,16 +1829,17 @@ def usage_claude(account, checked_at, now, deadline, resolved, ambiguous):
     return fail()
 
 
-USAGE_PROBES = {'claude': usage_claude}
+CLAUDE_HARNESSES = frozenset(('claude', 'claude-code'))
+USAGE_PROBES = {'claude': usage_claude, 'claude-code': usage_claude}
 
 
 def usage(accounts):
     now = usage_now()
     checked_at = format_reset(int(now))
     deadline = time.monotonic() + USAGE_TOTAL_WAIT
-    resolved = {i: usage_resolve_claude_dir(a) for i, a in enumerate(accounts) if a['harness'] == 'claude'}
+    resolved = {i: usage_resolve_claude_dir(a) for i, a in enumerate(accounts) if a['harness'] in CLAUDE_HARNESSES}
     counts = {}
-    for kind, key in resolved.values():
+    for kind, _, key in resolved.values():
         if kind != 'invalid':
             counts[key] = counts.get(key, 0) + 1
     lanes = []
@@ -1844,9 +1848,9 @@ def usage(accounts):
         if probe is None:
             lanes.append(usage_lane('local:%s:%s' % (account['harness'], account['label']),
                                     account['label'], 'local usage', checked_at, 'unavailable', reason='no-meter'))
-        elif account['harness'] == 'claude':
+        elif account['harness'] in CLAUDE_HARNESSES:
             r = resolved[i]
-            lanes.append(probe(account, checked_at, now, deadline, r, r[0] != 'invalid' and counts.get(r[1], 0) > 1))
+            lanes.append(probe(account, checked_at, now, deadline, r, r[0] != 'invalid' and counts.get(r[2], 0) > 1))
         else:
             lanes.append(probe(account, checked_at, now, deadline))
     return {'schema': 'openwiz.usage.v1', 'lanes': lanes}
