@@ -798,5 +798,48 @@ class PackagedStatePath(unittest.TestCase):
             self.assertIsNone(setup.store.packaged_state_dir(repo_script))
 
 
+class PackagedRuntimeNoBytecode(unittest.TestCase):
+    def test_packaged_runtime_scripts_do_not_write_bytecode(self):
+        repo_root = HERE.parent.parent.parent
+        copies = (
+            ('tools/install/install.py', 'install.py'),
+            ('tools/install/setup/setup.py', 'setup/setup.py'),
+            ('tools/install/setup/store.py', 'setup/store.py'),
+            ('tools/install/setup/github_login.py', 'setup/github_login.py'),
+            ('tools/install/cloudroom/cloudroom.py', 'cloudroom/cloudroom.py'),
+            ('tools/github-app/setup.py', 'github-app/setup.py'),
+            ('tools/github-app/app.py', 'github-app/app.py'),
+        )
+        invocations = (
+            ('setup/setup.py', ['check', '--state-dir', '{state}']),
+            ('setup/github_login.py', ['--help']),
+            ('cloudroom/cloudroom.py', ['--help']),
+            ('github-app/setup.py', ['--help']),
+            ('install.py', ['--help']),
+        )
+        for rel_script, raw_args in invocations:
+            with self.subTest(script=rel_script):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw).resolve()
+                    runtime = base / 'runtime'
+                    state = base / 'state'
+                    home = base / 'home'
+                    home.mkdir(mode=0o700)
+                    for src_rel, dst_rel in copies:
+                        dst = runtime / dst_rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes((repo_root / src_rel).read_bytes())
+                    args = [a.format(state=state) for a in raw_args]
+                    env = {'HOME': str(home), 'PATH': '/usr/bin:/bin'}
+                    run = subprocess.run(
+                        [sys.executable, '-I', str(runtime / rel_script), *args],
+                        env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                    caches = sorted(p.relative_to(runtime).as_posix() for p in runtime.rglob('__pycache__'))
+                    pycs = sorted(p.relative_to(runtime).as_posix() for p in runtime.rglob('*.pyc'))
+                    self.assertEqual(caches, [], f'{rel_script} created bytecode directories: {caches}')
+                    self.assertEqual(pycs, [], f'{rel_script} created bytecode files: {pycs}')
+
+
 if __name__ == '__main__':
     unittest.main()

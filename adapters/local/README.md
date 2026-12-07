@@ -50,6 +50,18 @@ adapters/local/driver version               # {"driver": "local", ..., "can": [.
 
 `schema.json` is byte for byte the kit's `kernel/driver-kit/schema.json`.
 
+## Usage
+
+`adapters/local/driver usage` implements [driver v1's optional `usage` command](../../kernel/driver.v1.md#optional-usage) and answers in [usage v1](../../contracts/usage.v1.md) (`openwiz.usage.v1`). It validates the `{"accounts": [...]}` JSON object on stdin, refuses unknown fields, duplicate keys, duplicate lanes, or credential-shaped values without running any harness, writes nothing to `$OPENWIZ_LOCAL_STATE`, and starts no agent turn beyond the `/usage` read.
+
+- **Claude Code (`claude -p '/usage'`):** written against Claude Code 2.1.337 (matching the 2.1.332+ `/usage` layout). For each `claude` account, runs `claude -p '/usage'` in an isolated temporary directory with that account's `CLAUDE_CONFIG_DIR` when `profile` supplies one, parses the `Session`, `Weekly` (`all models`), and per-model weekly (`Weekly (<Model>)`) windows and reset times (UTC `YYYY-MM-DDTHH:MM:SSZ` or `null`), and emits only those public numbers. A signed-out account reports `status: "signed-out"` with `windows: []` and no `message` field. Ambiguous config folders, non-`CLAUDE_CONFIG_DIR` profile variables, missing binaries, timeouts (with process-group cleanup and a total budget across accounts), oversized output, non-zero exits, or unparseable output fail closed as `unavailable` (`reason: "probe-failed"`, `message: "probe failed"`), never zero. Raw `claude` output and identifiers never appear in stdout or stderr.
+- **Other harnesses:** every non-`claude` harness row (including `codex` until #3842) reports `unavailable` (`reason: "no-meter"`, `message: "this harness has no meter command"`) without starting any process.
+
+```sh
+python3 -I adapters/local/test_usage.py
+PATH="$PWD/adapters/local/fixtures/usage:$PATH" python3 -I kernel/driver-kit/usage_check.py --driver adapters/local/driver
+```
+
 ## Tests
 
 ```sh

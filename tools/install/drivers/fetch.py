@@ -30,7 +30,7 @@ sys.dont_write_bytecode = True
 
 DESCRIPTION = """Install a driver that is not in the kernel.
 
-add NAME --root ROOT --build BUILD --market-commit SHA [--answer ANSWER]
+add NAME --root ROOT --build BUILD --market-commit SHA
 list --root ROOT
 update --root ROOT --build BUILD --market-commit SHA
 """
@@ -129,6 +129,9 @@ ASSET_URL = re.compile(
     r'[A-Za-z0-9_-][A-Za-z0-9_.-]*/releases/download/'
     r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)/driver\.tar\.gz$')
 RECEIPT_PATH = re.compile(r'^receipts/[a-z0-9-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{12}\.txt$')
+PIN_RECEIPT_URL = re.compile(
+    r'^https://github\.com/openwizdev/WizMarket/blob/([0-9a-f]{40})/'
+    r'(receipts/([a-z0-9-]+)/([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9a-f]{12})\.txt)$')
 LIMIT = 8 * 1024 * 1024
 UNCOMPRESSED_LIMIT = 32 * 1024 * 1024
 VERSION_OUTPUT_LIMIT = 64 * 1024
@@ -213,26 +216,77 @@ def listing_key_host(body):
     return body['key_host']
 
 
-def guard(path):
+def guard(path, label='the install root', flag='--root', path_label='the install path'):
     if not path.is_absolute() or '..' in path.parts or '.' in path.parts:
-        raise Refused('the install root must be an absolute path',
-                      'pass an absolute --root; nothing was written')
+        raise Refused('%s must be an absolute path' % label,
+                      'pass an absolute %s; nothing was written' % flag)
     for parent in (path, *path.parents):
         if parent.exists() or parent.is_symlink():
             if parent.is_symlink() or not parent.is_dir():
-                raise Refused('a folder in the install path is a link',
+                raise Refused('a folder in %s is a link' % path_label,
                               'use a real directory you own; nothing was written')
 
 
-def private(path):
+def private(path, label='the install root'):
     try:
         meta = path.lstat()
     except OSError:
-        raise Refused('the install root must be a private directory you own',
+        raise Refused('%s must be a private directory you own' % label,
                       'create it as mode 0700 and owned by you; nothing was written')
     if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
-        raise Refused('the install root must be a private directory you own',
+        raise Refused('%s must be a private directory you own' % label,
                       'set it to mode 0700; nothing was written')
+
+
+def check_build_dir(build, rel=None):
+    guard(build, label='the build directory', flag='--build', path_label='the build path')
+    private(build, 'the build directory')
+    if rel is not None:
+        current = build
+        for part in Path(rel).parts:
+            if part in ('', '.', '..'):
+                raise Refused('the build directory must be an absolute path',
+                              'pass an absolute --build; nothing was written')
+            current = current / part
+            private(current, 'the build directory')
+
+
+def read_build_file(build, rel, label, expected_mode=0o600, limit=LIMIT):
+    rel = Path(rel)
+    if rel.is_absolute() or '..' in rel.parts or '.' in rel.parts:
+        raise Refused('the build file %s is not a private regular file you own' % label,
+                      'select a complete verified build; nothing was installed')
+    parent_rel = rel.parent if rel.parent != Path('.') else None
+    check_build_dir(build, parent_rel)
+    path = build / rel
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        raise Refused('this build is missing %s' % label,
+                      'select a complete build; nothing was installed')
+    except OSError:
+        raise Refused('the build file %s is not a private regular file you own' % label,
+                      'select a complete verified build; nothing was installed')
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                or stat.S_IMODE(meta.st_mode) != expected_mode
+                or meta.st_nlink != 1 or meta.st_size > limit):
+            raise Refused('the build file %s is not a private regular file you own' % label,
+                          'select a complete verified build; nothing was installed')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read(limit + 1)
+    except Refused:
+        raise
+    except OSError:
+        raise Refused('the build file %s is not a private regular file you own' % label,
+                      'select a complete verified build; nothing was installed')
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise Refused('the build file %s is not a private regular file you own' % label,
+                      'select a complete verified build; nothing was installed')
+    return data
 
 
 @contextmanager
@@ -256,16 +310,10 @@ def locked_root(root, exclusive):
         os.close(fd)
 
 
-def read_regular(path, label):
-    if path.is_symlink() or not path.is_file():
-        raise Refused('this build is missing %s' % label,
-                      'select a complete build; nothing was installed')
-    return path.read_bytes()
-
-
 class Client:
     def __init__(self, loopback):
         self.address = None
+        self.verified_market_commits = set()
         if loopback:
             match = re.fullmatch(r'127\.0\.0\.1:([1-9][0-9]{0,4})', loopback)
             port = int(match.group(1)) if match else 0
@@ -576,38 +624,42 @@ def show(checked, ask):
         ])
     if checked['receipt_date']:
         lines.append('Receipt: ' + checked['receipt_date'])
-    if ask:
+    if checked['kind'] != 'pin':
         lines.extend(['Repository: ' + checked['repository'], 'SHA-256: ' + checked['sha256']])
+    if ask:
         lines.append('This change needs its own yes.')
     elif checked['kind'] == 'listed':
         lines.append('This listed driver needs its own yes.')
     elif checked['kind'] == 'verified':
         lines.append('Confirm this verified driver to install it.')
-    print('\n'.join(lines), file=sys.stderr)
+    print('\n'.join(lines), file=sys.stderr, flush=True)
 
 
-def gate(checked, answer, ask):
+def gate(checked, ask):
     show(checked, ask)
     kind = checked['kind']
     if kind == 'pin':
         return True
     yes = 'install-unverified' if kind == 'listed' else 'yes'
-    if ask and sys.stdin.isatty():
+    if sys.stdin is not None and sys.stdin.isatty():
         print('Type %s to install this release or no to skip it.' % yes, file=sys.stderr, flush=True)
-        answer = sys.stdin.readline().strip()
-        if answer == 'no':
+        try:
+            answer = sys.stdin.readline().strip()
+        except OSError:
+            answer = ''
+        if ask and answer == 'no':
             return False
-    if answer == yes:
-        return True
+        if answer == yes:
+            return True
     if ask:
         error = ('this listed driver has not passed the kit' if kind == 'listed'
                  else 'this change is not covered by the earlier yes')
         raise Refused(error, 'rerun update in a terminal and type %s for this release after the confirmation' % yes)
     if kind == 'listed':
         raise Refused('this listed driver has not passed the kit',
-                      'say yes to this listed driver on its own, after the warning')
+                      'rerun add in a terminal and type install-unverified after the warning')
     raise Refused('this verified driver is not installed without a yes',
-                  'say yes to install it after the confirmation')
+                  'rerun add in a terminal and type yes after the confirmation')
 
 
 def spawn(program):
@@ -705,26 +757,27 @@ def write_file(path, data, mode):
         raise
 
 
-def build_kit(build):
-    guard(build)
+def load_install_manifest(build):
+    raw = read_build_file(build, 'install-manifest.json', 'install-manifest.json', 0o600)
     try:
-        manifest = load_json(read_regular(build / 'install-manifest.json', 'install-manifest.json'))
+        manifest = load_json(raw)
         assets = manifest.get('assets') if isinstance(manifest, dict) else None
         if not isinstance(assets, list) or manifest.get('schema') != 'openwiz.install.v1':
             raise ValueError('invalid install manifest')
-    except (OSError, ValueError):
+    except (UnicodeError, ValueError):
         raise Refused('the build has an invalid install manifest',
                       'select a complete verified build; nothing was installed')
+    return manifest
+
+
+def build_kit(build, manifest=None):
+    if manifest is None:
+        manifest = load_install_manifest(build)
+    assets = manifest['assets']
     files = {}
     for rel in KIT_FILES:
-        path = build / 'runtime' / rel
-        guard(path.parent)
         entries = [item for item in assets if isinstance(item, dict) and item.get('path') == 'runtime/' + rel]
-        try:
-            data = read_regular(path, rel)
-        except OSError:
-            raise Refused('the build kit file %s could not be read' % rel,
-                          'select a complete verified build; nothing was installed')
+        data = read_build_file(build, Path('runtime') / rel, rel, 0o600)
         identity = {'path': 'runtime/' + rel, 'mode': '0600', 'bytes': len(data), 'sha256': digest(data)}
         if entries != [identity]:
             raise Refused('the build kit file %s does not match the install manifest' % rel,
@@ -814,17 +867,142 @@ def install(root, kit, checked):
                       'check that the drivers folder is yours; the previous driver was left in place')
 
 
-def core_driver(build, name):
-    path = build / 'runtime' / 'adapters' / name / 'driver'
-    return path.is_file() and not path.is_symlink()
+def core_driver(build, name, manifest):
+    check_build_dir(build, Path('runtime'))
+    rel = 'runtime/adapters/%s/driver' % name
+    entries = [item for item in manifest['assets'] if isinstance(item, dict) and item.get('path') == rel]
+    adapters = build / 'runtime' / 'adapters'
+    if adapters.exists() or adapters.is_symlink():
+        private(adapters, 'the build directory')
+        folder = adapters / name
+        if folder.exists() or folder.is_symlink():
+            private(folder, 'the build directory')
+            driver_path = folder / 'driver'
+            if driver_path.exists() or driver_path.is_symlink():
+                data = read_build_file(build, Path(rel), rel, 0o700)
+                identity = {'path': rel, 'mode': '0700', 'bytes': len(data), 'sha256': digest(data)}
+                if entries != [identity]:
+                    raise Refused('the core driver %s does not match the install manifest' % name,
+                                  'select a complete verified build; nothing was installed')
+                return True
+    if entries:
+        raise Refused('this build is missing %s' % rel,
+                      'select a complete verified build; nothing was installed')
+    return False
 
 
-def load_pin(build, name):
-    path = build / 'runtime' / 'pins.json'
-    if not path.exists() and not path.is_symlink():
-        return None
+def pin_evidence_shape(evidence):
+    if not isinstance(evidence, dict):
+        return False
+    if set(evidence) == {'bundled_version'}:
+        return isinstance(evidence['bundled_version'], str) and bool(VERSION.fullmatch(evidence['bundled_version']))
+    if set(evidence) == {'receipt'}:
+        return isinstance(evidence['receipt'], str) and bool(PIN_RECEIPT_URL.fullmatch(evidence['receipt']))
+    return False
+
+
+def verify_market_commit(client, commit):
+    if not COMMIT.fullmatch(commit):
+        raise Refused('the WizMarket commit is not a full commit',
+                      'pass the recorded 40-character main commit; nothing was installed')
+    if commit in client.verified_market_commits:
+        return
     try:
-        value = load_json(read_regular(path, 'pins.json'))
+        body = load_json(client.get(
+            'https://api.github.com/repos/openwizdev/WizMarket/git/ref/heads/main', 'read'))
+    except (UnicodeError, json.JSONDecodeError, ValueError, Refused):
+        raise Refused('the WizMarket commit could not be checked against WizMarket main',
+                      'pass a recorded 40-character WizMarket main commit; nothing was installed')
+    obj = body.get('object') if isinstance(body, dict) else None
+    main_sha = obj.get('sha') if isinstance(obj, dict) else None
+    if (not isinstance(body, dict) or body.get('ref') != 'refs/heads/main'
+            or not isinstance(obj, dict) or obj.get('type') != 'commit'
+            or not isinstance(main_sha, str) or not COMMIT.fullmatch(main_sha)):
+        raise Refused('the WizMarket commit could not be checked against WizMarket main',
+                      'pass a recorded 40-character WizMarket main commit; nothing was installed')
+    if commit == main_sha:
+        client.verified_market_commits.add(commit)
+        return
+    try:
+        compared = load_json(client.get(
+            'https://api.github.com/repos/openwizdev/WizMarket/compare/%s...%s' % (main_sha, commit), 'read'))
+    except (UnicodeError, json.JSONDecodeError, ValueError, Refused):
+        raise Refused('the WizMarket commit does not belong to WizMarket main',
+                      'pass a recorded 40-character WizMarket main commit; nothing was installed')
+    base = compared.get('base_commit') if isinstance(compared, dict) else None
+    merge_base = compared.get('merge_base_commit') if isinstance(compared, dict) else None
+    ahead = compared.get('ahead_by') if isinstance(compared, dict) else None
+    behind = compared.get('behind_by') if isinstance(compared, dict) else None
+    if (not isinstance(compared, dict) or compared.get('status') != 'behind'
+            or type(ahead) is not int or ahead != 0
+            or type(behind) is not int or behind <= 0
+            or not isinstance(base, dict) or base.get('sha') != main_sha
+            or not isinstance(merge_base, dict) or merge_base.get('sha') != commit):
+        raise Refused('the WizMarket commit does not belong to WizMarket main',
+                      'pass a recorded 40-character WizMarket main commit; nothing was installed')
+    client.verified_market_commits.add(commit)
+
+
+def verify_pin_evidence(client, package, publisher, evidence, manifest):
+    if 'bundled_version' in evidence:
+        build_version = manifest.get('version')
+        if (not isinstance(build_version, str) or not VERSION.fullmatch(build_version)
+                or version_key(evidence['bundled_version']) >= version_key(build_version)):
+            raise Refused('the pin evidence is not valid',
+                          "use the build's pins.json; nothing was installed")
+        return None
+    matched = PIN_RECEIPT_URL.fullmatch(evidence['receipt'])
+    receipt_commit, receipt_path, listing_id, _, commit_prefix = matched.groups()
+    if commit_prefix != package['commit'][:12]:
+        raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
+                      'do not install it; the receipt must match the package and the kit run')
+    verify_market_commit(client, receipt_commit)
+    try:
+        body = load_json(client.get(
+            'https://raw.githubusercontent.com/openwizdev/WizMarket/%s/listings/%s.json' % (
+                receipt_commit, listing_id), 'read'))
+    except (UnicodeError, json.JSONDecodeError, ValueError, Refused):
+        raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
+                      'do not install it; the receipt must match the package and the kit run')
+    tags = body.get('tags') if isinstance(body, dict) else None
+    proof = body.get('proof') if isinstance(body, dict) else None
+    if (not isinstance(body, dict) or body.get('status') != 'verified'
+            or body.get('publisher') != publisher or body.get('package') != package
+            or not isinstance(tags, list) or not ({'driver', 'harness'} & set(tags))
+            or not isinstance(proof, dict) or proof.get('receipt') != receipt_path):
+        raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
+                      'do not install it; the receipt must match the package and the kit run')
+    try:
+        text = client.get(
+            'https://raw.githubusercontent.com/openwizdev/WizMarket/%s/%s' % (
+                receipt_commit, receipt_path), 'read').decode('utf-8')
+    except (UnicodeError, Refused):
+        raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
+                      'do not install it; the receipt must match the package and the kit run')
+    date = bind_receipt(text, package, receipt_path, listing_id)
+    if date is None:
+        raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
+                      'do not install it; the receipt must match the package and the kit run')
+    return date
+
+
+def load_pin(build, name, client, manifest):
+    check_build_dir(build, Path('runtime'))
+    rel = 'runtime/pins.json'
+    entries = [item for item in manifest['assets'] if isinstance(item, dict) and item.get('path') == rel]
+    path = build / 'runtime' / 'pins.json'
+    if not entries:
+        if path.exists() or path.is_symlink():
+            raise Refused('the pin file does not match the install manifest',
+                          'select a complete verified build; nothing was installed')
+        return None
+    data = read_build_file(build, Path(rel), 'pins.json', 0o600)
+    identity = {'path': rel, 'mode': '0600', 'bytes': len(data), 'sha256': digest(data)}
+    if entries != [identity]:
+        raise Refused('the pin file does not match the install manifest',
+                      'select a complete verified build; nothing was installed')
+    try:
+        value = load_json(data)
     except (UnicodeError, json.JSONDecodeError, ValueError):
         raise Refused('the pin file is not a driver package pin',
                       "use the build's pins.json; nothing was installed")
@@ -835,23 +1013,34 @@ def load_pin(build, name):
         raise Refused('the pin file is not a driver package pin',
                       "use the build's pins.json; nothing was installed")
     found = None
+    seen_drivers = set()
     for entry in value['pins']:
-        package = entry.get('package') if isinstance(entry, dict) else None
-        driver = package.get('driver') if isinstance(package, dict) else None
-        if not isinstance(driver, str):
+        if not isinstance(entry, dict) or set(entry) != {'package', 'publisher', 'evidence'}:
             raise Refused('the pin file is not a driver package pin',
                           "use the build's pins.json; nothing was installed")
-        if driver != name:
-            continue
-        if found is not None:
-            raise Refused('more than one pin matches this host',
-                          'keep one pin for this driver; nothing was installed')
-        publisher = entry.get('publisher')
-        if not isinstance(publisher, str) or not PUBLISHER.fullmatch(publisher):
+        package = entry['package']
+        publisher = entry['publisher']
+        evidence = entry['evidence']
+        if (not package_shape(package) or len(package['driver']) > 40
+                or not isinstance(publisher, str) or not PUBLISHER.fullmatch(publisher) or len(publisher) > 39
+                or not pin_evidence_shape(evidence)):
             raise Refused('the pin file is not a driver package pin',
                           "use the build's pins.json; nothing was installed")
-        found = (package, publisher)
-    return found
+        driver = package['driver']
+        if driver in seen_drivers:
+            if driver == name:
+                raise Refused('more than one pin matches this host',
+                              'keep one pin for this driver; nothing was installed')
+            raise Refused('the pin file is not a driver package pin',
+                          "use the build's pins.json; nothing was installed")
+        seen_drivers.add(driver)
+        if driver == name:
+            found = (package, publisher, evidence)
+    if found is None:
+        return None
+    package, publisher, evidence = found
+    date = verify_pin_evidence(client, package, publisher, evidence, manifest)
+    return package, publisher, date
 
 
 def filled(line, prefix):
@@ -898,9 +1087,7 @@ def bind_receipt(text, package, path, listing_id):
 
 
 def market_listing(client, commit, name):
-    if not COMMIT.fullmatch(commit):
-        raise Refused('the WizMarket commit is not a full commit',
-                      'pass the recorded 40-character main commit; nothing was installed')
+    verify_market_commit(client, commit)
     try:
         rows = load_json(client.get(
             'https://api.github.com/repos/openwizdev/WizMarket/contents/listings?ref=' + commit, 'read'))
@@ -965,19 +1152,19 @@ def market_listing(client, commit, name):
     return body['package'], publisher, 'verified' if status == 'verified' else 'listed', date, key_host
 
 
-def resolve(name, build, commit, client):
+def resolve(name, build, commit, client, manifest):
     if not DRIVER.fullmatch(name):
         raise Refused('that host name is not a driver name',
                       'use the lowercase name the driver declares; nothing was installed')
     if not COMMIT.fullmatch(commit):
         raise Refused('the WizMarket commit is not a full commit',
                       'pass the recorded 40-character main commit; nothing was installed')
-    guard(build / 'runtime')
-    if core_driver(build, name):
+    if core_driver(build, name, manifest):
         return None, None, 'core', None, None
-    pin = load_pin(build, name)
+    pin = load_pin(build, name, client, manifest)
     if pin is not None:
-        return (*pin, 'pin', None, None)
+        package, publisher, date = pin
+        return package, publisher, 'pin', date, None
     return market_listing(client, commit, name)
 
 
@@ -989,8 +1176,9 @@ def place(root, kit, checked):
         'sha256': checked['sha256']}
 
 
-def add(name, root, build, commit, answer, client):
-    found = resolve(name, build, commit, client)
+def add(name, root, build, commit, client):
+    manifest = load_install_manifest(build)
+    found = resolve(name, build, commit, client, manifest)
     if found is None:
         raise Refused('no WizMarket listing matches this host',
                       'check the name, or the recorded WizMarket commit; nothing was installed')
@@ -999,11 +1187,13 @@ def add(name, root, build, commit, answer, client):
         raise Refused('this host is a core driver in the selected build',
                       "use the build's copy; nothing was downloaded")
     if kind == 'pin':
-        key_host = pinned_key_host(root, name)
-    kit = build_kit(build)
+        key_host = pinned_key_host(root, name, package, publisher)
+    kit = build_kit(build, manifest)
     checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
     refuse_key_host_clash(checked, kit, saved_key_hosts(root, replacing=name))
-    gate(checked, answer, False)
+    if not gate(checked, False):
+        raise Refused('this driver is not installed without a yes',
+                      'rerun add in a terminal after the confirmation')
     return place(root, kit, checked)
 
 
@@ -1027,10 +1217,10 @@ def closed_strings(value, fields):
     return isinstance(value, dict) and set(value) == set(fields) and all(isinstance(value[k], str) for k in fields)
 
 
-def saved_key_host(folder):
+def saved_key_host_record(folder):
     path = folder / KEY_HOST_FILE
     if not path.exists() and not path.is_symlink():
-        return None
+        return None, None
     try:
         record, approval = private_record(path), private_record(folder / 'approval.json')
     except (OSError, UnicodeError, ValueError):
@@ -1040,7 +1230,11 @@ def saved_key_host(folder):
             or not closed_strings(approval, APPROVAL_FIELDS) or record['approval'] != approval):
         raise Refused('the saved key host for %s could not be read' % folder.name,
                       'add that driver again, or remove its folder; nothing was installed')
-    return record['key_host']
+    return record['key_host'], approval
+
+
+def saved_key_host(folder):
+    return saved_key_host_record(folder)[0]
 
 
 def saved_key_hosts(root, replacing=None):
@@ -1061,15 +1255,20 @@ def saved_key_hosts(root, replacing=None):
     return saved
 
 
-def pinned_key_host(root, name):
+def pinned_key_host(root, name, package, publisher):
     folder = root / 'drivers' / name
     if folder.is_symlink() or not folder.is_dir():
         return None
     try:
-        return saved_key_host(folder)
+        entry, approval = saved_key_host_record(folder)
     except Refused as refused:
         raise Refused(refused.error, 'a pin carries no key host, so remove that driver\'s folder and add it again; '
                       'nothing was installed')
+    if entry is None:
+        return None
+    if approval['repository'] != package['repository'] or approval['publisher'] != publisher:
+        return None
+    return entry
 
 
 def refuse_key_host_clash(checked, kit, saved):
@@ -1155,18 +1354,20 @@ def decide(old, old_kind, package, publisher, kind, key_hosts=(None, None)):
 
 
 def update(root, build, commit, client):
+    manifest = load_install_manifest(build)
     kit = None
     updated, unchanged, planned = [], [], []
     saved = saved_key_hosts(root)
     for name, old in approvals(root):
         previous = {'name': name, 'version': old['version']}
-        found = resolve(name, build, commit, client)
+        found = resolve(name, build, commit, client, manifest)
         if found is None or found[2] == 'core':
             unchanged.append(previous)
             continue
         package, publisher, kind, date, key_host = found
         if kind == 'pin':
-            key_host = saved.get(name)
+            same_source = old['repository'] == package['repository'] and old['publisher'] == publisher
+            key_host = saved.get(name) if same_source else None
         if not package_shape(package):
             raise Refused('the package block is malformed',
                           'do not install this listing; its package block does not match the contract')
@@ -1175,7 +1376,7 @@ def update(root, build, commit, client):
             unchanged.append(previous)
             continue
         if kit is None:
-            kit = build_kit(build)
+            kit = build_kit(build, manifest)
         checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
         current = dict(saved)
         for item, _, _ in planned:
@@ -1183,7 +1384,7 @@ def update(root, build, commit, client):
             if item['key_host']:
                 current[item['name']] = item['key_host']
         refuse_key_host_clash(checked, kit, current)
-        if choice == 'ask' and not gate(checked, None, True):
+        if choice == 'ask' and not gate(checked, True):
             unchanged.append(previous)
             continue
         planned.append((checked, old['version'], choice))
@@ -1224,7 +1425,6 @@ def parse(argv):
         commands[name].add_argument('--market-commit', required=True)
         commands[name].add_argument('--loopback')
     commands['add'].add_argument('name')
-    commands['add'].add_argument('--answer', choices=('yes', 'install-unverified'))
     args = parser.parse_args(argv)
     if args.command not in commands:
         raise Refused('the command was not understood',
@@ -1241,13 +1441,9 @@ def main(argv):
                 result = list_drivers(root)
             else:
                 client = Client(args.loopback)
-                try:
-                    build = Path(args.build).resolve()
-                except (OSError, RuntimeError):
-                    raise Refused('the selected build path could not be read',
-                                  'pass the directory of a verified build')
+                build = Path(args.build)
                 if args.command == 'add':
-                    result = add(args.name, root, build, args.market_commit, args.answer, client)
+                    result = add(args.name, root, build, args.market_commit, client)
                 else:
                     result = update(root, build, args.market_commit, client)
     except Refused as refused:

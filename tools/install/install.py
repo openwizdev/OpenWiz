@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 
+sys.dont_write_bytecode = True
+
 DESCRIPTION = """Verified, offline package installation. Python 3.9+; no Cargo, npm or network.
 
 Transport supplies a manifest, its separately checked checksum, and an archive.

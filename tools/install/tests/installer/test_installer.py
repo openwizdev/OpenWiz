@@ -191,6 +191,40 @@ class Download(Installer):
                                    }[case], value['reason'])
                     self.assertFalse(folder.exists())
 
+    def test_invalid_download_dir_is_refused_before_any_network_request(self):
+        self.publish('v0.1.0')
+        nonempty = self.base / 'nonempty'
+        nonempty.mkdir(mode=0o700)
+        (nonempty / 'existing.txt').write_text('keep')
+        file_path = self.base / 'a-file'
+        file_path.write_text('keep')
+        loose = self.base / 'loose'
+        loose.mkdir(mode=0o755)
+        loose.chmod(0o755)
+        target_dir = self.base / 'real-empty'
+        target_dir.mkdir(mode=0o700)
+        symlink = self.base / 'linked-dl'
+        symlink.symlink_to(target_dir)
+        missing_parent = self.base / 'no-such-parent' / 'dl'
+        cases = (
+            ('relative', 'relative/dl', 'the download folder must be an absolute path'),
+            ('nonempty', str(nonempty), 'the download folder must be new or empty'),
+            ('file', str(file_path), 'the download folder must be new or empty'),
+            ('loose permissions', str(loose), 'path must be private, owned and have the expected type'),
+            ('symlink', str(symlink), 'the download folder must be new or empty'),
+            ('missing parent', str(missing_parent), 'the download folder parent must exist'),
+        )
+        for label, folder, expected in cases:
+            with self.subTest(case=label):
+                Host.seen.clear()
+                code, value = self.run_entry('download', '--target', TARGET, '--dir', folder, '--version', 'v0.1.0')
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn(expected, value['reason'])
+                self.assertEqual(Host.seen, [], f'{label}: fetched over network before rejecting --dir')
+        self.assertEqual((nonempty / 'existing.txt').read_text(), 'keep')
+        self.assertEqual(file_path.read_text(), 'keep')
+        self.assertFalse(missing_parent.parent.exists())
+
 
 OPTIONAL_ROOM_CLI = {'id': 'room-cli', 'state': 'missing', 'next': 'Optional: CloudRoom is needed only if you'
                      ' pick it as the host; then install the CloudRoom app and sign in, which provides room-cli.'}
@@ -856,6 +890,33 @@ class EarlyChannel(Installer):
         self.assertIn('git clone', section)
         self.assertIn('openwiz_early=', section)
         self.assertLess(section.index('openwiz_early='), section.index('"$openwiz_early"'))
+
+    def test_install_guide_matches_inplace_repair_and_remove_beside_folders(self):
+        assets = self.assets()
+        code, installed = self.run_entry('install', '--assets', str(assets), '--target', TARGET,
+                                         '--root', str(self.root))
+        self.assertEqual((code, installed['outcome'], installed['repaired']), (0, 'installed', False), installed)
+        damaged_file = Path(installed['build']) / 'runtime/openwiz-build.txt'
+        damaged_file.write_bytes(damaged_file.read_bytes() + b'corrupted\n')
+        code, status = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual(code, 5, status)
+        self.assertIn('installed asset mismatch', status['reason'])
+        code, repaired = self.run_entry('install', '--assets', str(assets), '--target', TARGET,
+                                        '--root', str(self.root))
+        self.assertEqual((code, repaired['outcome'], repaired['repaired']), (0, 'installed', True), repaired)
+        code, status = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, status['outcome']), (0, 'installed'), status)
+
+        guide = (INSTALL.parents[1] / 'docs/install.md').read_text(encoding='utf-8')
+        recovery = guide.split('## If it is interrupted or fails', 1)[1].split('## Remove it', 1)[0]
+        self.assertNotIn('installing the same release again refuses the same way', recovery)
+        self.assertNotIn('delete only the `<root>/current` link', recovery)
+        self.assertIn('"repaired": true', recovery)
+
+        removal = guide.split('## Remove it', 1)[1].split('## OpenWiz 0.1.0', 1)[0]
+        self.assertIn('`beside`', removal)
+        self.assertIn('`contracts`', removal)
+        self.assertIn('`.claude-plugin`', removal)
 
 
 if __name__ == '__main__':

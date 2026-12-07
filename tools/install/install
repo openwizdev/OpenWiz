@@ -167,11 +167,20 @@ def preflight(host, which, disk):
             + '; nothing was installed.'}, 0 if ready else 5
 
 
-def fresh_private(folder):
+def check_fresh_private(folder):
     folder = Path(folder)
     installer.require(folder.is_absolute(), 'the download folder must be an absolute path')
-    installer.require(not folder.exists() or (folder.is_dir() and not any(folder.iterdir())),
-                      'the download folder must be new or empty')
+    if os.path.lexists(folder):
+        installer.require(not folder.is_symlink() and folder.is_dir() and not any(folder.iterdir()),
+                          'the download folder must be new or empty')
+        installer.private(folder)
+    else:
+        installer.require(folder.parent.is_dir(), 'the download folder parent must exist')
+    return folder
+
+
+def fresh_private(folder):
+    folder = check_fresh_private(folder)
     folder.mkdir(mode=0o700, exist_ok=True)
     installer.private(folder)
     return folder
@@ -193,6 +202,8 @@ def integrity_check(condition, reason):
 
 
 def download(target, folder, fetch, version=None, early=False, which=shutil.which):
+    installer.require(target in installer.TARGETS, 'unsupported package target')
+    check_fresh_private(folder)
     name = 'openwiz-' + target
     if early:
         found, origin, asset_fetch, release_ver = pull.published_early(target, fetch=fetch, version=version, which=which)
