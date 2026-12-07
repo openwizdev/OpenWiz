@@ -24,9 +24,11 @@ def send(obj):
     sys.stdout.flush()
 
 
-def limits(mode):
+def limits(mode, used):
     snap = {'limitId': 'codex', 'limitName': None, 'primary': dict(WINDOWS['primary']),
             'secondary': dict(WINDOWS['secondary']), 'credits': None, 'planType': 'plus'}
+    if used is not None:
+        snap['primary']['usedPercent'] = used
     if mode == 'primary-only':
         snap['secondary'] = None
     elif mode == 'no-windows':
@@ -39,6 +41,12 @@ def limits(mode):
         snap['primary']['windowDurationMins'] = 90
     elif mode == 'same-window':
         snap['secondary']['windowDurationMins'] = 300
+    elif mode == 'list-window':
+        snap['primary']['windowDurationMins'] = []
+    elif mode == 'object-window':
+        snap['secondary']['windowDurationMins'] = {}
+    elif mode == 'string-window':
+        snap['primary']['windowDurationMins'] = '300'
     marker = os.environ.get('FAKE_LEAK_MARKER', 'acct' + '_fake_77')
     return {'rateLimits': snap, 'accountId': marker,
             'rateLimitResetCredits': {'availableCount': 1, 'credits': [
@@ -51,7 +59,18 @@ def main():
         log({'argv': sys.argv[1:]})
         return 2
     mode = os.environ.get('FAKE_CODEX_MODE', '')
-    log({'start': True, 'cwd': os.getcwd()})
+    home = os.environ.get('CODEX_HOME') or os.path.join(os.environ['HOME'], '.codex')
+    log({'start': True, 'cwd': os.getcwd(), 'home': home})
+    # Like Codex 0.174.0, write persistent state into the home before the handshake.
+    os.makedirs(home, exist_ok=True)
+    for name in ('installation_id', 'state_5.sqlite'):
+        with open(os.path.join(home, name), 'w', encoding='utf-8') as f:
+            f.write('synthetic startup write\n')
+    try:
+        with open(os.path.join(home, 'auth.json'), encoding='utf-8') as f:
+            auth = json.load(f)
+    except FileNotFoundError:
+        auth = None
     for line in sys.stdin:
         msg = json.loads(line)
         method = msg.get('method')
@@ -65,7 +84,7 @@ def main():
         elif method == 'account/rateLimits/read':
             if mode == 'hang':
                 time.sleep(60)
-            elif mode == 'signed-out':
+            elif mode == 'signed-out' or auth is None:
                 send({'id': msg['id'], 'error': {
                     'code': -32600, 'message': 'codex account authentication required to read rate limits'}})
             elif mode == 'api-key':
@@ -76,7 +95,7 @@ def main():
             elif mode == 'exit':
                 return 1
             else:
-                send({'id': msg['id'], 'result': limits(mode)})
+                send({'id': msg['id'], 'result': limits(mode, auth.get('fake_used'))})
     return 0
 
 

@@ -31,11 +31,40 @@ class CodexUsageTests(unittest.TestCase):
         os.makedirs(self.home)
         self.state = os.path.join(self.tmp.name, 'state')
         self.log = os.path.join(self.tmp.name, 'codex.jsonl')
+        self.codex_home = os.path.join(self.home, '.codex')
+        self.write_auth(self.codex_home, 18)
         self.env = {'PATH': os.pathsep.join((FAKE_CODEX, FAKE_CLAUDE, os.path.dirname(sys.executable))),
                     'HOME': self.home, 'OPENWIZ_LOCAL_STATE': self.state, 'FAKE_CODEX_LOG': self.log}
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    @staticmethod
+    def write_auth(folder, used):
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'auth.json'), 'w', encoding='utf-8') as f:
+            json.dump({'fake_used': used}, f)
+        os.chmod(os.path.join(folder, 'auth.json'), 0o600)
+
+    @staticmethod
+    def snapshot(root):
+        seen = {}
+        for base, dirs, files in os.walk(root):
+            for name in dirs + files:
+                path = os.path.join(base, name)
+                st = os.lstat(path)
+                data = None
+                if os.path.isfile(path) and not os.path.islink(path):
+                    with open(path, 'rb') as f:
+                        data = f.read()
+                seen[os.path.relpath(path, root)] = (st.st_mode, st.st_mtime_ns, data)
+        return seen
+
+    def starts(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, encoding='utf-8') as f:
+            return [r for r in (json.loads(line) for line in f if line.strip()) if 'start' in r]
 
     def run_usage(self, body=CODEX, timeout=30, **extra):
         proc = subprocess.run([sys.executable, '-I', DRIVER, 'usage'], input=json.dumps(body), capture_output=True,
@@ -128,6 +157,65 @@ class CodexUsageTests(unittest.TestCase):
             ('local:claude:demo', 'signed-in'), ('local:codex:main', 'signed-in'), ('local:amp:row', 'unavailable')])
         with open(state_file, encoding='utf-8') as f:
             self.assertEqual((os.listdir(self.state), f.read()), (['run-0123456789ab.json'], original))
+
+    def test_each_profile_reads_its_own_codex_home(self):
+        self.write_auth(self.codex_home, 10)
+        self.write_auth(os.path.join(self.home, '.codex-alt'), 80)
+        out, _ = self.run_usage({'accounts': [
+            {'label': 'main', 'harness': 'codex'},
+            {'label': 'alt', 'harness': 'codex', 'profile': {'variable': 'CODEX_HOME', 'folder': '~/.codex-alt'}}]})
+        self.assertEqual([(l['lane'], l['status'], [w['used_percent'] for w in l['windows']]) for l in out['lanes']],
+                         [('local:codex:main', 'signed-in', [10, 42]), ('local:codex:alt', 'signed-in', [80, 42])])
+        self.assertEqual(len(self.starts()), 2)
+
+    def test_profile_that_cannot_be_selected_is_probe_failed_and_never_runs(self):
+        for accounts in (
+                [{'label': 'main', 'harness': 'codex',
+                  'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.codex-alt'}}],
+                [{'label': 'main', 'harness': 'codex'},
+                 {'label': 'same', 'harness': 'codex', 'profile': {'variable': 'CODEX_HOME', 'folder': '~/.codex'}}]):
+            with self.subTest(accounts=accounts):
+                before = self.snapshot(self.home)
+                out, _ = self.run_usage({'accounts': accounts})
+                self.assertEqual([(l['status'], l.get('reason')) for l in out['lanes']],
+                                 [('unavailable', 'probe-failed')] * len(accounts))
+                self.assertEqual(self.starts(), [])
+                self.assertEqual(self.snapshot(self.home), before)
+
+    def test_malformed_window_duration_fails_only_the_codex_lane(self):
+        for mode in ('list-window', 'object-window', 'string-window'):
+            with self.subTest(mode=mode):
+                out, _ = self.run_usage({'accounts': [{'label': 'main', 'harness': 'codex'},
+                                                      {'label': 'row', 'harness': 'amp'}]}, FAKE_CODEX_MODE=mode)
+                self.assertEqual([(l['lane'], l['status'], l['reason']) for l in out['lanes']], [
+                    ('local:codex:main', 'unavailable', 'probe-failed'), ('local:amp:row', 'unavailable', 'no-meter')])
+
+    def test_probe_never_writes_the_codex_home_and_a_retry_keeps_it(self):
+        with open(os.path.join(self.codex_home, 'installation_id'), 'w', encoding='utf-8') as f:
+            f.write('existing-id\n')
+        before = self.snapshot(self.home)
+        for mode in ('exit', 'garbage', 'signed-out', ''):
+            with self.subTest(mode=mode):
+                out, _ = self.run_usage(FAKE_CODEX_MODE=mode)
+                self.assertEqual(out['lanes'][0]['status'], 'signed-in' if mode == '' else
+                                 'signed-out' if mode == 'signed-out' else 'unavailable')
+                self.assertEqual(self.snapshot(self.home), before)
+        homes = [r['home'] for r in self.starts()]
+        self.assertEqual(len(homes), 4)
+        for home in homes:
+            self.assertNotEqual(os.path.realpath(home), os.path.realpath(self.codex_home))
+            self.assertFalse(os.path.exists(home))
+
+    def test_signed_out_home_and_keyring_store(self):
+        os.remove(os.path.join(self.codex_home, 'auth.json'))
+        out, _ = self.run_usage()
+        self.assertEqual((out['lanes'][0]['status'], out['lanes'][0]['windows']), ('signed-out', []))
+        os.remove(self.log)
+        with open(os.path.join(self.codex_home, 'config.toml'), 'w', encoding='utf-8') as f:
+            f.write('model = "synthetic"\ncli_auth_credentials_store = "keyring"\n')
+        out, _ = self.run_usage()
+        self.assertEqual((out['lanes'][0]['status'], out['lanes'][0].get('reason')), ('unavailable', 'probe-failed'))
+        self.assertEqual(self.starts(), [])
 
     def test_usage_check_passes_on_the_fakes(self):
         proc = subprocess.run([sys.executable, '-I', USAGE_CHECK, '--driver', DRIVER], capture_output=True,
