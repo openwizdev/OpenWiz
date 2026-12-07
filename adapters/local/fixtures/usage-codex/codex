@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""A synthetic `codex app-server` for the local driver's Codex usage tests.
+
+It answers only the read handshake. Any other method, above all
+account/rateLimitResetCredit/consume, is logged as forbidden and ends the
+fake with exit 3, so the test that reads the log fails.
+"""
+import json
+import os
+import sys
+import time
+
+sys.dont_write_bytecode = True
+READS = ('initialize', 'initialized', 'account/rateLimits/read')
+WINDOWS = {
+    'primary': {'usedPercent': 18, 'windowDurationMins': 300, 'resetsAt': 1894309200},
+    'secondary': {'usedPercent': 42, 'windowDurationMins': 10080, 'resetsAt': 1894492800},
+}
+
+
+def log(entry):
+    path = os.environ.get('FAKE_CODEX_LOG')
+    if path:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(entry) + '\n')
+
+
+def send(obj):
+    sys.stdout.write((obj if isinstance(obj, str) else json.dumps(obj)) + '\n')
+    sys.stdout.flush()
+
+
+def limits(mode):
+    snap = {'limitId': 'codex', 'limitName': None, 'primary': dict(WINDOWS['primary']),
+            'secondary': dict(WINDOWS['secondary']), 'credits': None, 'planType': 'plus'}
+    if mode == 'primary-only':
+        snap['secondary'] = None
+    elif mode == 'no-windows':
+        snap['primary'] = snap['secondary'] = None
+    elif mode == 'over-100':
+        snap['primary']['usedPercent'] = 140
+    elif mode == 'no-reset':
+        snap['secondary']['resetsAt'] = None
+    elif mode == 'odd-window':
+        snap['primary']['windowDurationMins'] = 90
+    elif mode == 'same-window':
+        snap['secondary']['windowDurationMins'] = 300
+    marker = os.environ.get('FAKE_LEAK_MARKER', 'acct' + '_fake_77')
+    return {'rateLimits': snap, 'accountId': marker,
+            'rateLimitResetCredits': {'availableCount': 1, 'credits': [
+                {'id': 'credit-' + marker, 'grantedAt': 1894000000, 'resetType': 'codexRateLimits',
+                 'status': 'available', 'title': 'user' + '@' + 'example.invalid'}]}}
+
+
+def main():
+    if sys.argv[1:] != ['app-server']:
+        log({'argv': sys.argv[1:]})
+        return 2
+    mode = os.environ.get('FAKE_CODEX_MODE', '')
+    log({'start': True, 'cwd': os.getcwd()})
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method = msg.get('method')
+        log({'method': method, 'params': msg.get('params')})
+        if method not in READS:
+            log({'forbidden': method})
+            return 3
+        if method == 'initialize':
+            send({'id': msg['id'], 'result': {'userAgent': 'fake', 'codexHome': '/home/synthetic/.codex'}})
+            send({'method': 'remoteControl/status/changed', 'params': {'serverName': 'mch_synthetic_box'}})
+        elif method == 'account/rateLimits/read':
+            if mode == 'hang':
+                time.sleep(60)
+            elif mode == 'signed-out':
+                send({'id': msg['id'], 'error': {
+                    'code': -32600, 'message': 'codex account authentication required to read rate limits'}})
+            elif mode == 'api-key':
+                send({'id': msg['id'], 'error': {
+                    'code': -32600, 'message': 'chatgpt authentication required to read rate limits'}})
+            elif mode == 'garbage':
+                send('not json at all ' + os.environ.get('FAKE_LEAK_MARKER', ''))
+            elif mode == 'exit':
+                return 1
+            else:
+                send({'id': msg['id'], 'result': limits(mode)})
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
