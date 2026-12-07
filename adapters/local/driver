@@ -1831,12 +1831,54 @@ USAGE_CODEX_SIGNED_OUT = re.compile(r'codex account authentication required\b')
 USAGE_CODEX_LABELS = {300: '5h', 10080: 'Weekly'}
 
 
-def usage_run_codex(codex_path, timeout):
+USAGE_CODEX_STORE = re.compile(r'^\s*cli_auth_credentials_store\s*=\s*"?([A-Za-z]*)', re.M)
+
+
+def usage_resolve_codex_home(account):
+    home = os.environ.get('HOME', '')
+    if 'profile' not in account:
+        existing = os.environ.get('CODEX_HOME')
+        if existing:
+            return ('inherit', os.path.normpath(existing)) if os.path.isabs(existing) else ('invalid', None)
+        return ('inherit', os.path.normpath(os.path.join(home, '.codex'))) if os.path.isabs(home) else ('invalid', None)
+    prof = account['profile']
+    if prof['variable'] != 'CODEX_HOME' or not os.path.isabs(home):
+        return 'invalid', None
+    root = os.path.normpath(home)
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    expanded = os.path.normpath(os.path.join(root, prof['folder'][2:]))
+    if not expanded.startswith(prefix) or holds_credential(expanded) or holds_credential('CODEX_HOME=' + expanded):
+        return 'invalid', None
+    return 'set', expanded
+
+
+def usage_codex_sandbox(codex_home, sandbox):
+    auth = os.path.join(codex_home, 'auth.json')
+    if os.path.isfile(auth):
+        os.symlink(os.path.realpath(auth), os.path.join(sandbox, 'auth.json'))
+        return True
+    try:
+        with open(os.path.join(codex_home, 'config.toml'), encoding='utf-8', errors='replace') as f:
+            store = USAGE_CODEX_STORE.search(f.read(64 * 1024))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return store is None or store[1] == 'file'
+
+
+def usage_run_codex(codex_path, codex_home, timeout):
     deadline = time.monotonic() + timeout
-    with tempfile.TemporaryDirectory(prefix='openwiz-usage-') as cwd:
+    with tempfile.TemporaryDirectory(prefix='openwiz-usage-', ignore_cleanup_errors=True) as tmp:
+        cwd, sandbox = os.path.join(tmp, 'work'), os.path.join(tmp, 'codex-home')
         try:
+            os.mkdir(cwd, 0o700)
+            os.mkdir(sandbox, 0o700)
+            if not usage_codex_sandbox(codex_home, sandbox):
+                return None
             proc = subprocess.Popen([codex_path, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, cwd=cwd, start_new_session=True)
+                                    stderr=subprocess.DEVNULL, cwd=cwd, env=dict(os.environ, CODEX_HOME=sandbox),
+                                    start_new_session=True)
         except OSError:
             return None
         buf, total = bytearray(), 0
@@ -1913,7 +1955,7 @@ def usage_codex_windows(result):
         if not isinstance(w, dict):
             return None
         pct, mins, reset = w.get('usedPercent'), w.get('windowDurationMins'), w.get('resetsAt')
-        if (type(pct) not in (int, float) or not 0 <= pct <= 100 or mins not in USAGE_CODEX_LABELS
+        if (type(pct) not in (int, float) or not 0 <= pct <= 100 or type(mins) is not int or mins not in USAGE_CODEX_LABELS
                 or not (reset is None or (type(reset) is int and reset > 0))):
             return None
         if reset is None:
@@ -1930,10 +1972,11 @@ def usage_codex_windows(result):
     return windows if windows and len(set(labels)) == len(labels) else None
 
 
-def usage_codex(account, checked_at, now, deadline):
+def usage_codex(account, checked_at, now, deadline, resolved, ambiguous):
     lane, label, src = 'local:%s:%s' % (account['harness'], account['label']), account['label'], 'codex app-server'
     rem, codex_path = deadline - time.monotonic(), shutil.which('codex')
-    res = usage_run_codex(codex_path, min(USAGE_WAIT, rem)) if rem > 0 and codex_path else None
+    ok = rem > 0 and codex_path and resolved[0] != 'invalid' and not ambiguous
+    res = usage_run_codex(codex_path, resolved[1], min(USAGE_WAIT, rem)) if ok else None
     if res and res[0] == 'result':
         windows = usage_codex_windows(res[1])
         if windows:
@@ -1955,6 +1998,11 @@ def usage(accounts):
     for kind, key in resolved.values():
         if kind != 'invalid':
             counts[key] = counts.get(key, 0) + 1
+    codex = {i: usage_resolve_codex_home(a) for i, a in enumerate(accounts) if a['harness'] == 'codex'}
+    codex_counts = {}
+    for kind, key in codex.values():
+        if kind != 'invalid':
+            codex_counts[key] = codex_counts.get(key, 0) + 1
     lanes = []
     for i, account in enumerate(accounts):
         probe = USAGE_PROBES.get(account['harness'])
@@ -1964,6 +2012,10 @@ def usage(accounts):
         elif account['harness'] == 'claude':
             r = resolved[i]
             lanes.append(probe(account, checked_at, now, deadline, r, r[0] != 'invalid' and counts.get(r[1], 0) > 1))
+        elif account['harness'] == 'codex':
+            r = codex[i]
+            lanes.append(probe(account, checked_at, now, deadline, r,
+                               r[0] != 'invalid' and codex_counts.get(r[1], 0) > 1))
         else:
             lanes.append(probe(account, checked_at, now, deadline))
     return {'schema': 'openwiz.usage.v1', 'lanes': lanes}

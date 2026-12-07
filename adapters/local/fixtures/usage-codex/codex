@@ -61,7 +61,6 @@ def main():
     mode = os.environ.get('FAKE_CODEX_MODE', '')
     home = os.environ.get('CODEX_HOME') or os.path.join(os.environ['HOME'], '.codex')
     log({'start': True, 'cwd': os.getcwd(), 'home': home})
-    # Like Codex 0.174.0, write persistent state into the home before the handshake.
     os.makedirs(home, exist_ok=True)
     for name in ('installation_id', 'state_5.sqlite'):
         with open(os.path.join(home, name), 'w', encoding='utf-8') as f:
