@@ -1826,7 +1826,121 @@ def usage_claude(account, checked_at, now, deadline, resolved, ambiguous):
     return fail()
 
 
-USAGE_PROBES = {'claude': usage_claude}
+USAGE_CODEX_READS = ('initialize', 'initialized', 'account/rateLimits/read')
+USAGE_CODEX_SIGNED_OUT = re.compile(r'codex account authentication required\b')
+USAGE_CODEX_LABELS = {300: '5h', 10080: 'Weekly'}
+
+
+def usage_run_codex(codex_path, timeout):
+    # Codex's app-server over stdio: newline-delimited JSON-RPC. Only the three reads in
+    # USAGE_CODEX_READS are ever sent; never account/rateLimitResetCredit/consume or any write.
+    # Returns ('result', obj), ('error', message) or None.
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix='openwiz-usage-') as cwd:
+        try:
+            proc = subprocess.Popen([codex_path, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, cwd=cwd, start_new_session=True)
+        except OSError:
+            return None
+        buf, total = bytearray(), 0
+
+        def send(method, rid=None):
+            assert method in USAGE_CODEX_READS
+            msg = {'method': method, **({'id': rid} if rid is not None else {})}
+            if method == 'initialize':
+                msg['params'] = {'clientInfo': {'name': 'openwiz', 'version': '1'}}
+            proc.stdin.write((json.dumps(msg) + '\n').encode())
+            proc.stdin.flush()
+
+        def answer(rid):
+            nonlocal total
+            while True:
+                while b'\n' in buf:
+                    line, _, rest = bytes(buf).partition(b'\n')
+                    buf[:] = rest
+                    try:
+                        msg = json.loads(line.decode('utf-8'), object_pairs_hook=unique)
+                    except ValueError:
+                        return None
+                    if isinstance(msg, dict) and msg.get('id') == rid and 'method' not in msg:
+                        if isinstance(msg.get('error'), dict):
+                            m = msg['error'].get('message')
+                            return 'error', m if isinstance(m, str) else ''
+                        return ('result', msg['result']) if 'result' in msg else None
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not sel.select(rem):
+                    return None
+                chunk = os.read(proc.stdout.fileno(), min(8192, USAGE_OUTPUT_LIMIT + 1 - total))
+                total += len(chunk)
+                if not chunk or total > USAGE_OUTPUT_LIMIT:
+                    return None
+                buf.extend(chunk)
+
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                send('initialize', 1)
+                first = answer(1)
+                if not first or first[0] != 'result':
+                    return None
+                send('initialized')
+                send('account/rateLimits/read', 2)
+                return answer(2)
+        except (OSError, ValueError):
+            return None
+        finally:
+            for s in (proc.stdin, proc.stdout):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def usage_codex_windows(result):
+    snap = result.get('rateLimits') if isinstance(result, dict) else None
+    if not isinstance(snap, dict):
+        return None
+    windows = []
+    for key in ('primary', 'secondary'):
+        w = snap.get(key)
+        if w is None:
+            continue
+        if not isinstance(w, dict):
+            return None
+        pct, mins, reset = w.get('usedPercent'), w.get('windowDurationMins'), w.get('resetsAt')
+        if (type(pct) not in (int, float) or not 0 <= pct <= 100 or mins not in USAGE_CODEX_LABELS
+                or not (reset is None or (type(reset) is int and reset > 0))):
+            return None
+        stamp = None if reset is None else usage_utc_stamp(datetime.fromtimestamp(reset, timezone.utc))
+        if reset is not None and stamp is None:
+            return None
+        windows.append({'label': USAGE_CODEX_LABELS[mins], 'used_percent': pct, 'resets_at': stamp})
+    labels = [w['label'] for w in windows]
+    return windows if windows and len(set(labels)) == len(labels) else None
+
+
+def usage_codex(account, checked_at, now, deadline):
+    lane, label, src = 'local:%s:%s' % (account['harness'], account['label']), account['label'], 'codex app-server'
+    rem, codex_path = deadline - time.monotonic(), shutil.which('codex')
+    res = usage_run_codex(codex_path, min(USAGE_WAIT, rem)) if rem > 0 and codex_path else None
+    if res and res[0] == 'result':
+        windows = usage_codex_windows(res[1])
+        if windows:
+            return usage_lane(lane, label, src, checked_at, 'signed-in', windows=windows)
+    if res and res[0] == 'error' and USAGE_CODEX_SIGNED_OUT.match(res[1]):
+        return usage_lane(lane, label, src, checked_at, 'signed-out')
+    return usage_lane(lane, label, src, checked_at, 'unavailable', reason='probe-failed')
+
+
+USAGE_PROBES = {'claude': usage_claude, 'codex': usage_codex}
 
 
 def usage(accounts):
