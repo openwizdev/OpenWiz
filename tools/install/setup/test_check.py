@@ -704,6 +704,8 @@ Source: synthetic
         for host in ('local', 'boat'):
             with self.subTest(host=host):
                 self.setUp()
+                self.state.mkdir(mode=0o700)
+                os.chmod(self.state, 0o700)
                 app_dir = self.state / 'service/app'
                 app_dir.mkdir(parents=True)
                 (app_dir / 'app.json').write_text('{}\n')
