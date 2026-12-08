@@ -226,8 +226,7 @@ def main():
         leak(planted[1])
     if cmd in os.environ.get('FAKE_BOAT_FAIL', '').split(','):  # a planted failure of this command
         fail('internal_error', 'boat %s failed' % cmd)
-    # FAKE_BOAT_LIMIT=<command>:<code> plants boat's 429 answer at a plan limit (docs.boat.dev/limits): `limit_reached`
-    # (the plan's sandboxes at once) or `rate_limited` (its start rate; boat never queues a start). Nothing is made.
+    # External: boat answers 429 with `limit_reached` or `rate_limited` at a plan limit, https://docs.boat.dev/limits
     limited = os.environ.get('FAKE_BOAT_LIMIT', '').split(':')
     if len(limited) == 2 and limited[0] == cmd:
         say(event='error', error='Synthetic limit text', code=limited[1], status=429)
@@ -244,8 +243,7 @@ def main():
         say(event='creating', id=sid)
         say(event='ready', id=sid)
     elif cmd == 'list' and rest == ['--all', '--json']:
-        # One JSON object, as boat's CLI reference says most commands print: every sandbox in every state, with
-        # its id, name and state. FAKE_BOAT_LIST=raw:<text> prints <text> instead; =twice lists the newest twice.
+        # External: piped, `boat list --all` prints one JSON object, https://docs.boat.dev/cli-reference
         how = os.environ.get('FAKE_BOAT_LIST', '')
         if how.startswith('raw:'):
             sys.stdout.write(how[4:])

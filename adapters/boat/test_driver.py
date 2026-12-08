@@ -476,7 +476,7 @@ class Boat(unittest.TestCase):
             lines = f.read().splitlines()
         rest = [x for x in lines[lines.index('Login: held by boat.dev') + 1:] if x.strip()]
         self.assertTrue(rest[0].startswith('Effort: passed as `boat prompt --reasoning-effort <effort>`'), rest[0])
-        self.assertEqual(rest[1], 'Cap: OPENWIZ_BOAT_MAX')  # driver v1 F5: right under the Effort line
+        self.assertEqual(rest[1], 'Cap: OPENWIZ_BOAT_MAX')
         rows = {}
         for row in rest[2:]:
             if not row.startswith('|'):
@@ -1464,7 +1464,6 @@ class Boat(unittest.TestCase):
         self.assertEqual(turns[0][turns[0].index('--model') + 1], 'kimi-code/kimi-for-coding')
 
 
-    # driver v1 F1 (#3029): the exact `next` a caller reads as full.
     FULL = 'this host is full: start on the next host, or wait for a free place'
 
     def full(self, why):
@@ -1473,15 +1472,12 @@ class Boat(unittest.TestCase):
     def records(self):
         state = self.env['OPENWIZ_BOAT_STATE']
         found = {}
-        for name in sorted(set(self.run_files()) - {'cap.lock'}):  # the driver's own lock, not a saved run
+        for name in sorted(set(self.run_files()) - {'cap.lock'}):
             with open(os.path.join(state, name), 'rb') as f:
                 found[name] = f.read()
         return found
 
     def test_at_the_cap_a_start_answers_full_until_boat_stops_a_sandbox(self):
-        # catches: a driver that never counts (a second sandbox past the cap), one that counts every saved run
-        # (a sandbox boat stopped for idleness never frees its place), one that checks the cap on a wake, and a
-        # full refusal that touches the saved runs it read.
         calls = os.path.join(self.folder, 'calls')
         open(self.hold, 'w').close()
         code, first = self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='1')
@@ -1492,17 +1488,15 @@ class Boat(unittest.TestCase):
         self.assertEqual((len(self.sandboxes()), self.made(calls), self.records()), (1, ['list'], kept))
         os.remove(self.hold)
         self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the first turn never ended')
-        self.set_state('idle')  # the turn ended; the sandbox still runs, so it still holds the only place
+        self.set_state('idle')
         self.assertEqual(self.driver('wake', first, OPENWIZ_BOAT_MAX='1'), (0, dict(first, woke=True)))
         self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the woken turn never ended')
         self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='1')[1], self.full('1 of 1 agents are running'))
-        self.set_state('stopped')  # boat's idle auto-stop
+        self.set_state('stopped')
         code, second = self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='1')
         self.assertEqual((code, sorted(self.sandboxes().values())), (0, ['running', 'stopped']), second)
 
     def test_boats_own_limits_answer_full_and_leave_nothing_running(self):
-        # catches: boat's 429 at its plan's sandboxes at once, or at its start rate, read as an ordinary failure
-        # (a caller retries the same host), and a sandbox left running when the first prompt was refused.
         for cap in (None, '5'):
             for code_ in ('limit_reached', 'rate_limited'):
                 env = {'OPENWIZ_BOAT_MAX': cap} if cap else {}
@@ -1518,12 +1512,9 @@ class Boat(unittest.TestCase):
                                      (1, self.full(why)))
                     self.assertEqual(self.sandboxes()[max(self.sandboxes())], 'stopped')
         self.assertEqual(sorted(set(self.sandboxes().values())), ['stopped'])
-        # A refused start leaves no place taken: the cap of 1 still has room.
         self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='1')[0], 0)
 
     def test_a_count_that_cannot_be_read_answers_full(self):
-        # catches: an unreadable, partial or ambiguous count read as room (a sandbox past the cap), and a
-        # failed read that changes a saved run.
         code, first = self.driver('start', REQUEST)
         self.assertEqual(code, 0, first)
         kept, unread = self.records(), self.full("its running agents could not be counted (boat's sandbox list or "
@@ -1540,7 +1531,7 @@ class Boat(unittest.TestCase):
             f.write('{"sandbox": ')
         self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='9'), (1, unread))
         os.remove(broken)
-        self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='9')[0], 0)  # the retry reads it again
+        self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='9')[0], 0)
 
     def test_a_bad_cap_is_refused_before_a_sandbox_and_never_blocks_wake_or_stop(self):
         code, out = self.driver('start', REQUEST)
@@ -1558,7 +1549,6 @@ class Boat(unittest.TestCase):
         self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='1000')[0], 0)
 
     def test_two_starts_at_once_never_both_take_the_last_place(self):
-        # catches: a count and save that are not under one lock, so both starts read 1 of 2 and both go ahead.
         open(self.hold, 'w').close()
         self.assertEqual(self.driver('start', REQUEST, OPENWIZ_BOAT_MAX='2')[0], 0)
         both = [self.spawn('start', REQUEST, OPENWIZ_BOAT_MAX='2') for _ in range(2)]
@@ -1569,8 +1559,6 @@ class Boat(unittest.TestCase):
 
 
     def test_a_count_another_start_holds_answers_full_and_a_wake_never_waits_for_it(self):
-        # catches: a start that waits without limit for the count's lock (past the caller's time), or goes ahead
-        # without it; and a wake that takes the count's lock at all.
         import fcntl
         code, out = self.driver('start', REQUEST)
         self.assertEqual(code, 0, out)
