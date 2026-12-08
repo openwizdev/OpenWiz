@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import datetime
 import hashlib
 import io
@@ -150,8 +151,53 @@ def env():
     return value
 
 
+_GH_CACHE = None
+_STAGE_CACHE = None
+
+
+@contextlib.contextmanager
+def gh_read_cache():
+    global _GH_CACHE
+    if _GH_CACHE is not None:
+        yield _GH_CACHE
+        return
+    cache = {}
+    _GH_CACHE = cache
+    try:
+        yield cache
+    finally:
+        _GH_CACHE = None
+
+
+@contextlib.contextmanager
+def stage_cache():
+    global _STAGE_CACHE
+    if _STAGE_CACHE is not None:
+        yield _STAGE_CACHE
+        return
+    with tempfile.TemporaryDirectory(prefix='release-stage-cache-') as scratch:
+        cache = (Path(scratch), {})
+        _STAGE_CACHE = cache
+        try:
+            yield cache
+        finally:
+            _STAGE_CACHE = None
+
+
+def _cacheable_gh_read(args, cwd):
+    if _GH_CACHE is None or cwd is not None:
+        return False
+    if len(args) == 2 and args[0] == 'api' and not args[1].startswith('-'):
+        return True
+    return len(args) == 4 and args[:3] == ('api', '--paginate', '--slurp') and not args[3].startswith('-')
+
+
 def gh(*args, cwd=None):
+    if _cacheable_gh_read(args, cwd) and args in _GH_CACHE:
+        return _GH_CACHE[args]
     output = command(['gh', *args], cwd or os.getcwd(), env(), timeout=300)
+    if _cacheable_gh_read(args, cwd):
+        _GH_CACHE[args] = output
     return output
 
 
@@ -577,9 +623,29 @@ def check_artifacts(body, folder):
 
 def stage(manifest, archive, checksum, target, keep=None):
     import install as installer
+    if _STAGE_CACHE is not None:
+        root, entries = _STAGE_CACHE
+        try:
+            key = (target, checksum, sha(Path(manifest).read_bytes()), sha(Path(archive).read_bytes()))
+        except OSError:
+            block('artifact_archive')
+        cached = entries.get(key)
+        if cached is not None and cached.is_dir():
+            return cached
+        scratch = Path(tempfile.mkdtemp(prefix='release-stage-', dir=root))
+        try:
+            result = installer.install(manifest, archive, checksum, scratch / 'root', target,
+                                       stage_only=True, durable=False)
+        except Exception:
+            shutil.rmtree(scratch, ignore_errors=True)
+            block('artifact_archive')
+        build = Path(result['build'])
+        entries[key] = build
+        return build
     scratch = Path(tempfile.mkdtemp(prefix='release-stage-', dir=keep))
     try:
-        result = installer.install(manifest, archive, checksum, scratch / 'root', target, stage_only=True)
+        result = installer.install(manifest, archive, checksum, scratch / 'root', target,
+                                   stage_only=True, durable=False)
     except Exception:
         shutil.rmtree(scratch, ignore_errors=True)
         block('artifact_archive')
@@ -900,6 +966,7 @@ def verify_products(record, inputs, ctx):
     try:
         with tempfile.TemporaryDirectory(prefix='release-products-') as scratch:
             installed = {}
+            tree = None
             for row in receipts:
                 keys(row, 'target program selection', 'invalid')
                 target = row['target']
@@ -936,7 +1003,8 @@ def verify_products(record, inputs, ctx):
                     return ['unverified']
                 if 'install' not in installed:
                     installed['install'] = rl4.install_locked(ctx['work'], source, tempfile.mkdtemp(dir=scratch))
-                tree = rl4.source_tree(ctx['work'], source)
+                if tree is None:
+                    tree = rl4.source_tree(ctx['work'], source)
                 selected_repos = {repo for repo, _ in selection}
                 for req_path in ('tools/install/drivers/fetch.py', 'tools/install/drivers/pins.json'):
                     if req_path in tree and req_path not in selected_repos:
@@ -1784,13 +1852,14 @@ def evaluate(args):
             block('early_rc_invalid')
     started = now()
     made = {}
-    reasons = reasons_for(record, state, repo, artifacts=Path(args.artifacts), literals=args.literals, made=made)
-    unreadable = None
-    if reasons != ['candidate_changed']:
-        with tempfile.TemporaryDirectory(prefix='release-candidate-') as scratch:
-            found, unreadable = first_write_reasons(record['candidate'], Path(args.artifacts), scratch)
-            reasons += found
-            reasons += rehearsal_reasons(record, state)
+    with gh_read_cache(), stage_cache():
+        reasons = reasons_for(record, state, repo, artifacts=Path(args.artifacts), literals=args.literals, made=made)
+        unreadable = None
+        if reasons != ['candidate_changed']:
+            with tempfile.TemporaryDirectory(prefix='release-candidate-') as scratch:
+                found, unreadable = first_write_reasons(record['candidate'], Path(args.artifacts), scratch)
+                reasons += found
+                reasons += rehearsal_reasons(record, state)
     record['gates'].update(made)
     phase(record, 'checks', started, now())
     state.write('record.json', record)
@@ -1968,15 +2037,16 @@ def publish(args):
         else:
             if attempt is None:
                 made = {}
-                reasons = reasons_for(record, state, repo, artifacts=Path(args.artifacts),
-                                      literals=args.literals, made=made) + date_reasons(body)
-                if reasons:
-                    raise Blocked(reasons)
-                record_waived(record, state, made)
-                ready(body, args.artifacts, scratch, tag)
-                work = tagging_clone(scratch, body['source']['commit'])
-                name, email = tagger(work, body['source']['commit'])
-                rehearsed = rehearsal_reasons(record, state)
+                with gh_read_cache(), stage_cache():
+                    reasons = reasons_for(record, state, repo, artifacts=Path(args.artifacts),
+                                          literals=args.literals, made=made) + date_reasons(body)
+                    if reasons:
+                        raise Blocked(reasons)
+                    record_waived(record, state, made)
+                    ready(body, args.artifacts, scratch, tag)
+                    work = tagging_clone(scratch, body['source']['commit'])
+                    name, email = tagger(work, body['source']['commit'])
+                    rehearsed = rehearsal_reasons(record, state)
                 if rehearsed:
                     raise Blocked(rehearsed)
                 remote_git(work, '-c', 'user.name=' + name, '-c', 'user.email=' + email, '-c', 'tag.gpgSign=false',
@@ -1994,12 +2064,13 @@ def publish(args):
             if attempt['steps'].get('tag') == 'done' and 'release' not in attempt['steps']:
                 own = (tag, attempt['tag_object'], body['source']['commit'])
                 made = {}
-                reasons = (reasons_for(record, state, repo, own, Path(args.artifacts), args.literals, made)
-                           + date_reasons(body))
-                if reasons:
-                    raise Blocked(reasons)
-                record_waived(record, state, made)
-                data = ready(body, args.artifacts, scratch, tag, own)
+                with gh_read_cache(), stage_cache():
+                    reasons = (reasons_for(record, state, repo, own, Path(args.artifacts), args.literals, made)
+                               + date_reasons(body))
+                    if reasons:
+                        raise Blocked(reasons)
+                    record_waived(record, state, made)
+                    data = ready(body, args.artifacts, scratch, tag, own)
                 notes_file = Path(scratch) / 'notes.md'
                 notes_file.write_bytes(body['changelog']['utf8'].encode('utf-8'))
                 files = []
