@@ -1,0 +1,62 @@
+$ python3 -I tools/privacy-check/test_check.py Check.test_public_route_is_fork_guarded
+FFFF
+======================================================================
+FAIL: test_public_route_is_fork_guarded (__main__.Check.test_public_route_is_fork_guarded) (written="${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}")
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/privacy-check/test_check.py", line 407, in test_public_route_is_fork_guarded
+    self.workflow('jobs:\n  test:\n    runs-on: ' + written + '\n')
+  File "tools/privacy-check/test_check.py", line 308, in workflow
+    self.verdict(self.call('--tree', self.tree), rule)
+  File "tools/privacy-check/test_check.py", line 39, in verdict
+    self.assertEqual(result.returncode, 1 if rule else 0, result.stdout + result.stderr)
+AssertionError: 1 != 0 : F2 staged:".github/workflows/test.yml":1
+literals: not used
+
+
+======================================================================
+FAIL: test_public_route_is_fork_guarded (__main__.Check.test_public_route_is_fork_guarded) (written='"${{ github.event_name == \'pull_request\' && github.event.pull_request.head.repo.full_name != github.repository && \'ubuntu-24.04\' || vars.OPENWIZ_RUNS_ON || \'ubuntu-24.04\' }}"')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/privacy-check/test_check.py", line 407, in test_public_route_is_fork_guarded
+    self.workflow('jobs:\n  test:\n    runs-on: ' + written + '\n')
+  File "tools/privacy-check/test_check.py", line 308, in workflow
+    self.verdict(self.call('--tree', self.tree), rule)
+  File "tools/privacy-check/test_check.py", line 39, in verdict
+    self.assertEqual(result.returncode, 1 if rule else 0, result.stdout + result.stderr)
+AssertionError: 1 != 0 : F2 staged:".github/workflows/test.yml":1
+literals: not used
+
+
+======================================================================
+FAIL: test_public_route_is_fork_guarded (__main__.Check.test_public_route_is_fork_guarded) (written="['${{ github.event_name == ''pull_request'' && github.event.pull_request.head.repo.full_name != github.repository && ''ubuntu-24.04'' || vars.OPENWIZ_RUNS_ON || ''ubuntu-24.04'' }}']")
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/privacy-check/test_check.py", line 407, in test_public_route_is_fork_guarded
+    self.workflow('jobs:\n  test:\n    runs-on: ' + written + '\n')
+  File "tools/privacy-check/test_check.py", line 308, in workflow
+    self.verdict(self.call('--tree', self.tree), rule)
+  File "tools/privacy-check/test_check.py", line 39, in verdict
+    self.assertEqual(result.returncode, 1 if rule else 0, result.stdout + result.stderr)
+AssertionError: 1 != 0 : F2 staged:".github/workflows/test.yml":1
+literals: not used
+
+
+======================================================================
+FAIL: test_public_route_is_fork_guarded (__main__.Check.test_public_route_is_fork_guarded)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/privacy-check/test_check.py", line 408, in test_public_route_is_fork_guarded
+    self.workflow('jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n'
+  File "tools/privacy-check/test_check.py", line 308, in workflow
+    self.verdict(self.call('--tree', self.tree), rule)
+  File "tools/privacy-check/test_check.py", line 39, in verdict
+    self.assertEqual(result.returncode, 1 if rule else 0, result.stdout + result.stderr)
+AssertionError: 1 != 0 : F2 staged:".github/workflows/test.yml":1
+literals: not used
+
+
+----------------------------------------------------------------------
+Ran 1 test in <time>s
+
+FAILED (failures=4)

@@ -398,6 +398,51 @@ class Check(unittest.TestCase):
                 with self.subTest(route=route, mutant=mutant):
                     self.workflow('jobs:\n  test:\n    runs-on: ' + mutant + '\n', 'F2')
 
+    def test_public_route_is_fork_guarded(self):
+        runner = ("${{ github.event_name == 'pull_request' && "
+                  "github.event.pull_request.head.repo.full_name != github.repository "
+                  "&& 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}")
+        for written in (runner, '"' + runner + '"', '[' + runner.replace("'", "''").join("''") + ']'):
+            with self.subTest(written=written):
+                self.workflow('jobs:\n  test:\n    runs-on: ' + written + '\n')
+        self.workflow('jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n'
+                      '        include:\n          - os: macos-15\n          - os: ' + runner + '\n')
+        guard = runner[:runner.index('vars.')]
+        mutants = [
+            "${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}",
+            "${{ vars.OPENWIZ_RUNS_ON }}",
+            "${{ vars.OPENWIZ_PRIVATE_RUNS_ON || 'jog-4vcpu' }}",
+            guard + "vars.OPENWIZ_PRIVATE_RUNS_ON || 'ubuntu-24.04' }}",
+            guard + "vars.OTHER || 'ubuntu-24.04' }}",
+            guard + "vars.OPENWIZ_RUNS_ON || vars.OTHER || 'ubuntu-24.04' }}",
+            guard + "vars.OPENWIZ_RUNS_ON }}",
+            guard + "(vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04') }}",
+            runner.replace("head.repo.full_name !=", "head.repo.full_name =="),
+            runner.replace("github.event_name == 'pull_request'", "github.event_name == 'push'"),
+            runner.replace("github.event_name == 'pull_request'", "github.event_name != 'pull_request'"),
+            runner.replace("github.event_name == 'pull_request' && ", ""),
+            runner.replace("!= github.repository && 'ubuntu-24.04' ||", "!= github.repository && 'ubuntu-24.04' &&"),
+            runner.replace("&& 'ubuntu-24.04' ||", "&& 'self-hosted' ||"),
+            runner.replace("&& 'ubuntu-24.04' ||", "&& 'jog-4vcpu' ||"),
+            runner.replace("&& 'ubuntu-24.04' ||", "&& vars.OPENWIZ_RUNS_ON ||"),
+            runner.replace("!= github.repository", "!= 'openwizdev/OpenWiz'"),
+            "${{ vars.OPENWIZ_RUNS_ON || " + guard[4:] + "'ubuntu-24.04' }}",
+            runner[:-3] + " || vars.OPENWIZ_RUNS_ON }}",
+            runner + " ${{ vars.OTHER }}",
+            runner.replace("${{ ", "${{ true && "),
+            runner.replace("${{", "${{ 'self-hosted' }}${{"),
+        ]
+        for label in ('self-hosted', 'jog-4vcpu', 'ubuntu-latest', 'unknown'):
+            mutants.append(runner[:-len("'ubuntu-24.04' }}")] + "'" + label + "' }}")
+        self.assertEqual(len(set(mutants)), 26)
+        for mutant in mutants:
+            with self.subTest(mutant=mutant):
+                self.assertNotEqual(mutant, runner)
+                self.workflow('jobs:\n  test:\n    runs-on: ' + mutant + '\n', 'F2')
+        self.workflow('jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n'
+                      '        include:\n          - os: macos-15\n          - os: '
+                      "${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}\n", 'F2')
+
     def git(self, *args, **env):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True,
                                        env={**os.environ, **self.git_env, **env}, stderr=subprocess.DEVNULL).strip()
