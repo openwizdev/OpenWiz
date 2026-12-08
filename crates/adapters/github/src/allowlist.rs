@@ -1,4 +1,4 @@
-use crate::{decisions, fleets, plan, tick, tickets, writes};
+use crate::{fleets, tick, tickets};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Module {
@@ -6,13 +6,20 @@ pub struct Module {
     pub allows: fn(&[&str]) -> bool,
 }
 
+fn allows_repository_privacy(argv: &[&str]) -> bool {
+    argv == ["repo", "view", "--json", "nameWithOwner,isPrivate"]
+}
+
+const REPOSITORY_PRIVACY: Module = Module {
+    name: "repository_privacy",
+    allows: allows_repository_privacy,
+};
+
 pub const MODULES: &[Module] = &[
     fleets::ALLOWLIST,
     tickets::ALLOWLIST,
-    writes::ALLOWLIST,
-    plan::ALLOWLIST,
-    decisions::ALLOWLIST,
     tick::ALLOWLIST,
+    REPOSITORY_PRIVACY,
 ];
 
 pub fn allowed(argv: &[&str]) -> bool {
