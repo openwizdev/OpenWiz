@@ -1,0 +1,479 @@
+use super::{ROOT, fixture_cli, place};
+use openwiz_core::model::Timestamp;
+use openwiz_core::ops::Clock;
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+struct UsageHome {
+    root: PathBuf,
+    adapters: PathBuf,
+}
+
+impl UsageHome {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "openwiz-usage-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let adapters = root.join("adapters");
+        fs::create_dir_all(root.join(".openwiz")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(&adapters).unwrap();
+        Self { root, adapters }
+    }
+
+    fn write_settings(&self, doc: &Value) {
+        fs::write(
+            self.root.join(".openwiz/settings.json"),
+            serde_json::to_vec(doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn install(&self, name: &str, script: &str) {
+        let dir = self.adapters.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        place::place_script(&dir.join("driver"), script);
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(fixture_cli())
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.root.join("home"))
+            .env("OPENWIZ_ADAPTERS", &self.adapters)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for UsageHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct FixedClock(i64);
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0 * 1_000)
+    }
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+fn check_usage_schema(doc: &Value) {
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import json, runpy, sys; from pathlib import Path; root = Path(sys.argv[1]); schema = json.loads((root / 'contracts/usage.v1.schema.json').read_text()); proof = runpy.run_path(str(root / 'contracts/fixtures/settings/test_fixtures.py')); errs = proof['errors'](json.load(sys.stdin), schema['$defs']['response'], schema); print('\\n'.join(errs)); sys.exit(1 if errs else 0)",
+            ROOT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(doc).unwrap())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "usage schema errors: {}{}\n{doc}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn check_cli_error(doc: &Value, code: i64, kind: &str) {
+    let schema: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(ROOT).join("contracts/cli.v1.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let errors = super::schema::validate(&schema, doc);
+    assert!(errors.is_empty(), "cli error schema: {errors:?}\n{doc}");
+    assert_eq!(
+        (
+            &doc["schema"],
+            &doc["command"],
+            &doc["exit_code"],
+            &doc["error"]["kind"]
+        ),
+        (
+            &json!("openwiz.cli-error.v1"),
+            &json!("usage"),
+            &json!(code),
+            &json!(kind)
+        )
+    );
+}
+
+fn settings_doc(drivers: Value, accounts: Value, budgets: Value, changed_at: &str) -> Value {
+    json!({
+        "schema": "openwiz.settings.v1",
+        "roles": { "orchestrator": "not set", "builder": "not set", "fixer": "follows builder", "reviewer": "waits", "small_builder": "follows builder" },
+        "accounts": accounts,
+        "hosts": { "home": { "orchestrator": "local", "builder": "local", "reviewer": "local" }, "overflow": null, "max_agents": null, "projects": {} },
+        "drivers": drivers, "budgets": budgets, "keys": {}, "channels": { "t3": true },
+        "telemetry": false, "updates": "ask", "version": 1, "changed_at": changed_at, "changed_by": "fill", "history": []
+    })
+}
+
+fn json_driver(body: &str) -> String {
+    format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{body}'\n")
+}
+
+#[test]
+fn usage_merges_turned_on_drivers_skips_off_drivers_and_formats_text() {
+    let home = UsageHome::new();
+    home.write_settings(&settings_doc(
+        json!({"local": true, "boat": true, "cloudroom": false}),
+        json!({
+            "demo": {
+                "harness": "claude",
+                "host": "local",
+                "reserved": false,
+                "profile": {"variable": "CLAUDE_CONFIG_DIR", "folder": "~/.claude-demo"}
+            },
+            "off-acct": {"harness": "claude", "host": "cloudroom", "reserved": false}
+        }),
+        json!({}),
+        "2030-01-10T00:00:00Z",
+    ));
+    let stdin_capture = home.root.join("local-stdin.json");
+    home.install("local", &format!(
+        "#!/bin/sh\ncat > \"{}\"\nprintf '%s\\n' '{{\"schema\":\"openwiz.usage.v1\",\"lanes\":[{{\"lane\":\"local:claude:demo\",\"label\":\"demo\",\"driver\":\"local\",\"source\":\"claude /usage\",\"status\":\"signed-in\",\"windows\":[{{\"label\":\"Session\",\"used_percent\":0,\"resets_at\":\"2030-01-10T15:00:00Z\"}},{{\"label\":\"Weekly\",\"used_percent\":38.5,\"resets_at\":\"2030-01-13T00:00:00Z\"}}],\"checked_at\":\"2030-01-10T12:00:00Z\"}}]}}'\n",
+        stdin_capture.display()
+    ));
+    home.install("boat", &json_driver(
+        r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"boat:plan:demo","label":"demo","driver":"boat","source":"boat limits","status":"signed-in","windows":[{"label":"Plan period","used_percent":25,"resets_at":"2030-02-01T00:00:00Z"}],"checked_at":"2030-01-10T12:00:00Z","left":{"amount":5400,"unit":"seconds"}}]}"#,
+    ));
+    let off_trap = home.root.join("cloudroom-ran");
+    home.install(
+        "cloudroom",
+        &format!(
+            "#!/bin/sh\nprintf 'ran\\n' > \"{}\"\nexit 99\n",
+            off_trap.display()
+        ),
+    );
+
+    let out = home.run(&["usage", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    check_usage_schema(&doc);
+    assert!(!off_trap.exists() && !home.root.join(".openwiz/usage").exists());
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&stdin_capture).unwrap()).unwrap(),
+        json!({"accounts": [{"label": "demo", "harness": "claude", "profile": {"variable": "CLAUDE_CONFIG_DIR", "folder": "~/.claude-demo"}}]})
+    );
+
+    let lanes = doc["lanes"].as_array().unwrap();
+    assert_eq!(lanes.len(), 3);
+    assert_eq!(
+        (&lanes[0]["lane"], &lanes[1]["lane"], &lanes[2]["lane"]),
+        (
+            &json!("boat:plan:demo"),
+            &json!("local:claude:demo"),
+            &json!("cloudroom:claude:off-acct")
+        )
+    );
+    assert_eq!(
+        (
+            &lanes[2]["status"],
+            &lanes[2]["reason"],
+            &lanes[2]["message"]
+        ),
+        (
+            &json!("unavailable"),
+            &json!("driver-off"),
+            &json!("driver off")
+        )
+    );
+
+    let text = home.run(&["usage"]);
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("demo · 0% of Session · resets 2030-01-10T15:00:00Z")
+            && stdout.contains("38.5% of Weekly · resets 2030-01-13T00:00:00Z"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "demo · 25% of Plan period · resets 2030-02-01T00:00:00Z · 5400 seconds left"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("off-acct · unavailable: driver off"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn usage_classifies_pace_at_contract_edges_and_amount_targets() {
+    let home = UsageHome::new();
+    home.write_settings(&settings_doc(
+        json!({"local": true, "boat": true}),
+        json!({"demo": {"harness": "claude", "host": "local", "reserved": false}}),
+        json!({
+            "local:claude:demo": {"amount": 60, "unit": "percent", "by": "2030-01-11T00:00:00Z"},
+            "boat:plan:demo": {"amount": 1000, "unit": "seconds", "by": "2030-01-11T00:00:00Z"}
+        }),
+        "2030-01-10T00:00:00Z",
+    ));
+    fs::create_dir_all(home.root.join(".openwiz/usage")).unwrap();
+    fs::write(home.root.join(".openwiz/usage/history.v1.jsonl"), concat!(
+        r#"{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":20,"resets_at":"2030-01-13T00:00:00Z"}],"checked_at":"2030-01-10T00:00:00Z"}"#, "\n",
+        r#"{"lane":"boat:plan:demo","label":"demo","driver":"boat","source":"boat limits","status":"signed-in","windows":[{"label":"Plan period","used_percent":25,"resets_at":"2030-02-01T00:00:00Z"}],"checked_at":"2030-01-10T00:00:00Z","left":{"amount":5400,"unit":"seconds"}}"#, "\n"
+    )).unwrap();
+
+    for (used, exp_pace, boat_left, exp_boat_pace) in [
+        (35.0, "on pace", 4900.0, Some("on pace")),
+        (45.0, "on pace", 4950.0, Some("on pace")),
+        (34.99, "behind", 4800.0, Some("ahead")),
+        (45.01, "ahead", 6000.0, None),
+    ] {
+        home.install("local", &json_driver(&format!(r#"{{"schema":"openwiz.usage.v1","lanes":[{{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{{"label":"Weekly","used_percent":{used},"resets_at":"2030-01-13T00:00:00Z"}}],"checked_at":"2030-01-10T12:00:00Z"}}]}}"#)));
+        home.install("boat", &json_driver(&format!(r#"{{"schema":"openwiz.usage.v1","lanes":[{{"lane":"boat:plan:demo","label":"demo","driver":"boat","source":"boat limits","status":"signed-in","windows":[{{"label":"Plan period","used_percent":35,"resets_at":"2030-02-01T00:00:00Z"}}],"checked_at":"2030-01-10T12:00:00Z","left":{{"amount":{boat_left},"unit":"seconds"}}}}]}}"#)));
+        let out = home.run(&["usage", "--json"]);
+        assert_eq!(out.status.code(), Some(0));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        check_usage_schema(&doc);
+        let lanes = doc["lanes"].as_array().unwrap();
+        let claude = lanes
+            .iter()
+            .find(|l| l["lane"] == "local:claude:demo")
+            .unwrap();
+        assert_eq!(
+            (&claude["pace"], &claude["margin"]),
+            (&json!(exp_pace), &json!(5.0))
+        );
+        let boat = lanes
+            .iter()
+            .find(|l| l["lane"] == "boat:plan:demo")
+            .unwrap();
+        assert_eq!(
+            (
+                boat["margin"].as_f64(),
+                boat.get("pace").and_then(Value::as_str)
+            ),
+            (Some(50.0), exp_boat_pace)
+        );
+    }
+
+    fs::remove_file(home.root.join(".openwiz/usage/history.v1.jsonl")).unwrap();
+    let doc: Value = serde_json::from_slice(&home.run(&["usage", "--json"]).stdout).unwrap();
+    check_usage_schema(&doc);
+    let claude = doc["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lane"] == "local:claude:demo")
+        .unwrap();
+    assert!(
+        claude.get("target").is_some()
+            && claude.get("margin").is_some()
+            && claude.get("pace").is_none()
+    );
+}
+
+#[test]
+fn usage_reports_unavailable_on_refusal_bad_json_spoof_no_usage_and_timeout() {
+    let home = UsageHome::new();
+    home.write_settings(&settings_doc(
+        json!({"local": true, "boat": true, "ssh": true, "hang": true}),
+        json!({"demo": {"harness": "claude", "host": "local", "reserved": false}}),
+        json!({}),
+        "2030-01-10T00:00:00Z",
+    ));
+    home.install("local", "#!/bin/sh\nprintf 'not-json\\n'\n");
+    home.install("boat", "#!/bin/sh\nprintf '{\"error\":\"unknown command\",\"next\":\"run one of: version, schema, start, wake, stop\"}\\n'\nexit 1\n");
+    home.install(
+        "ssh",
+        "#!/bin/sh\nprintf '{\"error\":\"refused\",\"next\":\"retry\"}\\n'\nexit 1\n",
+    );
+    let hang_finished = home.root.join("hang-finished");
+    home.install(
+        "hang",
+        &format!(
+            "#!/bin/sh\nexec sleep 30\nprintf 'done\\n' > \"{}\"\n",
+            hang_finished.display()
+        ),
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = openwiz_cli::usage::run_in(
+        &home.root,
+        Some(&home.adapters),
+        &["--json".to_owned()],
+        Duration::from_millis(150),
+        &FixedClock(1_894_276_800),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(
+        !hang_finished.exists(),
+        "hanging driver must be killed on timeout"
+    );
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    check_usage_schema(&doc);
+    let lanes = doc["lanes"].as_array().unwrap();
+    let find = |drv: &str| lanes.iter().find(|l| l["driver"] == drv).unwrap();
+    assert_eq!(
+        (&find("local")["reason"], &find("local")["message"]),
+        (&json!("probe-failed"), &json!("probe failed"))
+    );
+    assert_eq!(
+        (&find("boat")["reason"], &find("boat")["message"]),
+        (
+            &json!("no-usage-command"),
+            &json!("the driver has no usage command")
+        )
+    );
+    assert_eq!(
+        (&find("ssh")["reason"], &find("ssh")["message"]),
+        (&json!("probe-failed"), &json!("probe failed"))
+    );
+    assert_eq!(
+        (&find("hang")["reason"], &find("hang")["message"]),
+        (&json!("probe-failed"), &json!("probe failed"))
+    );
+
+    home.install("local", &json_driver(r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"boat:claude:demo","label":"demo","driver":"boat","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":0,"resets_at":null}],"checked_at":"2030-01-10T12:00:00Z"}]}"#));
+    out.clear();
+    let code = openwiz_cli::usage::run_in(
+        &home.root,
+        Some(&home.adapters),
+        &["--json".to_owned()],
+        Duration::from_millis(150),
+        &FixedClock(1_894_276_800),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0);
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    check_usage_schema(&doc);
+    assert_eq!(
+        doc["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["driver"] == "local")
+            .unwrap()["reason"],
+        "probe-failed"
+    );
+}
+
+#[test]
+fn usage_record_trims_14_days_preserves_on_failure_and_checks_cli_boundaries() {
+    let home = UsageHome::new();
+    let missing = home.run(&["usage", "--json"]);
+    assert_eq!(missing.status.code(), Some(3));
+    check_cli_error(
+        &serde_json::from_slice(&missing.stdout).unwrap(),
+        3,
+        "not_found",
+    );
+
+    for bad in [
+        &["usage", "--unknown", "--json"][..],
+        &["usage", "--json", "--json"][..],
+        &["usage", "--record", "--record", "--json"][..],
+        &["usage", "lane", "--json"][..],
+    ] {
+        let res = home.run(bad);
+        assert_eq!(res.status.code(), Some(2), "{bad:?}");
+        check_cli_error(&serde_json::from_slice(&res.stdout).unwrap(), 2, "usage");
+    }
+
+    home.write_settings(&settings_doc(
+        json!({"local": true}),
+        json!({"demo": {"harness": "claude", "host": "local", "reserved": false}}),
+        json!({}),
+        "2030-01-10T00:00:00Z",
+    ));
+    home.install("local", &json_driver(r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":40,"resets_at":"2030-01-31T00:00:00Z"}],"checked_at":"2030-01-24T00:00:00Z"}]}"#));
+
+    let hist_dir = home.root.join(".openwiz/usage");
+    let hist_file = hist_dir.join("history.v1.jsonl");
+    fs::create_dir_all(&hist_dir).unwrap();
+    let too_old = r#"{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":10,"resets_at":"2030-01-31T00:00:00Z"}],"checked_at":"2030-01-09T23:59:59Z"}"#;
+    let exact_edge = r#"{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":20,"resets_at":"2030-01-31T00:00:00Z"}],"checked_at":"2030-01-10T00:00:00Z"}"#;
+    let initial = format!("{too_old}\n{exact_edge}\n");
+    fs::write(&hist_file, &initial).unwrap();
+
+    assert_eq!(home.run(&["usage", "--json"]).status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&hist_file).unwrap(), initial);
+
+    fs::set_permissions(&hist_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let fail_rec = home.run(&["usage", "--record", "--json"]);
+    fs::set_permissions(&hist_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fail_rec.status.code(), Some(1));
+    check_cli_error(
+        &serde_json::from_slice(&fail_rec.stdout).unwrap(),
+        1,
+        "read_failed",
+    );
+    assert_eq!(fs::read_to_string(&hist_file).unwrap(), initial);
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let now_2030_01_24 = openwiz_core::usage::parse_utc("2030-01-24T00:00:00Z").unwrap();
+    let code = openwiz_cli::usage::run_in(
+        &home.root,
+        Some(&home.adapters),
+        &["--record".to_owned(), "--json".to_owned()],
+        Duration::from_secs(5),
+        &FixedClock(now_2030_01_24),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    check_usage_schema(&serde_json::from_slice(&out).unwrap());
+    let after = fs::read_to_string(&hist_file).unwrap();
+    assert_eq!(after.lines().count(), 2, "{after}");
+    assert!(
+        !after.contains("2030-01-09T23:59:59Z")
+            && after.contains("2030-01-10T00:00:00Z")
+            && after.contains("2030-01-24T00:00:00Z")
+    );
+
+    fs::write(&hist_file, "{bad json\n").unwrap();
+    let bad = home.run(&["usage", "--json"]);
+    assert_eq!(bad.status.code(), Some(1));
+    check_cli_error(
+        &serde_json::from_slice(&bad.stdout).unwrap(),
+        1,
+        "read_failed",
+    );
+    assert_eq!(fs::read_to_string(&hist_file).unwrap(), "{bad json\n");
+    fs::write(&hist_file, &after).unwrap();
+    assert_eq!(
+        home.run(&["usage", "--json", "--record"]).status.code(),
+        Some(0)
+    );
+}

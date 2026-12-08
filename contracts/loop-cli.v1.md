@@ -82,6 +82,54 @@ A refused form exits 2 and reads nothing. With `--json` it prints one
 (`loop.validate`, `loop.export`, `loop.plan` or `loop.apply`) and whose
 `error.kind` is `usage`.
 
+### T3 plan context (`--context`, pinned for #3505)
+
+**Implementation boundary.** Pinned ahead of LR2 (#3505, spec #3503); not
+shipped yet. Until #3505 enables `--runner t3` on `openwiz loop plan`,
+`openwiz loop plan` keeps its Cloudroom-only form above, `help --agent`
+omits `--runner` and `--context` from its catalogue (`contracts/cli.v1.md`),
+and nothing here changes Cloudroom behaviour.
+
+```text
+openwiz loop plan <path>... --runner t3 --context <file> [--json]
+```
+
+- **T3-only and required.** `--context <file>` is accepted only on
+  `openwiz loop plan --runner t3`, where it is required. Omitting
+  `--context` with `--runner t3`, passing `--context` on Cloudroom or any
+  other `loop` command, or combining `--runner t3` with Cloudroom-only
+  options (`--project`, `--adopt`) is a usage error (exit 2, reads
+  nothing).
+- **Parsing.** Follows the argument rules above: separate value token,
+  no `=value`, no empty, control-character or `-`-prefixed value, at most
+  once, and options and operands in any order before `--`.
+- **Local snapshot, fail closed.** `<file>` is one caller-supplied UTF-8
+  JSON file read locally by `openwiz`. Plan reads no default or
+  project-relative snapshot path, contacts neither T3 nor `room-cli`, and
+  writes nothing. An unreadable or malformed file fails closed with exit 1
+  (`openwiz.cli-error.v1`, `command: "loop.plan"`, `error.kind:
+  "read_failed"` with `--json`) and never falls back to an empty task
+  list.
+- **Snapshot shape.** One JSON object holding the T3 runner inputs that
+  WizLoops' `adapters/t3.v1.md` requires:
+  - `list` (required object): the project's `list_scheduled_tasks` JSON
+    (`{"tasks": [...]}`).
+  - `server` (optional object): server metadata with optional `timeZone`
+    (IANA time zone string, or `null` when unknown; when unknown, no cron
+    maps to a fixed time).
+  - `thread` (required object): the applying thread's `id`, `provider`,
+    `model`, and optional `reasoning`.
+  - `project_root` (required non-empty string): the project root directory
+    used to resolve each loop file's project-relative path.
+  - `state` (required non-empty string): the loop state folder relative to
+    the project root (`.openwiz/home` in a home, otherwise
+    `.openwiz/loops/t3`).
+  - `now` (optional RFC 3339 UTC timestamp string): overrides the local
+    UTC clock for deterministic fixture runs; when omitted, plan uses the
+    caller's current UTC time.
+  - Unknown top-level keys or invalid field types fail closed (exit 1,
+    `read_failed`).
+
 ## Results
 
 Without `--json`, output is for people and may change. With `--json`, every

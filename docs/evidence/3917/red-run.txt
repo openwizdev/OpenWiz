@@ -1,0 +1,77 @@
+FFFFFFFFF.
+======================================================================
+FAIL: test_a_bad_checksum_changes_nothing (__main__.HotComponents.test_a_bad_checksum_changes_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 137, in test_a_bad_checksum_changes_nothing
+    with self.assertRaises(install.Refused):
+AssertionError: Refused not raised
+
+======================================================================
+FAIL: test_a_component_changed_by_hand_is_skipped_and_reported (__main__.HotComponents.test_a_component_changed_by_hand_is_skipped_and_reported) (kind='skills')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 120, in test_a_component_changed_by_hand_is_skipped_and_reported
+    self.assertEqual(result.get('outcome'), 'skipped')
+AssertionError: None != 'skipped'
+
+======================================================================
+FAIL: test_a_component_changed_by_hand_is_skipped_and_reported (__main__.HotComponents.test_a_component_changed_by_hand_is_skipped_and_reported) (kind='driver')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 120, in test_a_component_changed_by_hand_is_skipped_and_reported
+    self.assertEqual(result.get('outcome'), 'skipped')
+AssertionError: None != 'skipped'
+
+======================================================================
+FAIL: test_a_component_changed_by_hand_is_skipped_and_reported (__main__.HotComponents.test_a_component_changed_by_hand_is_skipped_and_reported) (kind='market-item')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 120, in test_a_component_changed_by_hand_is_skipped_and_reported
+    self.assertEqual(result.get('outcome'), 'skipped')
+AssertionError: None != 'skipped'
+
+======================================================================
+FAIL: test_an_unrecorded_component_or_a_clashing_file_is_refused (__main__.HotComponents.test_an_unrecorded_component_or_a_clashing_file_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 154, in test_an_unrecorded_component_or_a_clashing_file_is_refused
+    with self.assertRaisesRegex(install.Refused, 'not recorded'):
+AssertionError: Refused not raised
+
+======================================================================
+FAIL: test_back_restores_last_good_and_an_unconfirmed_version_blocks_the_next_swap (__main__.HotComponents.test_back_restores_last_good_and_an_unconfirmed_version_blocks_the_next_swap)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 144, in test_back_restores_last_good_and_an_unconfirmed_version_blocks_the_next_swap
+    with self.assertRaisesRegex(install.Refused, 'health confirmation'):
+AssertionError: Refused not raised
+
+======================================================================
+FAIL: test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good (__main__.HotComponents.test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good) (kind='skills')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 94, in test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good
+    self.assertEqual(self.run_action('adopt', kind, '0.1.0').get('outcome'), 'adopted')
+AssertionError: None != 'adopted'
+
+======================================================================
+FAIL: test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good (__main__.HotComponents.test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good) (kind='driver')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 94, in test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good
+    self.assertEqual(self.run_action('adopt', kind, '0.1.0').get('outcome'), 'adopted')
+AssertionError: None != 'adopted'
+
+======================================================================
+FAIL: test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good (__main__.HotComponents.test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good) (kind='market-item')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/install/test_hot_components.py", line 94, in test_each_kind_swaps_with_one_rename_per_copy_and_records_last_good
+    self.assertEqual(self.run_action('adopt', kind, '0.1.0').get('outcome'), 'adopted')
+AssertionError: None != 'adopted'
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.137s
+
+FAILED (failures=9)

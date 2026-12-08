@@ -1,0 +1,112 @@
+{
+  "description": "Synthetic driver-suggestion decisions for #3489. Each case starts with no prior card. Its launches run in order against the same candidate facts. Market rank 1 is best. An owner action is text offered in a card.",
+  "candidates": [
+    {
+      "driver": "amber-sandbox", "roles": ["builder"], "proof": "verified", "market_rank": 5,
+      "installed_off": false, "reserved": false, "disabled_by_owner": false
+    },
+    {
+      "driver": "paper-sandbox", "roles": ["builder"], "proof": "unverified", "market_rank": 1,
+      "installed_off": false, "reserved": false, "disabled_by_owner": false
+    },
+    {
+      "driver": "cedar-sandbox", "roles": ["builder"], "proof": "verified", "market_rank": 3,
+      "installed_off": true, "reserved": true, "disabled_by_owner": false
+    },
+    {
+      "driver": "quartz-sandbox", "roles": ["builder"], "proof": "verified", "market_rank": 4,
+      "installed_off": false, "reserved": false, "disabled_by_owner": false
+    },
+    {
+      "driver": "reed-sandbox", "roles": ["builder"], "proof": "unverified", "market_rank": 9,
+      "installed_off": true, "reserved": false, "disabled_by_owner": false
+    },
+    {
+      "driver": "birch-sandbox", "roles": ["builder"], "proof": "verified", "market_rank": 2,
+      "installed_off": true, "reserved": false, "disabled_by_owner": true
+    },
+    {
+      "driver": "flint-sandbox", "roles": ["builder"], "proof": "verified", "market_rank": 6,
+      "installed_off": false, "reserved": false, "disabled_by_owner": false
+    },
+    {
+      "driver": "linen-sandbox", "roles": ["reviewer"], "proof": "unverified", "market_rank": 7,
+      "installed_off": false, "reserved": false, "disabled_by_owner": false
+    }
+  ],
+  "cases": [
+    {
+      "id": "home-capacity",
+      "role": "builder",
+      "launches": [
+        {
+          "id": "full",
+          "facts": {"home_full": true, "eligible_overflow": false, "primary_at_limit": false, "fallbacks_at_limit": []},
+          "expected_effects": {
+            "cards": [{
+              "kind": "driver-suggestion", "delivery": "scroll-only", "cause": "home-full", "role": "builder",
+              "drivers": [
+                {"driver": "reed-sandbox", "proof": "unverified", "owner_action": "turn-on"},
+                {"driver": "quartz-sandbox", "proof": "verified", "owner_action": "install"},
+                {"driver": "amber-sandbox", "proof": "verified", "owner_action": "install"}
+              ]
+            }],
+            "pings": 0, "installs": 0, "settings_changes": 0
+          }
+        },
+        {
+          "id": "same-cause",
+          "facts": {"home_full": true, "eligible_overflow": false, "primary_at_limit": false, "fallbacks_at_limit": []},
+          "expected_effects": {"cards": [], "pings": 0, "installs": 0, "settings_changes": 0}
+        },
+        {
+          "id": "overflow-clears-cause",
+          "facts": {"home_full": true, "eligible_overflow": true, "primary_at_limit": false, "fallbacks_at_limit": []},
+          "expected_effects": {"cards": [], "pings": 0, "installs": 0, "settings_changes": 0}
+        },
+        {
+          "id": "full-again",
+          "facts": {"home_full": true, "eligible_overflow": false, "primary_at_limit": false, "fallbacks_at_limit": []},
+          "expected_effects": {
+            "cards": [{
+              "kind": "driver-suggestion", "delivery": "scroll-only", "cause": "home-full", "role": "builder",
+              "drivers": [
+                {"driver": "reed-sandbox", "proof": "unverified", "owner_action": "turn-on"},
+                {"driver": "quartz-sandbox", "proof": "verified", "owner_action": "install"},
+                {"driver": "amber-sandbox", "proof": "verified", "owner_action": "install"}
+              ]
+            }],
+            "pings": 0, "installs": 0, "settings_changes": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "reviewer-quota",
+      "role": "reviewer",
+      "launches": [
+        {
+          "id": "partial",
+          "facts": {"home_full": false, "eligible_overflow": false, "primary_at_limit": true, "fallbacks_at_limit": [true, false]},
+          "expected_effects": {"cards": [], "pings": 0, "installs": 0, "settings_changes": 0}
+        },
+        {
+          "id": "exhausted",
+          "facts": {"home_full": false, "eligible_overflow": false, "primary_at_limit": true, "fallbacks_at_limit": [true, true]},
+          "expected_effects": {
+            "cards": [{
+              "kind": "driver-suggestion", "delivery": "scroll-only", "cause": "fallback-exhausted", "role": "reviewer",
+              "drivers": [{"driver": "linen-sandbox", "proof": "unverified", "owner_action": "install"}]
+            }],
+            "pings": 0, "installs": 0, "settings_changes": 0
+          }
+        }
+      ]
+    }
+  ],
+  "failure_controls": {
+    "missing-reset": ["home-capacity/full-again"],
+    "cap-before-eligibility": ["home-capacity/full", "home-capacity/full-again", "reviewer-quota/exhausted"],
+    "ping": ["home-capacity/full", "home-capacity/full-again", "reviewer-quota/exhausted"]
+  }
+}

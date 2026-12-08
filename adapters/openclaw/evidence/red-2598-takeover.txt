@@ -1,0 +1,7 @@
+$ python3 -I adapters/openclaw/test_driver.py OpenClaw.test_kit_passes_all_five OpenClaw.test_an_unacknowledged_effort_is_closed_and_a_retry_preserves_existing_work
+FAIL: test_kit_passes_all_five (__main__.OpenClaw.test_kit_passes_all_five)
+AssertionError: Tuples differ: (0, [[109 chars]ote 1; effort: medium reached a process the ru[177 chars]er']) != (0, [[109 chars]ote 1', 'pass wake: the run edited builder sta[127 chars]er'])
+FAIL: test_an_unacknowledged_effort_is_closed_and_a_retry_preserves_existing_work (__main__.OpenClaw.test_an_unacknowledged_effort_is_closed_and_a_retry_preserves_existing_work)
+AssertionError: Tuples differ: (True, {'effort': 'medium'}, [], None) != (False, {'effort': 'medium'}, [], None)
+FAILED (failures=2)
+Exit 1. The current kit reports effort in its start line. A failed acknowledgement leaves the new session open.

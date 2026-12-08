@@ -1,0 +1,41 @@
+Red run (#3376, review R1 and R2 at 68dea0aa), before the schema fix.
+Command: python3 -I contracts/fixtures/settings/test_fixtures.py (exit 1)
+
+FAIL: test_a_path_never_leaves_its_root [~/..]
+FAIL: test_a_path_never_leaves_its_root [~/.]
+FAIL: test_a_path_never_leaves_its_root [~/../../syn-outside]
+FAIL: test_a_path_never_leaves_its_root [~/./syn]
+FAIL: test_a_path_never_leaves_its_root [~/syn/../../syn]
+FAIL: test_a_path_never_leaves_its_root [..]
+FAIL: test_a_path_never_leaves_its_root [.]
+FAIL: test_a_path_never_leaves_its_root [../../syn/private-key.pem]
+FAIL: test_a_path_never_leaves_its_root [./syn]
+FAIL: test_a_path_never_leaves_its_root [service/../../syn]
+FAIL: test_a_path_never_leaves_its_root [service/.]
+FAIL: test_a_path_never_leaves_its_root [/syn/private-key.pem]
+FAIL: test_a_path_never_leaves_its_root [/]
+FAIL: test_every_invalid_fixture_is_refused_for_its_rule [folder-outside-home.json]
+FAIL: test_every_invalid_fixture_is_refused_for_its_rule [entry-outside-store.json]
+FAIL: test_every_invalid_fixture_is_refused_for_its_rule [entry-absolute.json]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [project]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [model]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [effort]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [variable]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [folder]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [entry]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [driver]
+FAIL: test_long_names_with_a_dash_or_underscore_are_not_key_shaped [budget]
+Ran 12 tests in 0.067s
+FAILED (failures=24)
+
+R1 (valid names refused as key-shaped):
+AssertionError: Lists differ: ['$.hosts.projects.syn-owner/customer-onbo[77 chars]orm'] != []
+AssertionError: Lists differ: ['$.roles.builder: matches 0 of oneOf', "$.roles.builder: not 'not set'"] != []
+AssertionError: Lists differ: ['$.roles.builder: matches 0 of oneOf', '$[42 chars]orm'] != []
+AssertionError: Lists differ: ['$.accounts.work.profile.variable: matches a refused form'] != []
+AssertionError: Lists differ: ['$.accounts.work.profile.folder: matches a refused form'] != []
+AssertionError: Lists differ: ['$.keys.github-app.entry: matches a refused form'] != []
+AssertionError: Lists differ: ['$.drivers.syn-enterprise-cloud-sandbox-h[52 chars]orm'] != []
+AssertionError: Lists differ: ['$.budgets.local:claude-enterprise-subscr[64 chars]orm'] != []
+R2 (paths outside their root accepted):
+AssertionError: False is not true : [] (x16)

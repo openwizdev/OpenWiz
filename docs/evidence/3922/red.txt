@@ -1,0 +1,5 @@
+$ python3 -I contracts/fixtures/settings/test_fixtures.py -k every_valid_fixture
+FAIL: test_every_valid_fixture_is_accepted (__main__.Settings.test_every_valid_fixture_is_accepted) [auto-patches.json]
+AssertionError: Lists differ: ["$.updates: not 'ask'"] != []
+FAILED (failures=1)
+exit 1

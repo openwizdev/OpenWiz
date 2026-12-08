@@ -1,0 +1,6 @@
+# Green: the same command at the green commit
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.107s
+
+OK

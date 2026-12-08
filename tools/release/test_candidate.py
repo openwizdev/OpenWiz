@@ -1159,8 +1159,11 @@ class Candidate(World):
         self.assertEqual(self.receipt('products', 'ci'), (0, {'status': 'recorded', 'gate': 'products'}))
         self.assertEqual(self.writes(), [])
 
+    def packaged(self, path):
+        return rl4.PACKAGED.get(path, 'runtime/' + path)
+
     def swap_packaged(self, products, identity, runtime, selection, first, second):
-        names = ('runtime/' + first, 'runtime/' + second)
+        names = (self.packaged(first), self.packaged(second))
         data = [(products / name).read_bytes() for name in names]
         for name, bytes_ in zip(names, reversed(data)):
             (products / name).write_bytes(bytes_)
@@ -1210,6 +1213,17 @@ class Candidate(World):
     def test_r1_a_locked_contract_packaged_at_another_contracts_path_is_refused(self):
         self.lock_mode()
         self.swapped = ('contracts/alpha.v1.md', 'contracts/beta.v1.md')
+        self.smoke_kit()
+        self.artifacts()
+        self.made = self.body()
+        self.assertEqual(self.prepare()[0], 0)
+        self.decisions()
+        self.checks()
+        self.blocked(self.receipt('products', 'ci'), 'products_unverified')
+        self.assertEqual(self.writes(), [])
+
+    def test_a_swapped_openwiz_runtime_pair_is_refused(self):
+        self.swapped = ('tools/install/install.py', 'tools/install/pull.py')
         self.smoke_kit()
         self.artifacts()
         self.made = self.body()
@@ -1517,9 +1531,50 @@ class Candidate(World):
         self.assertEqual(self.record()['publication']['status'], 'complete')
         self.assertEqual(self.git(self.remote, 'tag', '-l', '--format=%(contents:subject)', 'v0.1.0'), 'OpenWiz 0.1.0')
 
+    def patch_grant(self, **binding):
+        record = self.record()
+        body = {'version': record['candidate']['release_version'], 'run': record['candidate_sha256'],
+                'head': record['candidate']['source']['commit'], 'heads': [{'pr': 17, 'head': 'c' * 40}],
+                'merge': True, 'tag': True, 'ci': True, 'approval': True, 'clean_machine': True, 'changelog': True}
+        body.update(binding)
+        pointer = self.comment(9360, f"Private record: Jake, 2026-01-05\nRelease patch grant: {canonical(body)}\n",
+                               self.now)
+        path = self.root / 'grant.json'
+        path.write_text(json.dumps(dict(body, pointer=pointer)))
+        return path
+
+    def test_patch_publication_refuses_an_unreadable_grant_before_writing(self):
+        self.ready_public('0.1.1')
+        self.blocked(self.publish(FAIL_ACTION='tag'), 'patch_grant_missing')
+        saved = (self.state / 'record.json').read_bytes()
+        args = ('--state', self.state, '--repo', self.repo,
+                '--artifacts', self.root / 'artifacts', '--literals', self.literals)
+        for wrong in ({'head': 'd' * 40}, {'run': 'e' * 64}):
+            with self.subTest(wrong=wrong):
+                self.blocked(self.cli('publish', *args, '--grant', self.patch_grant(**wrong)),
+                             'patch_grant_invalid')
+                self.assertEqual((self.state / 'record.json').read_bytes(), saved)
+        grant = self.patch_grant()
+        route = f'repos/{PRIVATE}/issues/comments/9360'
+        decision = self.world.pop(route)
+        self.world_path.write_text(json.dumps(self.world))
+        self.blocked(self.cli('publish', *args, '--grant', grant),
+                     'patch_grant_invalid')
+        self.world[route] = decision
+        self.world_path.write_text(json.dumps(self.world))
+        self.assertEqual((self.state / 'record.json').read_bytes(), saved)
+        self.assertFalse((self.state / 'attempt.json').exists())
+        self.assertEqual(self.writes(), [])
+        code, out = self.cli('evaluate', *args, '--grant', grant)
+        self.assertEqual((code, out['status']), (0, 'ready'), out)
+        self.assertEqual(self.record()['candidate'], json.loads(saved)['candidate'])
+        self.assertEqual(self.writes(), [])
+
     def test_2278_publishing_0_1_1_creates_and_reads_back_openwiz_0_1_1(self):
         self.ready_public('0.1.1')
-        code, out = self.publish()
+        grant = self.patch_grant()
+        code, out = self.cli('publish', '--state', self.state, '--repo', self.repo,
+                             '--artifacts', self.root / 'artifacts', '--literals', self.literals, '--grant', grant)
         self.assertEqual((code, out['status']), (0, 'published'), out)
         created = next(c['args'] for c in self.calls() if c['action'] == 'release')
         self.assertEqual(created[created.index('--title') + 1], 'OpenWiz 0.1.1')
@@ -2363,9 +2418,14 @@ class Notes(World):
 
 def kept_history(current, raw):
     cut = raw.index(b'\n\n', raw.index(b'All OpenWiz versions')) + 2
-    if not (current.startswith(raw[:cut]) and current.endswith(raw[cut:])):
+    preambles = (
+        raw[:cut],
+        raw[:cut].replace(b'/blob/main/RELEASING.md)', b'/blob/main/tools/release/public/RELEASING.md)'),
+    )
+    preamble = next((p for p in preambles if current.startswith(p)), None)
+    if preamble is None or not current.endswith(raw[cut:]):
         raise AssertionError('the approved changelog bytes moved')
-    inserted = current[cut:len(current) - len(raw) + cut].decode('utf-8')
+    inserted = current[len(preamble):len(current) - len(raw) + cut].decode('utf-8')
     if not inserted:
         return []
     if not (inserted.startswith('## ') and inserted.endswith('\n\n')):
@@ -2385,12 +2445,20 @@ def kept_history(current, raw):
     order = found + kept[:1]
     if not all(x > y for x, y in zip(order, order[1:])):
         raise AssertionError('inserted changelog versions are not newest first and newer than the kept history')
+    groups = []
     for k, start in enumerate(starts):
         end = starts[k + 1] - 1 if k + 1 < len(starts) else len(lines)
-        older = ['v%d.%d.%d' % v for v in found[k + 1:] + kept]
+        sec = lines[start:end]
+        if groups and sec[-1].endswith(f'/releases/tag/v{".".join(map(str, found[groups[-1][0]]))})'):
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    for group in groups:
+        g_start, g_end = starts[group[0]], (starts[group[-1] + 1] - 1 if group[-1] + 1 < len(starts) else len(lines))
+        older = ['v%d.%d.%d' % v for v in found[group[-1] + 1:] + kept]
         try:
-            rl6_entry.curated(raw[:cut].decode('utf-8') + '\n'.join(lines[start:end]) + '\n',
-                              ['%d.%d.%d' % found[k]], older)
+            rl6_entry.curated(preamble.decode('utf-8') + '\n'.join(lines[g_start:g_end]) + '\n',
+                              ['%d.%d.%d' % found[i] for i in group], older)
         except rl6_entry.Refused as error:
             raise AssertionError(f'inserted changelog text: {error}') from None
     return found

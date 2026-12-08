@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "plain-engineer",
+  "light": {"background": "#F5F6F7", "surface": "#FFFFFF", "text": "#1B1F24", "muted": "#545C66", "accent": "#35506B", "border": "#C5CAD1"},
+  "dark": {"background": "#16181B", "surface": "#22262B", "text": "#ECEEF1", "muted": "#AEB5BE", "accent": "#A9C3DE", "border": "#4A515A"},
+  "sounds": {
+    "needs_you": {"waveform": "sine", "frequency_hz": 262, "duration_ms": 90, "gain": 0.04},
+    "status": {"waveform": "sine", "frequency_hz": 220, "duration_ms": 50, "gain": 0.02}
+  },
+  "room": {"palette": ["#22262B", "#A9C3DE", "#C5CAD1"], "lighting": "Even daylight on a bare grey desk.", "mood": ["plain", "steady"]}
+}
