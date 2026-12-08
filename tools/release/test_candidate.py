@@ -2824,5 +2824,96 @@ class EarlyPublish(World):
         self.assertEqual([c for c in self.calls() if c['action'] == 'release'], [])
 
 
+class StagingAndReadCache(World):
+    def test_5388_real_install_keeps_fsync_and_refuses_non_durable(self):
+        import install as installer
+        folder = self.artifacts()
+        manifest = folder / f'openwiz-{VERSION}-{LINUX}.manifest.json'
+        archive = folder / f'openwiz-{VERSION}-{LINUX}.tar.gz'
+        checksum = sha(manifest.read_bytes())
+
+        with self.assertRaises(installer.Refused):
+            installer.install(manifest, archive, checksum, self.root / 'bad-root', LINUX,
+                              stage_only=False, durable=False)
+
+        fsyncs = []
+        real_fsync = installer.os.fsync
+
+        def spy_fsync(fd):
+            fsyncs.append(fd)
+            return real_fsync(fd)
+
+        installer.os.fsync = spy_fsync
+        try:
+            installer.install(manifest, archive, checksum, self.root / 'durable-root', LINUX, stage_only=False)
+            durable_count = len(fsyncs)
+            fsyncs.clear()
+            installer.install(manifest, archive, checksum, self.root / 'ephemeral-root', LINUX,
+                              stage_only=True, durable=False)
+            ephemeral_count = len(fsyncs)
+        finally:
+            installer.os.fsync = real_fsync
+
+        self.assertGreater(durable_count, 0, 'real install must keep full fsync durability')
+        self.assertEqual(ephemeral_count, 0, 'ephemeral stage_only=True, durable=False must skip fsync')
+
+    def test_5388_evaluate_stages_each_target_once_and_catches_tampered_archive(self):
+        self.ready()
+        import candidate
+        import install as installer
+
+        seen = []
+        real_install = installer.install
+
+        def spy_install(*args, **kwargs):
+            seen.append((args[4], kwargs.get('stage_only'), kwargs.get('durable')))
+            return real_install(*args, **kwargs)
+
+        old_env = os.environ.copy()
+        os.environ.update(self.env)
+        installer.install = spy_install
+        old_anchor, old_now, old_today = candidate.ANCHOR, candidate.now, candidate.today
+        candidate.ANCHOR = self.anchor
+        candidate.now = lambda: self.now
+        candidate.today = lambda: '2026-11-20'
+        try:
+            ns = types.SimpleNamespace(repo=str(self.repo), state=str(self.state),
+                                       artifacts=str(self.root / 'artifacts'), literals=str(self.literals),
+                                       grant=None, early_repo=None, rc=1)
+            out = candidate.evaluate(ns)
+        finally:
+            candidate.ANCHOR, candidate.now, candidate.today = old_anchor, old_now, old_today
+            installer.install = real_install
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        self.assertEqual(out['status'], 'ready')
+        self.assertEqual(len(seen), len(TARGETS), f'expected 1 stage per target, got {len(seen)}: {seen}')
+        self.assertTrue(all(stage_only is True and durable is False for _, stage_only, durable in seen), seen)
+
+        target_archive = self.root / 'artifacts' / f'openwiz-{VERSION}-{LINUX}.tar.gz'
+        target_archive.write_bytes(target_archive.read_bytes() + b'x')
+        code, blocked = self.evaluate()
+        self.assertEqual(code, 1)
+        self.assertTrue({'artifact_changed', 'privacy_unverified'} & set(blocked['reasons']), blocked)
+
+    def test_5388_evaluate_deduplicates_readonly_gh_api_calls_without_caching_writes(self):
+        self.ready()
+        calls_path = self.root / 'calls.jsonl'
+        calls_path.unlink(missing_ok=True)
+        code, ev = self.evaluate()
+        self.assertEqual((code, ev['status']), (0, 'ready'), ev)
+        reads = [tuple(c['args']) for c in self.calls() if c['tool'] == 'gh' and c['action'] == 'gh-read']
+        self.assertEqual(len(reads), len(set(reads)), f'duplicate read-only gh calls in evaluate: {reads}')
+
+        calls_path.unlink(missing_ok=True)
+        code, pub = self.publish()
+        self.assertEqual((code, pub['status']), (0, 'published'), pub)
+        gh_calls = [c for c in self.calls() if c['tool'] == 'gh']
+        create_idx = next(i for i, c in enumerate(gh_calls) if c['action'] == 'release')
+        post_write_reads = [c['args'] for c in gh_calls[create_idx + 1:] if c['action'] == 'gh-read']
+        self.assertTrue(any('releases/tags/' in a for args in post_write_reads for a in args), post_write_reads)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
