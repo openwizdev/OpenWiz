@@ -31,7 +31,7 @@ wrong and must be fixed.
       "repositories": "public",
       "fallback": "ubuntu-24.04",
       "visibility": "all",
-      "runs_on": "${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}"
+      "runs_on": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}"
     },
     "OPENWIZ_PRIVATE_RUNS_ON": {
       "repositories": "private",
@@ -118,12 +118,17 @@ Each Linux job's `runs-on` is exactly one of these lines, with the fallback
 written in the workflow, so a missing or empty variable still gives a runner:
 
 ```yaml
-runs-on: ${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
+runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
 runs-on: ${{ vars.OPENWIZ_PRIVATE_RUNS_ON || 'jog-4vcpu' }}
 ```
 
 A public repository's Linux job uses the first and a private repository's the
-second. No Linux job hard-codes a runner label or reads another variable.
+second. The first is fork-guarded: a pull request from a fork runs on
+`ubuntu-24.04` before `OPENWIZ_RUNS_ON` is read, in either state, so a fork's
+code never chooses or reaches a Jog runner. It is the one public routing
+expression F2 of the [open development contract](open-development.v1.md)
+accepts; the bare `${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}` is refused
+there and by the workflow lint. No Linux job hard-codes a runner label or reads another variable.
 `jog-4vcpu` is the Jog label. Changing it is a new version of this contract.
 
 **macOS and Windows jobs keep their GitHub-hosted runners**, written in the

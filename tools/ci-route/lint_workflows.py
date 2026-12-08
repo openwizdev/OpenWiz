@@ -10,7 +10,9 @@ PARSER = Path(__file__).resolve().parents[1] / 'privacy-check' / 'workflow.py'
 parse_workflow = runpy.run_path(str(PARSER))['parse']
 
 ROUTED = {
-    "${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}",
+    "${{ github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name != github.repository "
+    "&& 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}",
     "${{ vars.OPENWIZ_PRIVATE_RUNS_ON || 'jog-4vcpu' }}",
 }
 HOSTED = re.compile(

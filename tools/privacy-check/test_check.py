@@ -402,7 +402,7 @@ class Check(unittest.TestCase):
         runner = ("${{ github.event_name == 'pull_request' && "
                   "github.event.pull_request.head.repo.full_name != github.repository "
                   "&& 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}")
-        for written in (runner, '"' + runner + '"', '[' + runner.replace("'", "''").join("''") + ']'):
+        for written in (runner, '"' + runner + '"', "'" + runner.replace("'", "''") + "'"):
             with self.subTest(written=written):
                 self.workflow('jobs:\n  test:\n    runs-on: ' + written + '\n')
         self.workflow('jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n'
@@ -431,10 +431,12 @@ class Check(unittest.TestCase):
             runner + " ${{ vars.OTHER }}",
             runner.replace("${{ ", "${{ true && "),
             runner.replace("${{", "${{ 'self-hosted' }}${{"),
+            '[' + runner.replace("'", "''").join("''") + ']',
+            runner.replace('${{ ', '${{').replace(' }}', '}}'),
         ]
         for label in ('self-hosted', 'jog-4vcpu', 'ubuntu-latest', 'unknown'):
             mutants.append(runner[:-len("'ubuntu-24.04' }}")] + "'" + label + "' }}")
-        self.assertEqual(len(set(mutants)), 26)
+        self.assertEqual(len(set(mutants)), 28)
         for mutant in mutants:
             with self.subTest(mutant=mutant):
                 self.assertNotEqual(mutant, runner)

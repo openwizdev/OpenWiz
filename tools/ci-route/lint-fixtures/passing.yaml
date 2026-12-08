@@ -2,7 +2,7 @@ name: Compliant runners
 on: [push, workflow_call]
 jobs:
   public-linux:
-    runs-on: ${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
     steps:
       - run: |
           echo 'runs-on: ubuntu-24.04'
@@ -25,5 +25,5 @@ jobs:
         include:
           - runner: macos-15
             target: darwin
-          - runner: ${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
+          - runner: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
             target: linux

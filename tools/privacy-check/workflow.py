@@ -164,6 +164,11 @@ def parse(source):
 
 
 HOSTED = {'ubuntu-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm', 'ubuntu-slim', 'macos-15', 'macos-15-intel'}
+PUBLIC_ROUTE = (
+    "${{ github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name != github.repository "
+    "&& 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}"
+)
 
 
 def allowed_runner(value, job):
@@ -171,7 +176,7 @@ def allowed_runner(value, job):
         return len(value) == 1 and isinstance(value[0], str) and value[0] in HOSTED
     if not isinstance(value, str):
         return False
-    if value in HOSTED:
+    if value in HOSTED or value == PUBLIC_ROUTE:
         return True
     fallback = re.fullmatch(r"\$\{\{\s*vars\.(CI_RUNS_ON|CI_RUST_RUNS_ON)\s*\|\|\s*'([^']+)'\s*\}\}", value)
     if fallback:
@@ -206,7 +211,7 @@ def allowed_runner(value, job):
             values.append(row[key])
         elif not matrix.get(key):
             return False
-    return bool(values) and all(isinstance(x, str) and x in HOSTED for x in values)
+    return bool(values) and all(isinstance(x, str) and (x in HOSTED or x == PUBLIC_ROUTE) for x in values)
 
 
 def refused_jobs(source):

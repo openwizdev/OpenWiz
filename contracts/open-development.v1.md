@@ -435,27 +435,35 @@ docs/grills/2030-01-02-synthetic.md
 **F2, workflow jobs that can select a self-hosted runner.** In every `.github/workflows/*.yml` and `*.yaml`, each job's `runs-on` must be one of:
 
 - a GitHub-hosted label from this list, written as a string or as a one-item list: `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-slim`, `macos-15`, `macos-15-intel`;
-- `${{ matrix.<key> }}`, when every value `<key>` takes in that job's matrix is a literal on the list (no expression in the matrix);
+- `${{ matrix.<key> }}`, when every value `<key>` takes in that job's matrix is a literal on the list (no expression in the matrix but the public routing expression below);
 - `${{ vars.<NAME> || '<label>' }}`, when `<NAME>` is `CI_RUNS_ON` or `CI_RUST_RUNS_ON` and `<label>` is on the list. This legacy variable exception requires these runner variables to stay unset on the public repository, read back by O12 and the live check.
+- The following public routing expression, exactly as written, as a string or as a value `<key>` takes in the job's matrix. It is the public expression of the [CI routing contract](ci-routing.v1.md). The fork arm is first: a pull request from a fork runs on the literal `ubuntu-24.04` before `vars.OPENWIZ_RUNS_ON` is read, so only runs the repository itself starts (a push, a schedule, a pull request from its own branch) can take the variable's runner, and an unset or empty variable gives `ubuntu-24.04`. The unguarded `${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}` is refused, as is any other spacing, order, variable, fallback or added arm.
+
+```text
+${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
+```
+
 - The following repository-guarded expression, with exactly one of the three private routes below in `<private-route>`. The fork arm is first and both hosted arms are the literal `ubuntu-24.04`. Only the permanent private repository can consult the private route; on every public copy, the result is hosted regardless of variable values. Parentheses and guard order are required. This proves the carried workflow bytes directly; the importer never rewrites them.
 
 ```text
 ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || github.repository == 'jparker2006/ClosedWiz' && (<private-route> || 'namespace-profile-closedwiz-rust') || 'ubuntu-24.04' }}
 ```
 
-The three private routes are exactly `vars.CI_RUST_RUNS_ON`, `vars.CI_WEB_RUNS_ON`, and `vars.CI_SMALL_RUNS_ON || vars.CI_WEB_RUNS_ON`. Private CI6 precedence, defaults and limits are unchanged. The private fallback is never an accepted standalone public runner label. F2 accepts no other composite runner expression.
+The three private routes are exactly `vars.CI_RUST_RUNS_ON`, `vars.CI_WEB_RUNS_ON`, and `vars.CI_SMALL_RUNS_ON || vars.CI_WEB_RUNS_ON`. Private CI6 precedence, defaults and limits are unchanged. The private fallback is never an accepted standalone public runner label. F2 accepts no composite runner expression but these two.
 
-**Variable read-back:** O12 and the live check require `CI_RUNS_ON`, `CI_RUST_RUNS_ON`, `CI_WEB_RUNS_ON` and `CI_SMALL_RUNS_ON` to be unset in both repository variables and organization variables available to the public repository. Any one set refuses O12's read and blocks apply before writes. The repository guard also keeps public jobs hosted even if one is accidentally set; settings refusal remains required. This preparation changes no live setting or execution authority.
+**Variable read-back:** O12 and the live check require `CI_RUNS_ON`, `CI_RUST_RUNS_ON`, `CI_WEB_RUNS_ON` and `CI_SMALL_RUNS_ON` to be unset in both repository variables and organization variables available to the public repository. Any one set refuses O12's read and blocks apply before writes. The repository guard also keeps public jobs hosted even if one is accidentally set; settings refusal remains required. `OPENWIZ_RUNS_ON` is not one of these: the CI routing contract sets it for the organization, and the fork arm of the public routing expression, not an unset variable, keeps a fork's pull request hosted. This preparation changes no live setting or execution authority.
 
 Anything else is refused: the `self-hosted` label, any label not on the list, a `group:` or `labels:` mapping, any other expression, and a job that calls a reusable workflow from another repository (its runner can't be checked here; a local one is checked as its own file). Adding a label to the list is a change to this contract.
 
 ```good
     runs-on: ${{ vars.CI_RUNS_ON || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
 ```
 
 ```bad
     runs-on: [self-hosted, Linux, X64]
     runs-on: ${{ vars.CI_RUST_RUNS_ON || 'planted-runner-profile' }}
+    runs-on: ${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
 ```
 
 ### Commit rules
