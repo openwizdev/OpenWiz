@@ -126,6 +126,7 @@ LAUNCH = ('import os, sys; sys.path.insert(0, sys.argv.pop(1)); import candidate
           'i = os.environ.get("WIZSKILLS_INSTALL"); import product_identity, pathlib; '
           'i and setattr(product_identity, "install_locked", lambda root, source, scratch: pathlib.Path(i)); '
           'f = os.environ.get("FETCH"); f and exec(f, vars(candidate)); '
+          'ff = os.environ.get("FAST_FAKES"); ff and exec(ff, {}); '
           'h = os.environ.get("HOLD"); h and exec(h, vars(candidate)); '
           'sys.exit(candidate.main(sys.argv[1:]))')
 
@@ -273,6 +274,139 @@ if path.endswith("/zip"):
 print(json.dumps(value))
 '''
 
+FAKE_GIT_SHA = sha(FAKE_GIT.encode())
+FAKE_GH_SHA = sha(FAKE_GH.encode())
+
+FAST_FAKES = r'''
+import base64, hashlib, json, os, pathlib, shutil, subprocess
+
+_REAL_RUN = subprocess.run
+_REAL_GIT = @REAL@
+_PUBLIC_URL = @URL@
+_BIN = pathlib.Path(os.environ["FAKE_BIN"])
+_USE_GIT = hashlib.sha256((_BIN / "git").read_bytes()).hexdigest() == @GIT_SHA@
+_USE_GH = hashlib.sha256((_BIN / "gh").read_bytes()).hexdigest() == @GH_SHA@
+_VERBS = ("push", "tag", "clone", "fetch", "ls-remote")
+
+
+def _finish(cmd, rc, out_bytes, err_bytes, kwargs):
+    text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding") or kwargs.get("errors"))
+    enc = kwargs.get("encoding") or "utf-8"
+    errs = kwargs.get("errors") or "strict"
+    out = out_bytes.decode(enc, errs) if text_mode else out_bytes
+    err = err_bytes.decode(enc, errs) if text_mode else err_bytes
+    cap = bool(kwargs.get("capture_output"))
+    res_out = out if (cap or kwargs.get("stdout") == subprocess.PIPE) else None
+    res_err = err if (cap or kwargs.get("stderr") == subprocess.PIPE) else None
+    if kwargs.get("check") and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output=res_out, stderr=res_err)
+    return subprocess.CompletedProcess(cmd, rc, res_out, res_err)
+
+
+def _inproc_gh(cmd, eff_env, kwargs):
+    args = [str(a) for a in cmd[1:]]
+    with open(eff_env["CALLS"], "a") as log:
+        action = "release" if args[:2] == ["release", "create"] else "gh-read"
+        log.write(json.dumps({"tool": "gh", "action": action, "args": args}) + "\n")
+    world = json.loads(pathlib.Path(eff_env["GH_WORLD"]).read_text())
+    store = pathlib.Path(eff_env["RELEASES"])
+    plant = eff_env.get("PLANT", "")
+    if args[:2] == ["release", "create"]:
+        if eff_env.get("FAIL_ACTION") == "release":
+            return _finish(cmd, 42, b"", b"", kwargs)
+        tag = args[2]
+        repo = args[args.index("--repo") + 1]
+        files = [a for a in args[3:] if a.startswith("/") and not a.endswith("notes.md")]
+        notes = pathlib.Path(args[args.index("--notes-file") + 1]).read_text()
+        folder = (store / tag) if repo == "openwizdev/OpenWiz" else (store / "__repo__" / repo / tag)
+        if folder.exists():
+            return _finish(cmd, 43, b"", b"", kwargs)
+        (folder / "assets").mkdir(parents=True)
+        for f in files:
+            shutil.copy(f, folder / "assets" / pathlib.Path(f).name)
+        (folder / "meta.json").write_text(json.dumps({"tag": tag, "title": args[args.index("--title") + 1],
+                                                      "notes": notes, "prerelease": "--prerelease" in args,
+                                                      "latest": "--latest=false" not in args}))
+        return _finish(cmd, 42 if eff_env.get("FAIL_ACTION") == "release-response" else 0, b"", b"", kwargs)
+    if args[:2] == ["release", "download"]:
+        repo = args[args.index("--repo") + 1]
+        base = store if repo == "openwizdev/OpenWiz" else (store / "__repo__" / repo)
+        folder = base / args[2] / "assets"
+        out_dir = pathlib.Path(args[args.index("--dir") + 1])
+        for f in sorted(folder.iterdir()):
+            data = f.read_bytes()
+            if plant == "asset" and f.name.endswith(".tar.gz") and "linux" in f.name:
+                data += b"synthetic changed download"
+            (out_dir / f.name).write_bytes(data)
+        return _finish(cmd, 0, b"", b"", kwargs)
+    assert args[0] == "api" and not any(x in args for x in ("--method", "-X", "-f", "-F")), args
+    path = next(a for a in args if a.startswith("repos/"))
+    parts = path.split("/")
+    if len(parts) == 6 and parts[0] == "repos" and parts[3:5] == ["releases", "tags"]:
+        if path in world.get("_fail", []):
+            return _finish(cmd, 94, b"", b"", kwargs)
+        repo = parts[1] + "/" + parts[2]
+        base = store if repo == "openwizdev/OpenWiz" else (store / "__repo__" / repo)
+        meta = base / parts[5] / "meta.json"
+        if not meta.exists() or plant == "unreadable":
+            return _finish(cmd, 1, b"", b"gh: Not Found (HTTP 404)\n", kwargs)
+        m = json.loads(meta.read_text())
+        assets = [{"name": f.name, "size": f.stat().st_size} for f in sorted((meta.parent / "assets").iterdir())]
+        payload = {"tag_name": m["tag"], "name": m["title"],
+                   "body": {"notes": m["notes"] + "Synthetic edit", "crlf": m["notes"].replace("\n", "\r\n"),
+                            "trimmed": m["notes"].rstrip("\n")}.get(plant, m["notes"]),
+                   "draft": False, "prerelease": m["prerelease"], "immutable": plant != "mutable",
+                   "assets": assets}
+        return _finish(cmd, 0, (json.dumps(payload) + "\n").encode(), b"", kwargs)
+    if len(parts) == 7 and parts[0] == "repos" and parts[3:6] == ["git", "matching-refs", "tags"]:
+        if path in world.get("_fail", []):
+            return _finish(cmd, 94, b"", b"", kwargs)
+        if path in world:
+            return _finish(cmd, 0, (json.dumps(world[path]) + "\n").encode(), b"", kwargs)
+        repo = parts[1] + "/" + parts[2]
+        meta = store / "__repo__" / repo / parts[6] / "meta.json"
+        payload = [{"ref": "refs/tags/" + parts[6]}] if meta.exists() else []
+        return _finish(cmd, 0, (json.dumps(payload) + "\n").encode(), b"", kwargs)
+    if path in world.get("_fail", []):
+        return _finish(cmd, 94, b"", b"", kwargs)
+    if path not in world:
+        return _finish(cmd, 95, b"", ("unexpected fixture read: " + path + "\n").encode(), kwargs)
+    value = world[path]
+    if path.endswith("/zip"):
+        return _finish(cmd, 0, base64.b64decode(value), b"", kwargs)
+    return _finish(cmd, 0, (json.dumps(value) + "\n").encode(), b"", kwargs)
+
+
+def _fast_run(cmd, *args, **kwargs):
+    if (not args and not kwargs.get("shell") and isinstance(cmd, (list, tuple)) and cmd):
+        prog = str(cmd[0])
+        eff_env = kwargs.get("env") if kwargs.get("env") is not None else os.environ
+        if prog == "gh" and _USE_GH and str(_BIN) in eff_env.get("PATH", "").split(os.pathsep)[:1]:
+            return _inproc_gh(cmd, eff_env, kwargs)
+        if prog == "git" and _USE_GIT and str(_BIN) in eff_env.get("PATH", "").split(os.pathsep)[:1]:
+            gargs = [str(a) for a in cmd[1:]]
+            verb = next((a for a in gargs if a in _VERBS), "read")
+            action = "read"
+            if verb == "push":
+                action = "tag-push" if any(":refs/tags/" in a for a in gargs) else "main-push"
+            elif verb == "tag" and "-a" in gargs:
+                action = "tag"
+            with open(eff_env["CALLS"], "a") as log:
+                log.write(json.dumps({"tool": "git", "action": action, "args": gargs}) + "\n")
+            if eff_env.get("FAIL_ACTION") == action or (eff_env.get("FAIL_ACTION") == "fetch" and verb == "fetch"):
+                return _finish(cmd, 42, b"", b"", kwargs)
+            network = verb in _VERBS
+            mapped = [eff_env["PUBLIC_FAKE"] if a == _PUBLIC_URL and network else a for a in gargs]
+            if network and any(a.startswith(("https://", "http://", "ssh://", "git@")) for a in mapped):
+                return _finish(cmd, 97, b"", b"", kwargs)
+            return _REAL_RUN([_REAL_GIT] + mapped, **kwargs)
+    return _REAL_RUN(cmd, *args, **kwargs)
+
+
+subprocess.run = _fast_run
+'''.replace('@REAL@', repr(REAL_GIT)).replace('@URL@', repr(PUBLIC_URL)).replace(
+    '@GIT_SHA@', repr(FAKE_GIT_SHA)).replace('@GH_SHA@', repr(FAKE_GH_SHA))
+
 
 class World(unittest.TestCase):
     def setUp(self):
@@ -296,7 +430,7 @@ class World(unittest.TestCase):
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         CALLS=str(self.root / 'calls.jsonl'), PUBLIC_FAKE=str(self.remote),
                         GH_WORLD=str(self.world_path), RELEASES=str(self.releases), TODAY='2026-11-20',
-                        FETCH=FAKE_FETCH)
+                        FETCH=FAKE_FETCH, FAKE_BIN=str(self.bin), FAST_FAKES=FAST_FAKES)
         self.now = int(time.time())
         self.world = {f'repos/{PUBLIC}': {'full_name': PUBLIC, 'visibility': 'public', 'archived': False,
                                           'default_branch': 'main'},
