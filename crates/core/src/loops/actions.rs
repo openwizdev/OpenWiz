@@ -1060,4 +1060,60 @@ mod tests {
         .unwrap_err();
         assert_eq!((err.code, err.field.as_str()), ("actions-text", "starter"));
     }
+
+    #[test]
+    fn large_cron_steps_expand_without_overflow_or_false_refusal() {
+        let harnesses = synthetic_harnesses();
+        let empty = BTreeMap::new();
+        let valid_cases = [
+            ("0 9 */65535 * *", "0 9 1 * *"),
+            ("0 9 1/65535 * *", "0 9 1 * *"),
+            ("0 9 1/100000 * *", "0 9 1 * *"),
+            ("0 9 */999999999999999999999999 * *", "0 9 1 * *"),
+            ("*/65535 9 * * *", "0 9 * * *"),
+        ];
+        for (cron, want) in valid_cases {
+            let mut lp = base_loop();
+            lp.trigger = Trigger::Cron {
+                cron: cron.into(),
+                timezone: "UTC".into(),
+            };
+            let wf = plan(&PlanRequest {
+                file: "loops/syn-digest.md",
+                loop_file: &lp,
+                starter: Some("harness:synthetic"),
+                harnesses: &harnesses,
+                accept_utc: false,
+                workflows: Some(&empty),
+            })
+            .unwrap_or_else(|e| panic!("{cron}: {e:?}"))
+            .workflow;
+            assert!(
+                wf.contains(&format!("    - cron: \"{want}\"\n")),
+                "{cron} -> want {want}, got:\n{wf}"
+            );
+        }
+
+        for bad in ["0 9 */0 * *", "0 9 */00 * *", "0 9 */abc * *", "0 9 */ * *"] {
+            let mut lp = base_loop();
+            lp.trigger = Trigger::Cron {
+                cron: bad.into(),
+                timezone: "UTC".into(),
+            };
+            let err = plan(&PlanRequest {
+                file: "loops/syn-digest.md",
+                loop_file: &lp,
+                starter: Some("harness:synthetic"),
+                harnesses: &harnesses,
+                accept_utc: false,
+                workflows: Some(&empty),
+            })
+            .unwrap_err();
+            assert_eq!(
+                (err.code, err.field.as_str()),
+                ("actions-cron", "trigger.cron"),
+                "{bad}"
+            );
+        }
+    }
 }
