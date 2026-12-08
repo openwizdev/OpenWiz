@@ -33,7 +33,6 @@ DEFAULT_SETTLE_SECONDS, MAX_SETTLE_SECONDS = 20, 60
 FULL = 'this host is full: start on the next host, or wait for a free place'
 MAX_CAP = 1000
 CAP_LOCK_WAIT = 30
-LIST_WAIT = 30
 # External: boat's 429 codes when a start doesn't fit the plan, never queued: its sandboxes at once, and its start
 # rate per minute, hour or day. https://docs.boat.dev/limits
 BOAT_LIMITS = {'limit_reached': "boat's plan limit on sandboxes at once is used up",
@@ -660,10 +659,8 @@ def cap_lock():
 # (https://docs.boat.dev/cli-reference); this driver reads its `sandboxes` array, each with its `id` and `state`,
 # the fields `boat info` names. Anything else, or an id listed twice, is unreadable.
 def sandbox_states():
-    try:
-        p = subprocess.run([boat_program(), 'list', '--all', '--json'], stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=LIST_WAIT)
-    except (subprocess.TimeoutExpired, OSError):
+    p = asked('list', '--all')
+    if p is None:
         return None
     rows = [x for x in p.stdout.splitlines() if x.strip()]
     if p.returncode != 0 or len(rows) != 1:
