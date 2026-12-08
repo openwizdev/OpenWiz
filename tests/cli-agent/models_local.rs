@@ -270,7 +270,7 @@ fn list_save_reads_the_saved_local_host_without_cloudroom() {
 }
 
 fn place_packaged_cli(dst: &Path) {
-    fs::copy(super::fixture_cli(), dst).unwrap();
+    place::place(super::fixture_cli(), dst);
 }
 
 #[test]
