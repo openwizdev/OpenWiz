@@ -105,7 +105,10 @@ fn skill(dir: &Path, name: &str) {
 }
 
 fn ago(days: u64, hours: u64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     openwiz_cli::context::utc(now - days * 86_400 - hours * 3_600)
 }
 
@@ -166,7 +169,10 @@ impl Built {
                                    "arguments": arguments, "call_id": "call_synthetic"}})
             );
         }
-        write(&self.home.join(".codex/sessions/2026/12/01").join(file), &text);
+        write(
+            &self.home.join(".codex/sessions/2026/12/01").join(file),
+            &text,
+        );
     }
 
     fn run(&self) -> Value {
@@ -302,7 +308,10 @@ fn cw3_unparseable_and_unreadable_logs_give_unknown_never_zero() {
             .read_dir()
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.join("10000000-0000-4000-8000-000000000001.jsonl").exists())
+            .find(|p| {
+                p.join("10000000-0000-4000-8000-000000000001.jsonl")
+                    .exists()
+            })
             .unwrap();
         let log = key.join("10000000-0000-4000-8000-000000000001.jsonl");
         fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).unwrap();
