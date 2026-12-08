@@ -6,8 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
 TARGET_REL = Path("crates/core/src/models/mod.rs")
 BRANCH = "chore/model-catalogue-update"
@@ -31,10 +29,6 @@ ENTRY_RE = re.compile(
     r'\}',
     re.S,
 )
-LIVE_URLS = {
-    "claude-code": "https://api.anthropic.com/v1/models",
-    "codex": "https://api.openai.com/v1/models",
-}
 
 
 class Refused(Exception):
@@ -106,55 +100,17 @@ def normalize_provider_rows(provider, raw):
     return rows
 
 
-def load_fixture(path):
+def load_input(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise Refused(f"unreadable fixture: {type(exc).__name__}") from exc
+        raise Refused(f"unreadable model list: {type(exc).__name__}") from exc
     if not isinstance(data, dict) or not any(p in data for p in PROVIDERS):
-        raise Refused("fixture must include at least one supported provider")
+        raise Refused("input must include at least one supported provider")
     out = []
     for provider in PROVIDERS:
         if provider in data:
             out.extend(normalize_provider_rows(provider, data[provider]))
-    return out
-
-
-def fetch_live_json(url, headers):
-    if not url.startswith("https://"):
-        raise Refused("live catalogue source must use https")
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            if resp.status != 200:
-                raise Refused(f"HTTP {resp.status}")
-            body = resp.read(2_097_152)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise Refused(f"live fetch failed: {type(exc).__name__}") from exc
-    try:
-        return json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise Refused("live response was not valid JSON") from exc
-
-
-def load_live():
-    out = []
-    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if anthropic_key:
-        raw = fetch_live_json(
-            LIVE_URLS["claude-code"],
-            {"x-api-key": anthropic_key, "anthropic-version": "2023-06-01"},
-        )
-        out.extend(normalize_provider_rows("claude-code", raw))
-    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if openai_key:
-        raw = fetch_live_json(
-            LIVE_URLS["codex"],
-            {"Authorization": f"Bearer {openai_key}"},
-        )
-        out.extend(normalize_provider_rows("codex", raw))
-    if not out:
-        raise Refused("no live provider credentials configured")
     return out
 
 
@@ -192,54 +148,20 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def open_pr(repo, added):
-    git = lambda *args: subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
-    )
-    git("checkout", "-B", BRANCH)
-    git("add", str(TARGET_REL))
-    git("commit", "-m", f"chore(models): add {', '.join(added)} to model catalogue")
-    git("push", "-u", "origin", BRANCH)
-    listed = subprocess.run(
-        ["gh", "pr", "list", "--head", BRANCH, "--state", "open", "--json", "url"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    existing = json.loads(listed.stdout or "[]")
-    if existing:
-        return existing[0].get("url", "")
-    body = "Adds newly published models to OpenWiz's built-in catalogue:\n\n" + "\n".join(
-        f"- `{m}`" for m in added
-    )
-    created = subprocess.run(
-        [
-            "gh",
-            "pr",
-            "create",
-            "--head",
-            BRANCH,
-            "--title",
-            f"chore(models): update model catalogue ({len(added)} added)",
-            "--body",
-            body,
-        ],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return created.stdout.strip()
+def commit_local(repo, added):
+    for args in (
+        ["checkout", "-B", BRANCH],
+        ["add", str(TARGET_REL)],
+        ["commit", "-m", f"chore(models): add {', '.join(added)} to model catalogue"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check published model lists and update OpenWiz's catalogue.")
+    parser = argparse.ArgumentParser(description="Diff published provider model lists against OpenWiz's catalogue.")
     parser.add_argument("--repo", default=".", help="Repository root containing crates/core/src/models/mod.rs")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--fixture", help="Offline JSON fixture of provider model lists")
-    group.add_argument("--live", action="store_true", help="Fetch published provider model lists over HTTPS")
-    parser.add_argument("--open-pr", action="store_true", help="Commit, push and open a PR when models are added")
+    parser.add_argument("--input", "--fixture", dest="input_path", required=True, help="JSON file of provider model lists")
+    parser.add_argument("--commit", action="store_true", help="Commit the updated catalogue on a local update branch")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -248,15 +170,20 @@ def main():
         raise Refused(f"missing {TARGET_REL}")
     before = target.read_text(encoding="utf-8")
     match, existing = parse_existing(before)
-    incoming = load_fixture(args.fixture) if args.fixture else load_live()
+    incoming = load_input(args.input_path)
     merged, added = merge_catalogue(existing, incoming)
     after = before[: match.start(2)] + render_entries(merged) + before[match.end(2) :]
     if not added or after == before:
-        print(json.dumps({"changed": False, "added": []}))
+        print(json.dumps({"changed": False, "added": [], "branch": BRANCH, "title": "", "body": ""}))
         return
     write_atomic(target, after)
-    pr_url = open_pr(repo, added) if args.open_pr else None
-    print(json.dumps({"changed": True, "added": added, "pr": pr_url}))
+    if args.commit:
+        commit_local(repo, added)
+    title = f"chore(models): update model catalogue ({len(added)} added)"
+    body = "Adds newly published models to OpenWiz's built-in catalogue:\n\n" + "\n".join(
+        f"- `{m}`" for m in added
+    )
+    print(json.dumps({"changed": True, "added": added, "branch": BRANCH, "title": title, "body": body}))
 
 
 if __name__ == "__main__":
