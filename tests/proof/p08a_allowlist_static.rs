@@ -1850,18 +1850,22 @@ fn models_lister_problems(text: &str) -> Vec<String> {
         &mut problems,
         &code,
         &[
-            ("Command", 1),
-            ("Command::new(", 1),
+            ("Command", 2),
+            ("Command::new(", 2),
             ("process::{", 0),
             ("macos_ls", 2),
-            (".arg(", 2),
+            ("spawn_codex_catalogue", 2),
+            ("read_codex_catalogue", 2),
+            (".arg(", 3),
             (".args(", 0),
             (".env_clear(", 1),
             (".env(", 0),
             (".envs(", 0),
             (".current_dir(", 0),
             (".output(", 1),
-            (".spawn(", 0),
+            (".spawn(", 1),
+            ("::spawn(", 1),
+            ("thread::spawn(", 1),
             (".status(", 0),
             (".exec(", 0),
             ("run_models_listing_acls(", 2),
@@ -1869,7 +1873,30 @@ fn models_lister_problems(text: &str) -> Vec<String> {
                 r#"letlister:Option<AclLister>=ifstd::env::consts::OS=="macos"{Some(&macos_ls)}else{None};"#,
                 1,
             ),
+            (
+                r##"constCODEX_CATALOGUE_REQUEST:&[u8]=concat!(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"openwiz","version":"0.2.0"}}}"#,"\n",r#"{"jsonrpc":"2.0","method":"initialized"}"#,"\n",r#"{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}"#,"\n",).as_bytes();"##,
+                1,
+            ),
+            (
+                "constCODEX_CATALOGUE_TIMEOUT:std::time::Duration=std::time::Duration::from_secs(3);",
+                1,
+            ),
+            ("constMAX_CODEX_CATALOGUE_STDOUT:usize=524_288;", 1),
         ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn spawn_codex_catalogue(codex: &Path) -> std::io::Result<std::process::Child>",
+        r#"fn spawn_codex_catalogue(codex: &Path) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(codex)
+        .arg("app-server")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+"#,
     );
     l3_exact_function(
         &mut problems,
@@ -1904,6 +1931,15 @@ fn j306_models_lister_exception_rejects_planted_widening() {
         (".output()", ".spawn()"),
         (r#"OS=="macos""#, r#"OS!="windows""#),
         ("Some(&macos_ls)", "Some(&|p: &Path| macos_ls(p))"),
+        (r#"Command::new(codex)"#, r#"Command::new("/bin/sh")"#),
+        (r#".arg("app-server")"#, r#".arg("exec")"#),
+        (
+            r#".arg("app-server")"#,
+            r#".arg("app-server").arg("--extra")"#,
+        ),
+        (r#""method":"model/list""#, r#""method":"turn/start""#),
+        ("from_secs(3)", "from_secs(300)"),
+        ("524_288", "999_999_999"),
     ] {
         let planted = l3_plant(&code, from, to);
         assert!(
@@ -1917,6 +1953,7 @@ fn j306_models_lister_exception_rejects_planted_widening() {
         r#"type C = std::process::Command; fn extra() { C::new("/bin/sh").spawn(); }"#,
         r#"use std::process::{Command as C}; fn extra() { C::new("/bin/sh"); }"#,
         r#"fn extra() { let f = macos_ls; let _ = f(Path::new("/")); }"#,
+        r#"fn extra(p: &Path) { let _ = spawn_codex_catalogue(p); }"#,
         r#"fn extra(a: &[String]) { run_models_listing_acls(a, Path::new("."), todo!(), todo!(), None, todo!(), todo!()); }"#,
     ] {
         assert!(
