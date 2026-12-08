@@ -165,6 +165,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
     let names: std::collections::BTreeSet<_> =
         flags.iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names.len(), flags.len(), "unique flag definitions");
+    let mut used = std::collections::BTreeSet::new();
     for (command, (name, expected)) in commands.iter().zip(matrix) {
         assert_eq!(command["name"], name);
         let actual: Vec<_> = command["flags"]
@@ -180,6 +181,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         );
         for flag in &actual {
             assert!(names.contains(flag), "undefined flag {name}: {flag}");
+            used.insert(*flag);
         }
         for flag in command["required_flags"].as_array().unwrap() {
             assert!(
@@ -258,63 +260,15 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             }
         }
     }
+    let unreferenced: Vec<_> = names.difference(&used).copied().collect();
+    assert!(
+        unreferenced.is_empty(),
+        "agent-catalogue.json defines flags used by no shipped command: {unreferenced:?}"
+    );
     let flag = |name| flags.iter().find(|f| f["name"] == name).unwrap();
     assert_eq!(flag("--limit")["default"], "100");
     assert_eq!(flag("--offset")["default"], "0");
     assert_eq!(flag("--help")["aliases"], serde_json::json!(["-h"]));
-}
-
-#[test]
-fn loop_plan_t3_context_flag_is_pinned_in_catalogue_and_contract() {
-    let catalogue = discovered();
-    let context_flag = catalogue["flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == "--context")
-        .expect("--context flag must be defined in agent-catalogue.json");
-    assert_eq!(context_flag["aliases"], serde_json::json!([]));
-    assert_eq!(context_flag["arity"], "value");
-    assert_eq!(context_flag["default"], serde_json::Value::Null);
-    assert_eq!(context_flag["inline"], false);
-    assert_eq!(context_flag["repeatable"], false);
-    let description = context_flag["description"].as_str().unwrap();
-    assert!(description.contains("loop plan --runner t3"));
-    assert!(description.contains("fails closed"));
-
-    let loop_plan = catalogue["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "loop.plan")
-        .unwrap();
-    assert!(
-        !loop_plan["flags"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("--context"))
-    );
-
-    let contract = fs::read_to_string(Path::new(ROOT).join("contracts/loop-cli.v1.md")).unwrap();
-    assert!(contract.contains("openwiz loop plan <path>... --runner t3 --context <file> [--json]"));
-    assert!(contract.contains("`--context <file>`"));
-
-    let sandbox = Sandbox::new();
-    let rejected = sandbox.run(&[
-        "loop",
-        "plan",
-        "loop.md",
-        "--project",
-        "prj_syn_0001",
-        "--context",
-        "context.json",
-        "--json",
-    ]);
-    assert_eq!(rejected.status.code(), Some(2));
-    let doc: Value = serde_json::from_slice(&rejected.stdout).unwrap();
-    assert_eq!(doc["schema"], "openwiz.cli-error.v1");
-    assert_eq!(doc["command"], "loop.plan");
-    assert_eq!(doc["error"]["kind"], "usage");
 }
 
 #[test]

@@ -87,8 +87,8 @@ A refused form exits 2 and reads nothing. With `--json` it prints one
 **Implementation boundary.** Pinned ahead of LR2 (#3505, spec #3503); not
 shipped yet. Until #3505 enables `--runner t3` on `openwiz loop plan`,
 `openwiz loop plan` keeps its Cloudroom-only form above, `help --agent`
-defines `--context` in its shared flag table without listing `--runner` or
-`--context` on `loop.plan`, and nothing here changes Cloudroom behaviour.
+omits `--runner` and `--context` from its catalogue (`contracts/cli.v1.md`),
+and nothing here changes Cloudroom behaviour.
 
 ```text
 openwiz loop plan <path>... --runner t3 --context <file> [--json]

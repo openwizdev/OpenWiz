@@ -293,6 +293,99 @@ class SignIn(Recording):
         self.assertEqual(self.tool('sign-in')['repository'], 'identity_no_push')
 
 
+class FileGuards(Recording):
+    def _refused_sign_in(self):
+        result = subprocess.run([sys.executable, '-I', '-B', str(TOOL), 'sign-in', '--yes'],
+                                capture_output=True, text=True, env=self.env,
+                                stdin=subprocess.DEVNULL, timeout=10)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('refused:', result.stderr)
+        self.assertEqual(self.sign_ins(), [])
+        return result.stderr
+
+    def test_pending_refuses_symlink_fifo_loose_mode_hardlink_and_oversized(self):
+        self.prepare()
+        pending = self.state / 'setup/github-login-pending.json'
+        outside = self.base / 'outside.json'
+        outside.write_text('{"pid": null}')
+
+        os.symlink(outside, pending)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": null}')
+        pending.chmod(0o644)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": null}')
+        pending.chmod(0o600)
+        alias = self.state / 'setup/hardlink.json'
+        os.link(pending, alias)
+        self._refused_sign_in()
+        alias.unlink()
+        pending.unlink()
+
+        os.mkfifo(pending, 0o600)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": ' + ' ' * 5000 + 'null}')
+        pending.chmod(0o600)
+        self._refused_sign_in()
+        pending.unlink()
+
+    def test_lock_refuses_symlink_fifo_loose_mode_and_hardlink(self):
+        self.prepare()
+        lock = self.state / 'setup/.github-login.lock'
+        outside = self.base / 'outside.lock'
+        outside.write_text('')
+
+        os.symlink(outside, lock)
+        self._refused_sign_in()
+        lock.unlink()
+
+        lock.write_text('')
+        lock.chmod(0o644)
+        self._refused_sign_in()
+        lock.unlink()
+
+        lock.write_text('')
+        lock.chmod(0o600)
+        alias = self.state / 'setup/lock-hardlink'
+        os.link(lock, alias)
+        self._refused_sign_in()
+        alias.unlink()
+        lock.unlink()
+
+        os.mkfifo(lock, 0o600)
+        self._refused_sign_in()
+        lock.unlink()
+
+    def test_mark_pending_uses_random_excl_temp_and_refuses_symlink_target(self):
+        saved = self.prepare()
+        import github_login
+        predictable = saved.dir / f'.{github_login.PENDING}.{os.getpid()}.tmp'
+        outside = self.base / 'trap.tmp'
+        outside.write_text('untouched')
+        os.symlink(outside, predictable)
+        github_login.mark_pending(saved, 4242)
+        self.assertEqual(outside.read_text(), 'untouched')
+        self.assertEqual(json.loads((saved.dir / github_login.PENDING).read_text()), {'pid': 4242})
+        self.assertEqual(os.stat(saved.dir / github_login.PENDING).st_mode & 0o777, 0o600)
+        predictable.unlink()
+        (saved.dir / github_login.PENDING).unlink()
+
+        os.symlink(outside, saved.dir / github_login.PENDING)
+        with self.assertRaises(store.Refused):
+            github_login.mark_pending(saved, False)
+        self.assertTrue((saved.dir / github_login.PENDING).is_symlink())
+        with self.assertRaises(store.Refused):
+            github_login.mark_pending(saved, 4242)
+        self.assertTrue((saved.dir / github_login.PENDING).is_symlink())
+
+
 class Packaged(Recording):
     def test_the_helper_runs_from_the_packaged_setup_files_alone(self):
         runtime = self.base / 'runtime/setup'

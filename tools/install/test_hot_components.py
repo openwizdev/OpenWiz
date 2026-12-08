@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import contextlib
 import errno
+import gzip
 import io
 import json
 import os
@@ -62,11 +63,12 @@ class HotComponents(unittest.TestCase):
         if files is None:
             files = dict(sorted(PAYLOADS[kind](version).items()))
         stream = io.BytesIO()
-        with tarfile.open(fileobj=stream, mode='w:gz', format=tarfile.USTAR_FORMAT) as bundle:
-            for rel, (mode, text) in files.items():
-                info = tarfile.TarInfo(rel)
-                info.size, info.mode = len(text.encode()), mode
-                bundle.addfile(info, io.BytesIO(text.encode()))
+        with gzip.GzipFile(filename='', mode='wb', fileobj=stream, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=tarfile.USTAR_FORMAT) as bundle:
+                for rel, (mode, text) in files.items():
+                    info = tarfile.TarInfo(rel)
+                    info.size, info.mode = len(text.encode()), mode
+                    bundle.addfile(info, io.BytesIO(text.encode()))
         folder = Path(tempfile.mkdtemp(dir=self.root.parent))
         archive, manifest = folder / 'payload.tar.gz', folder / 'component.json'
         archive.write_bytes(stream.getvalue())
@@ -490,6 +492,14 @@ class HotComponents(unittest.TestCase):
         shipped = hot_components.tree(place)
         with self.assertRaisesRegex(install.Refused, 'regular file'):
             hot_components.stage(place, source_dir, shipped, {'listing.json': (0o600, '0' * 64)})
+
+    def test_payload_stays_deterministic_across_clock_ticks(self):
+        ticks = iter([1_700_000_000.0, 1_700_000_001.0, 1_700_000_002.0])
+        with patch('gzip.time.time', side_effect=lambda: next(ticks, 1_700_000_003.0)):
+            first = self.payload('driver', '0.1.1')
+            second = self.payload('driver', '0.1.1')
+            self.assertEqual(first['archive'].read_bytes(), second['archive'].read_bytes())
+            self.test_a_folder_in_the_way_or_a_link_inside_is_refused()
 
 
 if __name__ == '__main__':
