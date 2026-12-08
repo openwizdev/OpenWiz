@@ -5,6 +5,7 @@ from importlib.machinery import SourceFileLoader
 import shlex
 import shutil
 import importlib.util
+import errno
 import io
 import json
 import os
@@ -12,11 +13,13 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 INSTALL = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(INSTALL))
 import test_install
+import test_pull
 import pull
 
 spec = importlib.util.spec_from_loader('install_entry', SourceFileLoader('install_entry', str(INSTALL / 'install')))
@@ -59,7 +62,7 @@ class Installer(test_install.Bundles):
     def setUp(self):
         super().setUp()
         self.server = HTTPServer(('127.0.0.1', 0), Host)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         base = 'http://127.0.0.1:%d/openwizdev/OpenWiz/releases' % self.server.server_port
@@ -83,8 +86,11 @@ class Installer(test_install.Bundles):
             code = entry.main(list(argv), host=host)
         return code, json.loads(out.getvalue())
 
-    def publish(self, tag, version='0.1.0'):
-        manifest, archive, _ = self.bundle(version=version, mutate=lambda m: m.update(archive=ARCHIVE))
+    def publish(self, tag, version='0.1.0', source=None):
+        kwargs = {'version': version, 'mutate': lambda m: m.update(archive=ARCHIVE)}
+        if source is not None:
+            kwargs['source'] = source
+        manifest, archive, _ = self.bundle(**kwargs)
         raw, data = manifest.read_bytes(), archive.read_bytes()
         prefix = '/openwizdev/OpenWiz/releases/download/' + tag + '/'
         sums = '%s  openwiz-%s-%s.manifest.json\n%s  %s\n' % (test_install.sha(raw), version, TARGET,
@@ -184,6 +190,40 @@ class Download(Installer):
                                    'truncated': 'interrupted transfer at ' + pull.BASE + 'download/v0.1.0/' + ARCHIVE
                                    }[case], value['reason'])
                     self.assertFalse(folder.exists())
+
+    def test_invalid_download_dir_is_refused_before_any_network_request(self):
+        self.publish('v0.1.0')
+        nonempty = self.base / 'nonempty'
+        nonempty.mkdir(mode=0o700)
+        (nonempty / 'existing.txt').write_text('keep')
+        file_path = self.base / 'a-file'
+        file_path.write_text('keep')
+        loose = self.base / 'loose'
+        loose.mkdir(mode=0o755)
+        loose.chmod(0o755)
+        target_dir = self.base / 'real-empty'
+        target_dir.mkdir(mode=0o700)
+        symlink = self.base / 'linked-dl'
+        symlink.symlink_to(target_dir)
+        missing_parent = self.base / 'no-such-parent' / 'dl'
+        cases = (
+            ('relative', 'relative/dl', 'the download folder must be an absolute path'),
+            ('nonempty', str(nonempty), 'the download folder must be new or empty'),
+            ('file', str(file_path), 'the download folder must be new or empty'),
+            ('loose permissions', str(loose), 'path must be private, owned and have the expected type'),
+            ('symlink', str(symlink), 'the download folder must be new or empty'),
+            ('missing parent', str(missing_parent), 'the download folder parent must exist'),
+        )
+        for label, folder, expected in cases:
+            with self.subTest(case=label):
+                Host.seen.clear()
+                code, value = self.run_entry('download', '--target', TARGET, '--dir', folder, '--version', 'v0.1.0')
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn(expected, value['reason'])
+                self.assertEqual(Host.seen, [], f'{label}: fetched over network before rejecting --dir')
+        self.assertEqual((nonempty / 'existing.txt').read_text(), 'keep')
+        self.assertEqual(file_path.read_text(), 'keep')
+        self.assertFalse(missing_parent.parent.exists())
 
 
 OPTIONAL_ROOM_CLI = {'id': 'room-cli', 'state': 'missing', 'next': 'Optional: CloudRoom is needed only if you'
@@ -382,6 +422,501 @@ class Path_(Installer):
         self.assertEqual(link.read_text(), 'synthetic user program')
         code, value = self.run_entry('link', '--root', str(self.base / 'nothing'), '--yes')
         self.assertEqual(code, 5)
+        self.assertIn('no packaged install here', value['reason'])
+        self.assertNotIn('FileNotFoundError', value['reason'])
+
+    def test_link_and_skills_refuse_uninstalled_roots_without_leaking_file_not_found(self):
+        missing = self.base / 'missing-root'
+        empty = self.base / 'empty-root'
+        empty.mkdir(mode=0o700)
+        for root in (missing, empty):
+            for argv in (('link', '--root', str(root)),
+                         ('link', '--root', str(root), '--yes'),
+                         ('skills', '--root', str(root))):
+                with self.subTest(argv=argv):
+                    code, value = self.run_entry(*argv)
+                    self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                    self.assertIn('no packaged install here', value['reason'])
+                    self.assertNotIn('FileNotFoundError', value['reason'])
+        broken = self.base / 'broken-root'
+        os.symlink(self.base / 'nonexistent-target', broken)
+        for cmd in ('link', 'skills'):
+            with self.subTest(broken=cmd):
+                code, value = self.run_entry(cmd, '--root', str(broken))
+                self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+                self.assertIn('symlink or non-directory ancestor', value['reason'])
+        public_root = self.base / 'public-root'
+        public_root.mkdir(mode=0o755)
+        public_root.chmod(0o755)
+        code, value = self.run_entry('link', '--root', str(public_root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('path must be private', value['reason'])
+
+    def test_remove_previews_and_deletes_matching_bin_link_allowing_relink_at_new_root(self):
+        self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET, '--root', str(self.root))
+        link = self.home / '.local/bin/openwiz'
+        code, value = self.run_entry('link', '--root', str(self.root), '--yes')
+        self.assertEqual((code, value['outcome']), (0, 'linked'), value)
+
+        code, preview = self.run_entry('remove', '--root', str(self.root))
+        self.assertEqual((code, preview['outcome']), (0, 'preview'), preview)
+        self.assertIn(str(link), preview['delete'])
+        self.assertTrue(link.is_symlink())
+
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertIn(str(link), removed['delete'])
+        self.assertFalse(os.path.lexists(link))
+
+        second = self.base / 'root-two'
+        code, value = self.run_entry('install', '--assets', str(self.assets('assets-two')),
+                                     '--target', TARGET, '--root', str(second))
+        self.assertEqual((code, value['outcome']), (0, 'installed'), value)
+        code, relinked = self.run_entry('link', '--root', str(second), '--yes')
+        self.assertEqual((code, relinked['outcome']), (0, 'linked'), relinked)
+        self.assertEqual(os.readlink(link), str(second / 'current/openwiz'))
+
+    def test_remove_never_deletes_foreign_file_or_other_root_bin_link(self):
+        self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET, '--root', str(self.root))
+        link = self.home / '.local/bin/openwiz'
+        link.parent.mkdir(parents=True, exist_ok=True)
+        other_target = str(self.base / 'other-root/current/openwiz')
+        os.symlink(other_target, link)
+
+        code, preview = self.run_entry('remove', '--root', str(self.root))
+        self.assertEqual((code, preview['outcome']), (0, 'preview'), preview)
+        self.assertNotIn(str(link), preview['delete'])
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertNotIn(str(link), removed['delete'])
+        self.assertEqual(os.readlink(link), other_target)
+
+        os.unlink(link)
+        link.write_text('synthetic user program')
+        self.run_entry('install', '--assets', str(self.assets('assets-again')),
+                       '--target', TARGET, '--root', str(self.root))
+        code, removed = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, removed['outcome']), (0, 'removed'), removed)
+        self.assertNotIn(str(link), removed['delete'])
+        self.assertEqual(link.read_text(), 'synthetic user program')
+
+    def linked_remove_fixture(self, name):
+        root = self.base / name
+        self.assertEqual(self.run_entry('install', '--assets', str(self.assets(name + '-assets')),
+                                       '--target', TARGET, '--root', str(root))[0], 0)
+        self.assertEqual(self.run_entry('link', '--root', str(root), '--yes')[0], 0)
+        return root, self.home / '.local/bin/openwiz'
+
+    def test_remove_preserves_path_entries_replaced_after_selection(self):
+        unlink = os.unlink
+        for kind in ('file', 'directory', 'other-target', 'same-target', 'missing',
+                     'bin-directory', 'bin-symlink', 'local-directory', 'local-symlink'):
+            with self.subTest(kind=kind):
+                self.home = self.base / ('home-' + kind)
+                self.home.mkdir()
+                with patch.dict(os.environ, {'HOME': str(self.home)}):
+                    root, link = self.linked_remove_fixture(kind)
+                    target = str(root / 'current/openwiz')
+                    saved = self.base / ('saved-' + kind)
+                    entry_path = link
+                    if kind.startswith('bin-'):
+                        entry_path = link.parent
+                    elif kind.startswith('local-'):
+                        entry_path = link.parent.parent
+                    foreign = self.base / ('foreign-' + kind)
+                    if kind == 'local-symlink':
+                        (foreign / 'bin').mkdir(parents=True)
+                        (foreign / 'bin/openwiz').symlink_to(target)
+                    elif kind == 'bin-symlink':
+                        foreign.mkdir()
+                        (foreign / 'openwiz').symlink_to(target)
+
+                    def replace(path, **kwargs):
+                        if path == root / 'current':
+                            entry_path.rename(saved)
+                            if kind == 'file':
+                                link.write_text('user file')
+                            elif kind == 'directory':
+                                link.mkdir()
+                                (link / 'keep').write_text('user data')
+                            elif kind in ('same-target', 'other-target'):
+                                link.symlink_to(target if kind == 'same-target' else foreign)
+                            elif kind.endswith('-symlink'):
+                                entry_path.symlink_to(foreign)
+                            elif kind.endswith('-directory'):
+                                link.parent.mkdir(parents=True)
+                                link.symlink_to(target)
+                        return unlink(path, **kwargs)
+
+                    with patch.object(os, 'unlink', side_effect=replace):
+                        code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                    if kind == 'file':
+                        self.assertTrue(link.is_file(), 'replacement regular file was deleted')
+                        self.assertEqual(link.read_text(), 'user file')
+                    elif kind == 'directory':
+                        self.assertTrue((link / 'keep').is_file(), 'replacement directory was deleted')
+                        self.assertEqual((link / 'keep').read_text(), 'user data')
+                    elif kind != 'missing':
+                        self.assertTrue(link.is_symlink(), 'replacement symlink was deleted')
+                        self.assertEqual(os.readlink(link), str(foreign) if kind == 'other-target' else target)
+                    self.assertEqual((code, result['outcome']), (0, 'removed'))
+                    self.assertNotIn(str(link), result['delete'])
+                    self.assertEqual(result['kept'], [] if kind == 'missing' else [str(link)])
+
+    def test_remove_unlinks_relative_to_the_pinned_bin_directory(self):
+        root, link = self.linked_remove_fixture('pinned')
+        original_bin = self.base / 'original-bin'
+        bin_info = link.parent.stat()
+        unlink = os.unlink
+
+        def move_bin(path, **kwargs):
+            fd = kwargs.get('dir_fd')
+            if path == link or (path == link.name and fd is not None and os.path.samestat(os.fstat(fd), bin_info)):
+                link.parent.rename(original_bin)
+                link.parent.mkdir()
+                link.write_text('replacement tool')
+            return unlink(path, **kwargs)
+
+        with patch.object(os, 'unlink', side_effect=move_bin):
+            code, result = self.run_entry('remove', '--root', str(root), '--yes')
+        self.assertTrue(link.is_file(), 'replacement in the new bin directory was deleted')
+        self.assertEqual(link.read_text(), 'replacement tool')
+        self.assertFalse(os.path.lexists(original_bin / link.name))
+        self.assertEqual((code, result['outcome']), (0, 'removed'))
+
+    def test_remove_reports_path_io_errors_and_retries_without_losing_user_data(self):
+        unlink, readlink = os.unlink, os.readlink
+        for failure in ('initial-read', 'recheck-read', 'unlink'):
+            with self.subTest(failure=failure):
+                root, link = self.linked_remove_fixture(failure)
+                sibling = link.parent / 'user-tool'
+                sibling.write_text('keep this tool')
+                bin_info = link.parent.stat()
+                deleting = False
+
+                def fail_read(path, **kwargs):
+                    if (path in (link, link.name)
+                            and (failure == 'initial-read' or (failure == 'recheck-read' and deleting))):
+                        raise OSError(errno.EIO, 'test read failure')
+                    return readlink(path, **kwargs)
+
+                def fail_unlink(path, **kwargs):
+                    nonlocal deleting
+                    if path == root / 'current':
+                        deleting = True
+                    fd = kwargs.get('dir_fd')
+                    in_bin = fd is not None and os.path.samestat(os.fstat(fd), bin_info)
+                    if failure == 'unlink' and (path == link or (path == link.name and in_bin)):
+                        raise OSError(errno.EIO, 'test write failure')
+                    return unlink(path, **kwargs)
+
+                with patch.object(os, 'readlink', side_effect=fail_read), patch.object(
+                        os, 'unlink', side_effect=fail_unlink):
+                    code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                self.assertTrue(link.is_symlink(), 'unvalidated PATH link was deleted')
+                self.assertEqual(code, 5)
+                if failure == 'initial-read':
+                    self.assertEqual(result['outcome'], 'refused')
+                    self.assertTrue((root / 'current').is_symlink())
+                else:
+                    self.assertEqual(result['outcome'], 'partial')
+                    self.assertNotIn(str(link), result['delete'])
+                    self.assertIn(str(root / 'current'), result['delete'])
+                    self.assertIn(str(link), result['reason'])
+                code, result = self.run_entry('remove', '--root', str(root), '--yes')
+                self.assertEqual((code, result['outcome']), (0, 'removed'))
+                self.assertFalse(os.path.lexists(link))
+                self.assertEqual(sibling.read_text(), 'keep this tool')
+
+
+class EarlyChannel(Installer):
+    def publish_pro(self, assets_root, rc_version, source='1' * 40, tamper_sums=False, manifest_version=None):
+        base = manifest_version or rc_version.split('-rc.', 1)[0]
+        archive_name = f'openwiz-{base}-{TARGET}.tar.gz'
+        manifest, archive, _ = self.bundle(version=base, source=source,
+                                           mutate=lambda m: m.update(archive=archive_name))
+        raw, data = manifest.read_bytes(), archive.read_bytes()
+        tag_dir = assets_root / ('v' + rc_version)
+        tag_dir.mkdir(parents=True, exist_ok=True)
+        (tag_dir / (NAME + '.sha256')).write_bytes(
+            f'{test_install.sha(raw)}  {NAME}.manifest.json\n'.encode())
+        (tag_dir / (NAME + '.manifest.json')).write_bytes(raw)
+        (tag_dir / f'openwiz-{base}-{TARGET}.manifest.json').write_bytes(raw)
+        (tag_dir / archive_name).write_bytes(data)
+        sums = (f'{test_install.sha(raw)}  openwiz-{base}-{TARGET}.manifest.json\n'
+                f'{"0" * 64 if tamper_sums else test_install.sha(data)}  {archive_name}\n')
+        (tag_dir / 'SHA256SUMS').write_bytes(sums.encode())
+        return archive_name
+
+    def setup_fake_gh(self, cfg):
+        gh_path, cfg_path = test_pull.write_fake_gh(self.base, cfg)
+        old_env = os.environ.get('FAKE_PRO_GH')
+        os.environ['FAKE_PRO_GH'] = cfg_path
+        self.addCleanup(lambda: os.environ.pop('FAKE_PRO_GH', None) if old_env is None
+                        else os.environ.__setitem__('FAKE_PRO_GH', old_env))
+        os.environ['PATH'] = str(Path(gh_path).parent) + os.pathsep + '/usr/bin:/bin'
+        return cfg_path
+
+    def test_early_download_install_status_public_supersede_and_remove(self):
+        assets_root = self.base / 'pro-assets'
+        archive_rc = self.publish_pro(assets_root, '0.1.2-rc.1', source='a' * 40)
+        self.publish('v0.1.0', '0.1.0')
+        self.feed('v0.1.0')
+        cfg_path = self.setup_fake_gh({
+            'logged_in': True, 'status': 200, 'assets': str(assets_root),
+            'releases': [{'tag_name': 'v0.1.2-rc.1', 'prerelease': True, 'draft': False}],
+        })
+        packaged_assets = self.assets('packaged-assets')
+        code, value = self.run_entry('install', '--assets', str(packaged_assets), '--target', TARGET,
+                                     '--root', str(self.root))
+        self.assertEqual((code, value['outcome']), (0, 'installed'), value)
+        self.assertEqual(self.run_entry('status', '--root', str(self.root))[1]['channel'], 'packaged')
+
+        dl = self.base / 'dl-early'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(dl))
+        self.assertEqual((code, value['outcome'], value['version'], value['channel'], value['origin']),
+                         (0, 'downloaded', '0.1.2-rc.1', 'early', 'early'), value)
+        self.assertEqual(sorted(p.name for p in dl.iterdir()),
+                         sorted([NAME + '.sha256', NAME + '.manifest.json', archive_rc,
+                                 'channel.json', 'early-release.json']))
+
+        code, value = self.run_entry('install', '--assets', str(dl), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome'], value['version']), (0, 'installed', '0.1.2-rc.1'), value)
+        self.assertEqual((self.root / 'channel.json').read_text(),
+                         '{"schema":"openwiz.update-channel.v1","channel":"early"}\n')
+        code, value = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, value['outcome'], value['version'], value['channel']),
+                         (0, 'installed', '0.1.2-rc.1', 'early'), value)
+
+        code, value = self.run_entry('install', '--assets', str(packaged_assets), '--target', TARGET,
+                                     '--root', str(self.root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('explicit migration', value['reason'])
+
+        dl_pinned = self.base / 'dl-early-pinned'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(dl_pinned),
+                                     '--version', 'v0.1.2-rc.1')
+        self.assertEqual((code, value['outcome'], value['version']), (0, 'downloaded', '0.1.2-rc.1'), value)
+
+        pub_archive = f'openwiz-0.1.2-{TARGET}.tar.gz'
+        manifest, archive, _ = self.bundle(version='0.1.2', source='b' * 40,
+                                           mutate=lambda m: m.update(archive=pub_archive))
+        raw, data = manifest.read_bytes(), archive.read_bytes()
+        prefix = '/openwizdev/OpenWiz/releases/download/v0.1.2/'
+        sums = f'{test_install.sha(raw)}  openwiz-0.1.2-{TARGET}.manifest.json\n{test_install.sha(data)}  {pub_archive}\n'
+        Host.routes.update({
+            prefix + NAME + '.sha256': f'{test_install.sha(raw)}  {NAME}.manifest.json\n'.encode(),
+            prefix + NAME + '.manifest.json': raw, prefix + pub_archive: data, prefix + 'SHA256SUMS': sums.encode(),
+        })
+        self.feed('v0.1.0', 'v0.1.2')
+        dl_pub = self.base / 'dl-early-pub'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(dl_pub))
+        self.assertEqual((code, value['version'], value['channel'], value['origin']),
+                         (0, '0.1.2', 'early', 'public'), value)
+        code, value = self.run_entry('install', '--assets', str(dl_pub), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['version']), (0, '0.1.2'), value)
+        self.assertEqual(self.run_entry('status', '--root', str(self.root))[1]['channel'], 'early')
+
+        code, value = self.run_entry('remove', '--root', str(self.root))
+        self.assertEqual((code, value['outcome']), (0, 'preview'), value)
+        self.assertIn(str(self.root / 'channel.json'), value['delete'])
+        code, value = self.run_entry('remove', '--root', str(self.root), '--yes')
+        self.assertEqual((code, value['outcome']), (0, 'removed'), value)
+        self.assertFalse(self.root.exists())
+
+        self.publish_pro(assets_root, '0.1.3-rc.1', source='c' * 40, tamper_sums=True)
+        Path(cfg_path).write_text(json.dumps({
+            'logged_in': True, 'status': 200, 'assets': str(assets_root),
+            'releases': [{'tag_name': 'v0.1.3-rc.1', 'prerelease': True, 'draft': False}],
+        }))
+        bad_dl = self.base / 'dl-bad-early'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(bad_dl))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('SHA256SUMS does not match', value['reason'])
+        self.assertFalse(bad_dl.exists())
+
+        self.publish_pro(assets_root, '0.1.4-rc.1', source='d' * 40, manifest_version='0.1.3')
+        Path(cfg_path).write_text(json.dumps({
+            'logged_in': True, 'status': 200, 'assets': str(assets_root),
+            'releases': [{'tag_name': 'v0.1.4-rc.1', 'prerelease': True, 'draft': False}],
+        }))
+        mismatch_dl = self.base / 'dl-mismatch-early'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(mismatch_dl))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('published version does not match its tag', value['reason'])
+        self.assertFalse(mismatch_dl.exists())
+
+    def test_early_download_refusals_and_default_unchanged(self):
+        code, _ = self.run_entry('download', '--target', TARGET, '--dir', str(self.base / 'dl-rc'),
+                                 '--version', 'v0.1.2-rc.1')
+        self.assertEqual(code, 2)
+
+        empty_bin = self.base / 'empty-bin'
+        empty_bin.mkdir()
+        os.environ['PATH'] = str(empty_bin)
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(self.base / 'dl-nogh'))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('gh auth login', value['reason'])
+
+        cfg_path = self.setup_fake_gh({'logged_in': False})
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(self.base / 'dl-out'))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('gh auth login', value['reason'])
+
+        Path(cfg_path).write_text(json.dumps({'logged_in': True, 'status': 404}))
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(self.base / 'dl-404'))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('OpenWiz Pro', value['reason'])
+        self.assertIn('https://openwiz.dev/pro/', value['reason'])
+
+    def setup_pro(self, *rcs):
+        assets_root = self.base / 'pro-assets'
+        for rc_version, source in rcs:
+            self.publish_pro(assets_root, rc_version, source=source)
+        self.publish('v0.1.0', '0.1.0')
+        self.feed('v0.1.0')
+        cfg_path = self.setup_fake_gh({'logged_in': True, 'status': 200, 'assets': str(assets_root), 'releases': []})
+        return assets_root, cfg_path
+
+    def download_pro_rc(self, assets_root, cfg_path, rc_version, folder):
+        Path(cfg_path).write_text(json.dumps({
+            'logged_in': True, 'status': 200, 'assets': str(assets_root),
+            'releases': [{'tag_name': 'v' + rc_version, 'prerelease': True, 'draft': False}],
+        }))
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(folder))
+        self.assertEqual((code, value['version']), (0, rc_version), value)
+        return folder
+
+    def test_packaged_reinstall_preserves_unrelated_early_release_metadata(self):
+        pkg_assets = self.assets('pkg-owner')
+        self.assertEqual(self.run_entry('install', '--assets', str(pkg_assets), '--target', TARGET,
+                                        '--root', str(self.root))[0], 0)
+        owner_meta = self.root / 'early-release.json'
+        owner_bytes = b'{"schema":"owner.private.v1","note":"keep"}\n'
+        owner_meta.write_bytes(owner_bytes)
+        owner_meta.chmod(0o600)
+        self.assertEqual(self.run_entry('install', '--assets', str(pkg_assets), '--target', TARGET,
+                                        '--root', str(self.root))[0], 0)
+        self.assertTrue(owner_meta.is_file(), 'packaged reinstall deleted unrelated early-release.json')
+        self.assertEqual(owner_meta.read_bytes(), owner_bytes)
+        self.assertNotIn(str(owner_meta), self.run_entry('remove', '--root', str(self.root))[1]['delete'])
+        assets_root, cfg_path = self.setup_pro(('0.1.2-rc.1', '1' * 40))
+        dl1 = self.download_pro_rc(assets_root, cfg_path, '0.1.2-rc.1', self.base / 'dl-own')
+        self.assertEqual(self.run_entry('install', '--assets', str(dl1), '--target', TARGET,
+                                        '--root', str(self.root))[0], 5)
+        self.assertEqual(owner_meta.read_bytes(), owner_bytes)
+
+    def test_rc_upgrade_enospc_and_interrupted_activation_stay_consistent(self):
+        assets_root, cfg_path = self.setup_pro(('0.1.2-rc.1', '1' * 40), ('0.1.2-rc.2', '2' * 40))
+        dl1 = self.download_pro_rc(assets_root, cfg_path, '0.1.2-rc.1', self.base / 'dl-rc1')
+        dl2 = self.download_pro_rc(assets_root, cfg_path, '0.1.2-rc.2', self.base / 'dl-rc2')
+        self.assertEqual(self.run_entry('install', '--assets', str(dl1), '--target', TARGET,
+                                        '--root', str(self.root))[0], 0)
+        real_replace = entry.installer.replace_private
+        entry.installer.replace_private = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, 'no space'))
+        try:
+            code, value = self.run_entry('install', '--assets', str(dl2), '--target', TARGET, '--root', str(self.root))
+        finally:
+            entry.installer.replace_private = real_replace
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        code, st = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, st.get('version'), st.get('source')), (0, '0.1.2-rc.1', '1' * 40), st)
+        raw2 = (assets_root / 'v0.1.2-rc.2' / f'openwiz-0.1.2-{TARGET}.manifest.json').read_bytes()
+        staged = pull.stage(TARGET, '0.1.2-rc.2', '2' * 40, test_install.sha(raw2), self.root, self.root / 'state')
+        self.assertEqual((staged['version'], staged['activated']), ('0.1.2-rc.2', False))
+        (self.root / 'early-release.json').write_bytes(entry.installer.early_release_bytes(
+            '0.1.2-rc.1', '1' * 40, next_entry={'version': '0.1.2-rc.2', 'source': '2' * 40}))
+        entry.installer.activate_link(self.root / 'state/service/builds' / ('2' * 40), self.root)
+        code, st = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, st.get('version'), st.get('source')), (0, '0.1.2-rc.2', '2' * 40), st)
+
+    def test_install_refuses_downgrade_under_lock_and_allows_reinstall(self):
+        assets_root, cfg_path = self.setup_pro(('0.1.2-rc.1', '1' * 40), ('0.1.3-rc.1', '3' * 40))
+        dl1 = self.download_pro_rc(assets_root, cfg_path, '0.1.2-rc.1', self.base / 'dl-rc1')
+        dl3 = self.download_pro_rc(assets_root, cfg_path, '0.1.3-rc.1', self.base / 'dl-rc3')
+        self.assertEqual(self.run_entry('install', '--assets', str(dl3), '--target', TARGET,
+                                        '--root', str(self.root))[0], 0)
+        code, value = self.run_entry('install', '--assets', str(dl1), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertEqual(self.run_entry('status', '--root', str(self.root))[1]['version'], '0.1.3-rc.1')
+        self.assertEqual(self.run_entry('install', '--assets', str(dl3), '--target', TARGET,
+                                        '--root', str(self.root))[0], 0)
+
+    def test_packaged_install_allows_installing_older_public_version(self):
+        self.publish('v0.1.1', '0.1.1', source='1' * 40)
+        self.publish('v0.1.0', '0.1.0', source='0' * 40)
+        dl1 = self.base / 'dl-pub-011'
+        dl0 = self.base / 'dl-pub-010'
+        self.assertEqual(self.run_entry('download', '--target', TARGET, '--dir', str(dl1), '--version', 'v0.1.1')[0], 0)
+        self.assertEqual(self.run_entry('download', '--target', TARGET, '--dir', str(dl0), '--version', 'v0.1.0')[0], 0)
+        code, value = self.run_entry('install', '--assets', str(dl1), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome'], value['version']), (0, 'installed', '0.1.1'), value)
+        code, value = self.run_entry('install', '--assets', str(dl0), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome'], value.get('version')), (0, 'installed', '0.1.0'), value)
+        code, st = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, st['version'], st['channel']), (0, '0.1.0', 'packaged'), st)
+        self.assertEqual(self.run_entry('install', '--assets', str(dl1), '--target', TARGET, '--root', str(self.root))[0], 0)
+        assets_root, cfg_path = self.setup_pro(('0.1.1-rc.1', 'a' * 40))
+        dl_rc = self.download_pro_rc(assets_root, cfg_path, '0.1.1-rc.1', self.base / 'dl-early-older')
+        code, value = self.run_entry('install', '--assets', str(dl_rc), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome']), (5, 'refused'), value)
+        self.assertIn('downgrade', value['reason'])
+        self.assertEqual(self.run_entry('status', '--root', str(self.root))[1]['version'], '0.1.1')
+
+    def test_early_first_public_install_clears_stale_early_release_metadata(self):
+        self.root.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.root.mkdir(mode=0o700)
+        stale = self.root / 'early-release.json'
+        stale.write_bytes(entry.installer.early_release_bytes('0.1.2-rc.1', '1' * 40))
+        stale.chmod(0o600)
+        assets_root = self.base / 'pro-empty'
+        assets_root.mkdir()
+        self.publish('v0.1.2', '0.1.2', source='2' * 40)
+        self.feed('v0.1.2')
+        self.setup_fake_gh({'logged_in': True, 'status': 200, 'assets': str(assets_root), 'releases': []})
+        dl = self.base / 'dl-early-pub-first'
+        code, value = self.run_entry('download', '--early', '--target', TARGET, '--dir', str(dl))
+        self.assertEqual((code, value['version'], value['origin']), (0, '0.1.2', 'public'), value)
+        code, value = self.run_entry('install', '--assets', str(dl), '--target', TARGET, '--root', str(self.root))
+        self.assertEqual((code, value['outcome'], value['version']), (0, 'installed', '0.1.2'), value)
+        self.assertFalse(stale.exists())
+        code, st = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, st['outcome'], st['version'], st['channel']), (0, 'installed', '0.1.2', 'early'), st)
+
+    def test_early_install_guide_bootstraps_installer_with_early_flag(self):
+        guide = (INSTALL.parents[1] / 'docs/install.md').read_text(encoding='utf-8')
+        section = guide.split('**Early builds', 1)[1].split('\n3. ', 1)[0]
+        self.assertNotIn('"$openwiz"/tools/install/install download --early', section)
+        self.assertIn('git clone', section)
+        self.assertIn('openwiz_early=', section)
+        self.assertLess(section.index('openwiz_early='), section.index('"$openwiz_early"'))
+
+    def test_install_guide_matches_inplace_repair_and_remove_beside_folders(self):
+        assets = self.assets()
+        code, installed = self.run_entry('install', '--assets', str(assets), '--target', TARGET,
+                                         '--root', str(self.root))
+        self.assertEqual((code, installed['outcome'], installed['repaired']), (0, 'installed', False), installed)
+        damaged_file = Path(installed['build']) / 'runtime/openwiz-build.txt'
+        damaged_file.write_bytes(damaged_file.read_bytes() + b'corrupted\n')
+        code, status = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual(code, 5, status)
+        self.assertIn('installed asset mismatch', status['reason'])
+        code, repaired = self.run_entry('install', '--assets', str(assets), '--target', TARGET,
+                                        '--root', str(self.root))
+        self.assertEqual((code, repaired['outcome'], repaired['repaired']), (0, 'installed', True), repaired)
+        code, status = self.run_entry('status', '--root', str(self.root))
+        self.assertEqual((code, status['outcome']), (0, 'installed'), status)
+
+        guide = (INSTALL.parents[1] / 'docs/install.md').read_text(encoding='utf-8')
+        recovery = guide.split('## If it is interrupted or fails', 1)[1].split('## Remove it', 1)[0]
+        self.assertNotIn('installing the same release again refuses the same way', recovery)
+        self.assertNotIn('delete only the `<root>/current` link', recovery)
+        self.assertIn('"repaired": true', recovery)
+
+        removal = guide.split('## Remove it', 1)[1].split('## OpenWiz 0.1.0', 1)[0]
+        self.assertIn('`beside`', removal)
+        self.assertIn('`contracts`', removal)
+        self.assertIn('`.claude-plugin`', removal)
 
 
 if __name__ == '__main__':

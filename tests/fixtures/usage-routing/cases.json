@@ -1,0 +1,178 @@
+[
+  {
+    "id": "syn-behind-over-on-pace",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticPace": "syn-on pace"}, "synthetic-indigo": {"syntheticPace": "syn-behind"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-ahead-yields",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticPace": "syn-ahead"}, "synthetic-indigo": {"syntheticPace": "syn-on pace"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-all-ahead",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticPace": "syn-ahead"}, "synthetic-indigo": {"syntheticPace": "syn-ahead"}},
+        "syntheticExpect": {"syntheticLaunch": null, "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-no-budget-order",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-indigo", "synthetic-jade", "synthetic-amber"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-indigo": {"syntheticSignedIn": false}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-jade", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-ineligible-lanes",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo", "synthetic-jade", "synthetic-violet"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {
+          "synthetic-amber": {"syntheticSignedIn": false, "syntheticPace": "syn-behind"},
+          "synthetic-indigo": {"syntheticReserved": true, "syntheticPace": "syn-behind"},
+          "synthetic-jade": {"syntheticWindowUsedPercent": 100, "syntheticPace": "syn-behind"}
+        },
+        "syntheticExpect": {"syntheticLaunch": "synthetic-violet", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-simulated-day",
+    "syntheticClaim": "syn-B5",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticBudget": {
+      "syntheticLane": "synthetic-amber",
+      "syntheticBaselineAt": "syn-2030-06-12T08:00:00Z",
+      "syntheticBaselineUsedPercent": 10,
+      "syntheticTargetAt": "syn-2030-06-12T20:00:00Z",
+      "syntheticTargetUsedPercent": 60,
+      "syntheticMarginPoints": 5,
+      "syntheticSpendPerLaunchPoints": 12,
+      "syntheticExpectedFinalUsedPercent": 58
+    },
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T09:30:00Z",
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T09:35:00Z",
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T13:00:00Z",
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T16:00:00Z",
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T18:30:00Z",
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-full-window",
+    "syntheticClaim": "syn-B6",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo", "synthetic-jade"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 100}, "synthetic-indigo": {"syntheticReserved": true}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-jade", "syntheticScrollCards": 1, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-usage-limit-start-refusal",
+    "syntheticClaim": "syn-B6",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticEvent": {"kind": "syn-usage-limit-start-refusal", "syntheticLane": "synthetic-amber"},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 1, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-run-limit-outcome",
+    "syntheticClaim": "syn-B6",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticEvent": {"kind": "syn-run-limit-outcome", "syntheticLane": "synthetic-amber"},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 1, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-all-limited",
+    "syntheticClaim": "syn-B6",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 100}, "synthetic-indigo": {"syntheticWindowUsedPercent": 100}},
+        "syntheticExpect": {"syntheticLaunch": null, "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  },
+  {
+    "id": "syn-reset-and-repeat",
+    "syntheticClaim": "syn-B6",
+    "syntheticRoleOrder": ["synthetic-amber", "synthetic-indigo"],
+    "syntheticSteps": [
+      {
+        "syntheticAt": "syn-2030-06-12T12:00:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 100, "syntheticResetsAt": "syn-2030-06-12T13:00:00Z"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 1, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T12:05:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 100, "syntheticResetsAt": "syn-2030-06-12T13:00:00Z"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-indigo", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T13:05:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 0, "syntheticResetsAt": "syn-2030-06-12T14:00:00Z"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 1, "syntheticRunningJobChanged": false}
+      },
+      {
+        "syntheticAt": "syn-2030-06-12T13:10:00Z",
+        "syntheticLanes": {"synthetic-amber": {"syntheticWindowUsedPercent": 0, "syntheticResetsAt": "syn-2030-06-12T14:00:00Z"}},
+        "syntheticExpect": {"syntheticLaunch": "synthetic-amber", "syntheticScrollCards": 0, "syntheticRunningJobChanged": false}
+      }
+    ]
+  }
+]

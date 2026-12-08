@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import functools
 import hashlib
 from html import escape
 import json
@@ -10,18 +12,38 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "tools/release/release"
+_DEFAULT_CLI = CLI
+_CLI_LOCAL = threading.local()
 FIXTURE = ROOT / "tests/fixtures/release/clean/README.md"
+_TEMPLATE_LOCK = threading.Lock()
+_TEMPLATE = None
+_IN_POOL = False
 
 
-def fixture_files():
+def _active_cli():
+    return getattr(_CLI_LOCAL, "cli", None) or CLI
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_fixture_files():
     return {name: content.replace("SYNTHETIC_ENV_PREFIX", "env_")
             for name, content in re.findall(
                 r"^## ([^\n]+)\n\n```text\n(.*?)^```", FIXTURE.read_text(), re.M|re.S)}
+
+
+@functools.lru_cache(maxsize=1)
+def _privacy_check_source():
+    return (ROOT/"tools/privacy-check/check.py").read_text()
+
+
+def fixture_files():
+    return dict(_cached_fixture_files())
 
 
 def copy_fixture(dest):
@@ -37,43 +59,81 @@ def run(args, cwd=None, env=None):
     return subprocess.run([str(a) for a in args], cwd=cwd, env=env, capture_output=True, text=True)
 
 
-class ReleaseCheck(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="release-proof-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.repo = self.root / "source"
-        self.public = self.root / "public"
-        self.stage = self.root / "staging"
-        self.evidence = self.root / "evidence"
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        self.literals = self.root/"named-terms.txt"
-        self.literals.write_text("synthetic-private-name\nsynthetic.private+name\n")
-        self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                        GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
-                        GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
-                        GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
-        for p in (self.public,):
-            p.mkdir()
-            self.git(p, "init", "-q", "-b", "main")
-        (self.public / "README.md").write_text("# Public base\n")
-        self.commit(self.public)
-        self.base = self.git(self.public, "rev-parse", "HEAD").stdout.strip()
-        self.git(self.root, "clone", "-q", self.public, self.repo)
-        self.git(self.repo, "remote", "set-url", "origin", "https://github.com/example-owner/example-release.git")
-        self.git(self.repo, "checkout", "-qb", f"release-{VERSION}")
-        copy_fixture(self.repo)
-        self.commit(self.repo)
-        self.plan = self.root / "plan.json"
-        self.cli = self.root/"fixture-tools/release/release"
-        shutil.copytree(CLI.parent,self.cli.parent,ignore=shutil.ignore_patterns("__pycache__","evidence"))
-        shutil.copytree(ROOT/"tools/privacy-check",self.cli.parent.parent/"privacy-check",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(ROOT/"tools/roadmap",self.cli.parent.parent/"roadmap",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        self.replan()
-        record = """#!/bin/sh
+def _cleanup_template():
+    global _TEMPLATE
+    if _TEMPLATE is not None:
+        _TEMPLATE["tmp"].cleanup()
+        _TEMPLATE = None
+
+
+atexit.register(_cleanup_template)
+
+
+def _build_release_check_template():
+    tmp = tempfile.TemporaryDirectory(prefix="release-proof-template-")
+    root = Path(tmp.name)
+    repo = root / "source"
+    public = root / "public"
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    (root / "named-terms.txt").write_text("synthetic-private-name\nsynthetic.private+name\n")
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
+               GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
+               GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
+    real_git = shutil.which("git")
+    real_mkdir = shutil.which("mkdir")
+    real_chmod = shutil.which("chmod")
+
+    def git_cmd(target, *args):
+        result = run([real_git, "-C", target, *args], env=env)
+        if result.returncode != 0:
+            raise AssertionError(result.stderr)
+        return result
+
+    public.mkdir()
+    git_cmd(public, "init", "-q", "-b", "main")
+    (public / "README.md").write_text("# Public base\n")
+    git_cmd(public, "add", ".")
+    git_cmd(public, "commit", "-qm", "Synthetic fixture")
+    base = git_cmd(public, "rev-parse", "HEAD").stdout.strip()
+    git_cmd(root, "clone", "-q", public, repo)
+    git_cmd(repo, "remote", "set-url", "origin", "https://github.com/example-owner/example-release.git")
+    git_cmd(repo, "checkout", "-qb", f"release-{VERSION}")
+    copy_fixture(repo)
+    git_cmd(repo, "add", ".")
+    git_cmd(repo, "commit", "-qm", "Synthetic fixture")
+    cli = root / "fixture-tools/release/release"
+    shutil.copytree(_DEFAULT_CLI.parent, cli.parent, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
+    shutil.copytree(ROOT / "tools/privacy-check", cli.parent.parent / "privacy-check",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "tools/roadmap", cli.parent.parent / "roadmap",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    files, reviews = [], []
+    for p in sorted(repo.rglob("*")):
+        if ".git" in p.relative_to(repo).parts or not p.is_file():
+            continue
+        path = p.relative_to(repo).as_posix()
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        files.append({"path": path, "source": path, "sha256": digest})
+        if p.suffix == ".md":
+            reviews.append({"path": path, "sha256": digest, "claims": [
+                {"text": line, "status": ("context" if line.startswith("kind:") else line.split(":", 1)[0].lower()),
+                 "evidence": "docs/evidence/check.md#fixture"}
+                for line in p.read_text().splitlines()
+                if line.startswith(("Fixture-tested:", "Unverified:", "Live-observation:", "Source-inspection:",
+                                    "Context:", "kind:"))]})
+    data = {"schema": "openwiz.release-plan.v1", "version": VERSION, "public_base": base,
+            "identity": {"name": "Synthetic", "email": "123+fixture@users.noreply.github.com"},
+            "files": files, "claim_reviews": reviews, "live_pending": 0}
+    plan_json = json.dumps(data)
+    (root / "plan.json").write_text(plan_json)
+    git_root = git_cmd(repo, "rev-list", "--max-parents=0", "HEAD").stdout.strip()
+    anchor = git_cmd(repo, "rev-parse", "HEAD^").stdout.strip()
+    policy = re.sub(r"^PUBLIC_ROOT = .*", f"PUBLIC_ROOT = {git_root!r}", _privacy_check_source(), flags=re.M)
+    policy = re.sub(r"^PUBLIC_ANCHOR = .*", f"PUBLIC_ANCHOR = {anchor!r}", policy, flags=re.M)
+    (cli.parent.parent / "privacy-check/check.py").write_text(policy)
+    record = """#!/bin/sh
 json() {
   case $1 in
     *[\\"\\\\]*|*[[:cntrl:]]*) ;;
@@ -95,7 +155,7 @@ cwd=$(pwd -P)
   for a in "$@"; do printf %s "$sep"; json "$a"; sep=,; done
   printf '],"cwd":'; json "$cwd"; printf '}\\n'; } >> "$RELEASE_CALLS"
 """
-        git = record+"""for a in "$@"; do
+    git = record + """for a in "$@"; do
   case $a in push|tag|fetch) exit 97 ;; esac
 done
 last= previous=
@@ -112,81 +172,180 @@ fi
 if [ -n "$FLIP_EXPORT_MODE" ]; then
   REAL_GIT update-index --chmod=+x README.md || exit
 fi
-""".replace("REAL_GIT", "'"+shutil.which("git")+"'")
-        recorder = '''#!RUNNING_PYTHON -IS
-import json, os, sys
-name = os.path.basename(sys.argv[0])
+""".replace("REAL_GIT", "'" + real_git + "'")
+    cargo_exact = '''#!RUNNING_PYTHON -IS
+import os, re, sys
 args = sys.argv[1:]
-with open(os.environ["RELEASE_CALLS"], "a") as f:
-    f.write(json.dumps({"tool":name,"args":args,"cwd":os.getcwd()})+"\\n")
-if os.environ.get("FAIL_TOOL") == name:
-    print("synthetic tool failure",file=sys.stderr)
-    sys.exit(42)
-if name == "npm" and os.path.basename(os.getcwd()) == "site":
-    phase = "test" if args == ["test"] else "build"
-    if os.environ.get("FAIL_SITE") == phase:
-        print("synthetic site failure",file=sys.stderr)
-        sys.exit(44)
-    if phase == "test":
-        n = 0 if os.environ.get("ZERO_SITE_TESTS") else 1
-        for suite in range(1 if os.environ.get("PARTIAL_SITE_TESTS") else 2):
-            print(f"# tests {n}\\n# pass {n}\\n# fail 0")
-if name == "cargo":
-    if args[:1] == ["build"]:
-        if os.environ.get("DIRTY_BUILD"):
-            with open("Cargo.toml","a") as f:
-                f.write("\\n# Synthetic build changed a tracked file\\n")
-        target = os.path.join(os.environ["CARGO_TARGET_DIR"],"release")
-        os.makedirs(target, exist_ok=True)
-        binary = os.path.join(target,"openwiz")
-        with open(binary,"w") as f:
-            if os.environ.get("HELP_TRAILING"):
-                f.write("#!/bin/sh\\nprintf 'Usage: openwiz --help \\\\n'\\n")
-            else:
-                f.write("#!/bin/sh\\nprintf 'Usage: openwiz --help\\\\n'\\n")
-        os.chmod(binary, 0o755)
-    if args[:1] == ["test"]:
-        plant = "regression-failure.txt"
-        if os.path.exists(plant) and open(plant).read() in args:
-            print("synthetic regression failure",file=sys.stderr)
-            sys.exit(43)
-        if "--exact" in args:
-            # Like a compiler, the fake runs the approved body: a nonce panic in
-            # the target's sources fails, printing the nonce, unless a
-            # proof-replacing attribute macro discards that body (review R3).
-            import re
-            folder = os.path.join("tests", args[args.index("--test")+1])
-            for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-                text = open(os.path.join(folder, f)).read()
-                nonce = re.search(r'panic!\\("([0-9a-f]{32})"\\)', text)
-                if nonce and "#[replace_proof::supply]" not in text:
-                    if os.environ.get("NONCE_NO_RESULT"):
-                        print("error[E0425]: synthetic compile error", file=sys.stderr)
-                        sys.exit(101)
-                    shown = "another panic" if os.environ.get("NONCE_SILENT") else nonce[1]
-                    print(f"---- {args[-1]} stdout ----\\npanicked at {f}:\\n{shown}\\n\\n"
-                          "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out")
-                    sys.exit(101)
-        if os.environ.get("REGRESSION_ZERO") and args[-1] not in ("--locked",):
-            print("test result: ok. 0 passed; 0 failed")
-            sys.exit(0)
-        n = 0 if os.environ.get("ZERO_TESTS") else 1
-        print(f"test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
-if name == "node":
-    plant = "../../regression-failure.txt"
-    if os.path.exists(plant) and open(plant).read() == "browser":
-        sys.exit(43)
-    tests = os.environ.get("BROWSER_TESTS","4")
-    passed = os.environ.get("BROWSER_PASSED","4")
-    print(f"# tests {tests}\\n# pass {passed}\\n# fail 0")
+folder = os.path.join("tests", args[args.index("--test") + 1])
+for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+    text = open(os.path.join(folder, f)).read()
+    nonce = re.search(r'panic!\\("([0-9a-f]{32})"\\)', text)
+    if nonce and "#[replace_proof::supply]" not in text:
+        if os.environ.get("NONCE_NO_RESULT"):
+            print("error[E0425]: synthetic compile error", file=sys.stderr)
+            sys.exit(101)
+        shown = "another panic" if os.environ.get("NONCE_SILENT") else nonce[1]
+        print(f"---- {args[-1]} stdout ----\\npanicked at {f}:\\n{shown}\\n\\n"
+              "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out")
+        sys.exit(101)
+if os.environ.get("REGRESSION_ZERO") and args[-1] not in ("--locked",):
+    print("test result: ok. 0 passed; 0 failed")
+    sys.exit(0)
+n = 0 if os.environ.get("ZERO_TESTS") else 1
+print(f"test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
 '''.replace("RUNNING_PYTHON", sys.executable)
-        for name,script in (("git",git),("gh",record+"exit 98\n"),
-                            ("cargo",recorder),("npm",recorder),("node",recorder)):
-            p = self.bin / name
-            p.write_text(script)
-            p.chmod(0o755)
-        self.env.update(PATH=str(self.bin)+os.pathsep+self.env["PATH"],
-                        RELEASE_CALLS=str(self.root/"calls.jsonl"))
+    cargo = record + """if [ "${FAIL_TOOL:-}" = cargo ]; then
+  printf 'synthetic tool failure\\n' >&2
+  exit 42
+fi
+if [ "${1:-}" = build ]; then
+  if [ -n "${DIRTY_BUILD:-}" ]; then
+    printf '\\n# Synthetic build changed a tracked file\\n' >> Cargo.toml
+  fi
+  target="$CARGO_TARGET_DIR/release"
+  REAL_MKDIR -p "$target"
+  binary="$target/openwiz"
+  if [ -n "${HELP_TRAILING:-}" ]; then
+    printf '%s\n' '#!/bin/sh' "printf 'Usage: openwiz --help \\n'" > "$binary"
+  else
+    printf '%s\n' '#!/bin/sh' "printf 'Usage: openwiz --help\\n'" > "$binary"
+  fi
+  REAL_CHMOD 0755 "$binary"
+elif [ "${1:-}" = test ]; then
+  if [ -f regression-failure.txt ]; then
+    IFS= read -r plant < regression-failure.txt || true
+    for a in "$@"; do
+      if [ "$a" = "$plant" ]; then
+        printf 'synthetic regression failure\\n' >&2
+        exit 43
+      fi
+    done
+  fi
+  last=
+  for a in "$@"; do
+    if [ "$a" = "--exact" ]; then
+      exec RUNNING_PYTHON -IS "$0.exact" "$@"
+    fi
+    last=$a
+  done
+  if [ -n "${REGRESSION_ZERO:-}" ] && [ "$last" != "--locked" ]; then
+    printf 'test result: ok. 0 passed; 0 failed\\n'
+    exit 0
+  fi
+  n=1
+  [ -n "${ZERO_TESTS:-}" ] && n=0
+  printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\\n' "$n"
+fi
+""".replace("REAL_MKDIR", "'" + real_mkdir + "'").replace("REAL_CHMOD", "'" + real_chmod + "'").replace(
+        "RUNNING_PYTHON", "'" + sys.executable + "'")
+    npm = record + """if [ "${FAIL_TOOL:-}" = npm ]; then
+  printf 'synthetic tool failure\\n' >&2
+  exit 42
+fi
+if [ "${cwd##*/}" = site ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = test ]; then
+    phase=test
+  else
+    phase=build
+  fi
+  if [ "${FAIL_SITE:-}" = "$phase" ]; then
+    printf 'synthetic site failure\\n' >&2
+    exit 44
+  fi
+  if [ "$phase" = test ]; then
+    n=1
+    [ -n "${ZERO_SITE_TESTS:-}" ] && n=0
+    printf '# tests %s\\n# pass %s\\n# fail 0\\n' "$n" "$n"
+    if [ -z "${PARTIAL_SITE_TESTS:-}" ]; then
+      printf '# tests %s\\n# pass %s\\n# fail 0\\n' "$n" "$n"
+    fi
+  fi
+fi
+"""
+    node = record + """if [ "${FAIL_TOOL:-}" = node ]; then
+  printf 'synthetic tool failure\\n' >&2
+  exit 42
+fi
+if [ -f ../../regression-failure.txt ]; then
+  IFS= read -r plant < ../../regression-failure.txt || true
+  if [ "$plant" = browser ]; then
+    exit 43
+  fi
+fi
+printf '# tests %s\\n# pass %s\\n# fail 0\\n' "${BROWSER_TESTS:-4}" "${BROWSER_PASSED:-4}"
+"""
+    for name, script in (("git", git), ("gh", record + "exit 98\n"), ("cargo", cargo),
+                         ("cargo.exact", cargo_exact), ("npm", npm), ("node", node)):
+        p = bin_dir / name
+        p.write_text(script)
+        p.chmod(0o755)
+    return {"tmp": tmp, "root": root, "base": base, "plan_json": plan_json}
+
+
+def _release_check_template():
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        with _TEMPLATE_LOCK:
+            if _TEMPLATE is None:
+                _TEMPLATE = _build_release_check_template()
+    return _TEMPLATE
+
+
+class ReleaseCheck(unittest.TestCase):
+    def setUp(self):
+        tpl = _release_check_template()
+        self.tmp = tempfile.TemporaryDirectory(prefix="release-proof-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copytree(tpl["root"], self.root, dirs_exist_ok=True)
+        self.repo = self.root / "source"
+        self.public = self.root / "public"
+        self.stage = self.root / "staging"
+        self.evidence = self.root / "evidence"
+        self.bin = self.root / "bin"
+        self.literals = self.root / "named-terms.txt"
+        self.plan = self.root / "plan.json"
+        self.cli = self.root / "fixture-tools/release/release"
+        active_cli = _active_cli()
+        if active_cli != _DEFAULT_CLI:
+            shutil.rmtree(self.cli.parent)
+            shutil.copytree(active_cli.parent, self.cli.parent, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
+        self.base = tpl["base"]
+        self.data = json.loads(tpl["plan_json"])
+        self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
+                        GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
+                        GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com",
+                        PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                        RELEASE_CALLS=str(self.root / "calls.jsonl"))
+
+    def run_isolated(self, cases, fn):
+        items = list(cases)
+        workers = 1 if _IN_POOL else min(len(items), max(1, cpus()))
+        if workers <= 1:
+            for item in items:
+                with self.subTest(case=item):
+                    case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+                    case.setUp()
+                    try:
+                        fn(case, item)
+                    finally:
+                        case.doCleanups()
+            return
+
+        def one(item):
+            case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+            case.setUp()
+            try:
+                fn(case, item)
+            finally:
+                case.doCleanups()
+
+        with ThreadPoolExecutor(workers) as pool:
+            futures = [(item, pool.submit(one, item)) for item in items]
+            for item, future in futures:
+                with self.subTest(case=item):
+                    future.result()
 
     def git(self, repo, *args):
         r = run([shutil.which("git"), "-C", repo, *args], env=self.env)
@@ -238,7 +397,7 @@ if name == "node":
         head = self.head if history else "HEAD"
         root = self.git(repo,"rev-list","--max-parents=0",head).stdout.strip()
         anchor = getattr(self,"history_anchor",None) or self.git(repo,"rev-parse",head+"^").stdout.strip()
-        policy = (ROOT/"tools/privacy-check/check.py").read_text()
+        policy = _privacy_check_source()
         policy = re.sub(r"^PUBLIC_ROOT = .*",f"PUBLIC_ROOT = {root!r}",policy,flags=re.M)
         policy = re.sub(r"^PUBLIC_ANCHOR = .*",f"PUBLIC_ANCHOR = {anchor!r}",policy,flags=re.M)
         (self.cli.parent.parent/"privacy-check/check.py").write_text(policy)
@@ -397,11 +556,13 @@ if name == "node":
             ("0.0.1-D4", "Fixture-tested: Works with whatever room-cli version CloudRoom ships."),
             ("0.0.3-R2", "Fixture-tested: Before you send, it shows the effects."),
         ]
-        for finding,text in cases:
-            with self.subTest(finding=finding):
-                self.outputs_clear()
-                self.plant("README.md","# Synthetic\n\n"+text+"\n")
-                self.refused(finding)
+
+        def check_case(case, item):
+            finding, text = item
+            case.plant("README.md", "# Synthetic\n\n" + text + "\n")
+            case.refused(finding)
+
+        self.run_isolated(cases, check_case)
 
     def test_historical_date_identity_help_and_count(self):
         self.plant("CHANGELOG.md","# Changelog\n\n## 0.0.99 — unreleased\n")
@@ -430,29 +591,28 @@ if name == "node":
 
     def test_privacy_scan_every_file_and_bad_links(self):
         cases = [
-            ("secret", "ghp_"+"SYNTHETICVALUE"*3),
-            ("personal", "/Users/synthetic-owner/notes"),
-            ("identifier", "thr_syntheticprivate123"),
-            ("private-link", "https://github.com/synthetic/ClosedWiz/issues/7"),
-            ("private-link", "https://private.example.net/account"),
-            ("private-link: private URL", "Fixture-tested: https://github.com/%252570rivate/synthetic"),
-            ("internal", "Sol round 3, ticket 123, sheet WS-5"),
-            ("link", "[missing](missing.md)"),
-            ("link", "[missing anchor](docs/evidence/check.md#absent)"),
-            ("link", "<img src=\"missing.png\">"),
-            ("link", "[broken][ref]\n\n[ref]: missing.md"),
-            ("claim", "This command works with a real account."),
-            ("claim", "#This command works with a real account."),
+            ("secret", "README.md", "# Synthetic\n\nghp_"+"SYNTHETICVALUE"*3+"\n"),
+            ("personal", "README.md", "# Synthetic\n\n/Users/synthetic-owner/notes\n"),
+            ("identifier", "README.md", "# Synthetic\n\nthr_syntheticprivate123\n"),
+            ("private-link", "README.md", "# Synthetic\n\nhttps://github.com/synthetic/ClosedWiz/issues/7\n"),
+            ("private-link", "README.md", "# Synthetic\n\nhttps://private.example.net/account\n"),
+            ("private-link: private URL", "README.md", "# Synthetic\n\nFixture-tested: https://github.com/%252570rivate/synthetic\n"),
+            ("internal", "README.md", "# Synthetic\n\nSol round 3, ticket 123, sheet WS-5\n"),
+            ("link", "README.md", "# Synthetic\n\n[missing](missing.md)\n"),
+            ("link", "README.md", "# Synthetic\n\n[missing anchor](docs/evidence/check.md#absent)\n"),
+            ("link", "README.md", "# Synthetic\n\n<img src=\"missing.png\">\n"),
+            ("link", "README.md", "# Synthetic\n\n[broken][ref]\n\n[ref]: missing.md\n"),
+            ("claim", "README.md", "# Synthetic\n\nThis command works with a real account.\n"),
+            ("claim", "README.md", "# Synthetic\n\n#This command works with a real account.\n"),
+            ("secret", "src/note.txt", ("x"*99+"\n")*11_000+"\nghp_"+"SYNTHETICVALUE"*3),
         ]
-        for finding,text in cases:
-            with self.subTest(finding=finding):
-                self.outputs_clear()
-                self.plant("README.md","# Synthetic\n\n"+text+"\n")
-                self.refused(finding)
-        self.outputs_clear()
-        self.plant("README.md",fixture_files()["README.md"])
-        self.plant("src/note.txt",("x"*99+"\n")*11_000+"\nghp_"+"SYNTHETICVALUE"*3)
-        self.refused("secret")
+
+        def check_case(case, item):
+            finding, path, content = item
+            case.plant(path, content)
+            case.refused(finding)
+
+        self.run_isolated(cases, check_case)
 
     def test_public_rust_environment_names_pass_without_scan_exceptions(self):
         source = fixture_files()["src/main.rs"]
@@ -473,23 +633,28 @@ fn env_configuration_value() {}
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_numeric_colour_literals_pass_without_scan_exceptions(self):
-        for path, template in (
-            ("tools/war-room/styles/fixture.css", ".fixture {{ color: {colour}; }}"),
-            ("docs/assets/fixture.svg", '<svg><path fill="{colour}"/></svg>'),
-            ("tools/war-room/test/fixture.mjs", "const style = {{ background: '{colour}' }};"),
-            ("tools/war-room/src/fixture.tsx", 'const style = {{ color: "{colour}" }};'),
-            ("tools/war-room/fixture.html", '<div style="color: {colour};"></div>'),
-            ("docs/assets/fixture.svg", '<svg style="fill: {colour};"/>'),
-            ("docs/assets/fixture.svg", '<svg><style>path {{ fill: {colour}; }}</style></svg>'),
-            ("tools/war-room/styles/fixture.css", ".fixture {{ border: 1px solid {colour}; }}"),
-        ):
-            for colour in ("#123", "#1234", "#151719", "#12345678"):
-                with self.subTest(path=path, colour=colour):
-                    self.outputs_clear()
-                    self.reset_fixture()
-                    self.plant(path, template.format(colour=colour) + "\n")
-                    result = self.check()
-                    self.assertEqual(result.returncode, 0, result.stderr)
+        cases = [
+            (path, template, colour)
+            for path, template in (
+                ("tools/war-room/styles/fixture.css", ".fixture {{ color: {colour}; }}"),
+                ("docs/assets/fixture.svg", '<svg><path fill="{colour}"/></svg>'),
+                ("tools/war-room/test/fixture.mjs", "const style = {{ background: '{colour}' }};"),
+                ("tools/war-room/src/fixture.tsx", 'const style = {{ color: "{colour}" }};'),
+                ("tools/war-room/fixture.html", '<div style="color: {colour};"></div>'),
+                ("docs/assets/fixture.svg", '<svg style="fill: {colour};"/>'),
+                ("docs/assets/fixture.svg", '<svg><style>path {{ fill: {colour}; }}</style></svg>'),
+                ("tools/war-room/styles/fixture.css", ".fixture {{ border: 1px solid {colour}; }}"),
+            )
+            for colour in ("#123", "#1234", "#151719", "#12345678")
+        ]
+
+        def check_case(case, item):
+            path, template, colour = item
+            case.plant(path, template.format(colour=colour) + "\n")
+            result = case.check()
+            case.assertEqual(result.returncode, 0, result.stderr)
+
+        self.run_isolated(cases, check_case)
 
     def test_settings_local_ignore_entries_pass_without_scan_exceptions(self):
         self.plant(".gitignore", "settings.local\n.claude/settings.local.json\n/.claude/settings.local.json\n")
@@ -532,15 +697,16 @@ fn env_configuration_value() {}
             ("personal", ".gitignore", "server.local\n"),
             ("personal", ".gitignore", "# connect to settings.local\n"),
         ]
-        for rule, path, text in cases:
-            with self.subTest(rule=rule, path=path, text=text):
-                self.outputs_clear()
-                self.reset_fixture()
-                self.plant(path, text + "\n")
-                self.refused(rule)
-                if text == "thr" + "_short_suffix":
-                    self.assertEqual((self.evidence/"open-development-privacy.log").read_text(),
-                        'T1 tree:"src/ids.txt":1\nT1 commit-tree-1:"src/ids.txt":1\nliterals: used\n')
+
+        def check_case(case, item):
+            rule, path, text = item
+            case.plant(path, text + "\n")
+            case.refused(rule)
+            if text == "thr" + "_short_suffix":
+                case.assertEqual((case.evidence/"open-development-privacy.log").read_text(),
+                    'T1 tree:"src/ids.txt":1\nT1 commit-tree-1:"src/ids.txt":1\nliterals: used\n')
+
+        self.run_isolated(cases, check_case)
 
     def test_invalid_inputs_and_checks_fail_closed(self):
         for tool in ("cargo",):
@@ -583,7 +749,7 @@ fn env_configuration_value() {}
 
     def test_no_python_cache_written_outside_outputs(self):
         runner = self.root/"runner"
-        shutil.copytree(CLI.parent,runner,ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(_active_cli().parent,runner,ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(self.cli.parent.parent/"privacy-check",self.root/"privacy-check",ignore=shutil.ignore_patterns("__pycache__"))
         result = run(["python3",runner/"release","check",VERSION,"--repo",self.repo,
                       "--plan",self.plan,"--staging",self.stage,
@@ -881,18 +1047,20 @@ fn env_configuration_value() {}
             ("docs/links.md", '# Links\n\nFixture-tested: [Public documentation](https://docs.github.com/en).\n',
              "https://docs.github.com/en"),
         ]
-        for path,text,url in cases:
-            with self.subTest(path=path):
-                self.outputs_clear()
-                self.reset_fixture()
-                self.plant(path,text)
-                self.refused("private-link: unreviewed host")
-                self.outputs_clear()
-                self.allow_url(path,url)
-                result = self.check()
-                self.assertEqual(result.returncode,0,result.stderr)
-                report = json.loads((self.evidence/"report.json").read_text())
-                self.assertEqual(report["scan_exceptions"],[{k:v for k,v in self.data["scan_exceptions"][0].items() if k != "value"}])
+
+        def check_case(case, item):
+            path, text, url = item
+            case.plant(path, text)
+            case.refused("private-link: unreviewed host")
+            case.outputs_clear()
+            case.allow_url(path, url)
+            result = case.check()
+            case.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((case.evidence/"report.json").read_text())
+            case.assertEqual(report["scan_exceptions"],
+                             [{k: v for k, v in case.data["scan_exceptions"][0].items() if k != "value"}])
+
+        self.run_isolated(cases, check_case)
 
     def test_url_exception_decoding_and_angle_destinations_agree(self):
         path = "docs/links.md"
@@ -902,19 +1070,21 @@ fn env_configuration_value() {}
             ("https://docs.github.com/synthetic)%2520path?a=1&amp;b=2",
              "https://docs.github.com/synthetic)%20path?a=1&b=2"),
         ]
-        for source,reviewed in cases:
-            with self.subTest(url=source):
-                self.outputs_clear()
-                self.plant(path,f'# Links\n\nFixture-tested: [Synthetic](<{source}>).\n')
-                self.allow_url(path,reviewed)
-                result = self.check()
-                self.assertEqual(result.returncode,0,result.stderr)
-                report = json.loads((self.evidence/"report.json").read_text())
-                self.assertEqual(report["status"],"pass")
-                self.assertEqual(len(report["scan_exceptions"]),1)
-                self.outputs_clear()
-                self.allow_url(path,reviewed+"-other")
-                self.refused("private-link: unreviewed host")
+
+        def check_case(case, item):
+            source, reviewed = item
+            case.plant(path, f'# Links\n\nFixture-tested: [Synthetic](<{source}>).\n')
+            case.allow_url(path, reviewed)
+            result = case.check()
+            case.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((case.evidence/"report.json").read_text())
+            case.assertEqual(report["status"], "pass")
+            case.assertEqual(len(report["scan_exceptions"]), 1)
+            case.outputs_clear()
+            case.allow_url(path, reviewed+"-other")
+            case.refused("private-link: unreviewed host")
+
+        self.run_isolated(cases, check_case)
 
     def test_reviewed_destination_does_not_hide_other_urls(self):
         path = "docs/links.md"
@@ -928,13 +1098,14 @@ fn env_configuration_value() {}
             "[S](<https://github.com/a https://intranet.synthetic-corp.net/x>)",
             "[S](<HTTPS://github.com/a)https://intranet.synthetic-corp.net/x>)",
         ]
-        for markdown in cases:
-            with self.subTest(markdown=markdown):
-                self.outputs_clear()
-                self.plant(path,f'# Links\n\nFixture-tested: {markdown}\n')
-                if reviewed in markdown:
-                    self.allow_url(path,reviewed)
-                self.refused("private-link: unreviewed host")
+
+        def check_case(case, markdown):
+            case.plant(path, f'# Links\n\nFixture-tested: {markdown}\n')
+            if reviewed in markdown:
+                case.allow_url(path, reviewed)
+            case.refused("private-link: unreviewed host")
+
+        self.run_isolated(cases, check_case)
 
     def test_url_exceptions_cannot_authorize_private_or_credential_urls(self):
         cases = [
@@ -947,12 +1118,14 @@ fn env_configuration_value() {}
             ("https://docs.github.com/home/synthetic", "private URL"),
             ("https://docs.github.com/%70rivate/synthetic", "private URL"),
         ]
-        for url,reason in cases:
-            with self.subTest(url=url):
-                self.outputs_clear()
-                self.plant("docs/links.md",f'# Links\n\nFixture-tested: [Synthetic]({url}).\n')
-                self.allow_url("docs/links.md",url)
-                self.refused("private-link: "+reason)
+
+        def check_case(case, item):
+            url, reason = item
+            case.plant("docs/links.md", f'# Links\n\nFixture-tested: [Synthetic]({url}).\n')
+            case.allow_url("docs/links.md", url)
+            case.refused("private-link: "+reason)
+
+        self.run_isolated(cases, check_case)
 
     def test_reviewed_url_exceptions_refuse_stale_duplicate_or_unused_entries(self):
         url = "http://www.w3.org/2000/svg"
@@ -1045,45 +1218,47 @@ fn env_configuration_value() {}
                 self.refused(reason)
 
     def test_reserved_credential_urls_need_exact_review(self):
-        for host in ("example.invalid","synthetic.example","example.com"):
-            with self.subTest(host=host):
-                self.outputs_clear()
-                url = f"https://synthetic-user:synthetic-pass@{host}/v1/threads"
-                self.plant("src/diag.rs",f'const SYNTHETIC_URL: &str = "{url}";\n')
-                self.refused("URL credentials")
-                self.outputs_clear()
-                self.allow_url("src/diag.rs",url)
-                if host == "example.com":
-                    self.data["scan_exceptions"].append(dict(self.data["scan_exceptions"][0],
-                        rule="personal",value="synthetic-pass@example.com"))
-                    self.save_plan()
-                result = self.check()
-                self.assertEqual(result.returncode,0,result.stderr)
-                self.outputs_clear()
-                self.data["scan_exceptions"][0]["value"] = url+"-other"
-                self.save_plan()
-                self.refused("URL credentials")
-                self.outputs_clear()
-                self.allow_url("src/diag.rs",url)
-                self.data["scan_exceptions"][0]["sha256"] = "f"*64
-                self.save_plan()
-                self.refused("stale scan exception")
+        def check_host(case, host):
+            url = f"https://synthetic-user:synthetic-pass@{host}/v1/threads"
+            case.plant("src/diag.rs", f'const SYNTHETIC_URL: &str = "{url}";\n')
+            case.refused("URL credentials")
+            case.outputs_clear()
+            case.allow_url("src/diag.rs", url)
+            if host == "example.com":
+                case.data["scan_exceptions"].append(dict(case.data["scan_exceptions"][0],
+                    rule="personal", value="synthetic-pass@example.com"))
+                case.save_plan()
+            result = case.check()
+            case.assertEqual(result.returncode, 0, result.stderr)
+            case.outputs_clear()
+            case.data["scan_exceptions"][0]["value"] = url+"-other"
+            case.save_plan()
+            case.refused("URL credentials")
+            case.outputs_clear()
+            case.allow_url("src/diag.rs", url)
+            case.data["scan_exceptions"][0]["sha256"] = "f"*64
+            case.save_plan()
+            case.refused("stale scan exception")
+
+        self.run_isolated(("example.invalid", "synthetic.example", "example.com"), check_host)
 
     def test_credential_url_exceptions_cannot_extend_reserved_domain_scope(self):
-        for host in ("github.com","notexample.com","example.com.attacker.invalid.test", "example.invalid.test", "example.example.test"):
-            with self.subTest(host=host):
-                self.outputs_clear()
-                url = f"https://synthetic-user:synthetic-pass@{host}/synthetic"
-                self.plant("src/diag.rs",f'const SYNTHETIC_URL: &str = "{url}";\n')
-                self.allow_url("src/diag.rs",url)
-                self.refused("URL credentials")
-        for url,reason in (("ftp://synthetic-user:synthetic-pass@example.invalid/synthetic","unknown scheme"),
-                           ("https://synthetic-user:synthetic-pass@example.invalid/private/synthetic","private URL")):
-            with self.subTest(url=url):
-                self.outputs_clear()
-                self.plant("src/diag.rs",f'const SYNTHETIC_URL: &str = "{url}";\n')
-                self.allow_url("src/diag.rs",url)
-                self.refused(reason)
+        cases = [
+            (f"https://synthetic-user:synthetic-pass@{host}/synthetic", "URL credentials")
+            for host in ("github.com", "notexample.com", "example.com.attacker.invalid.test",
+                         "example.invalid.test", "example.example.test")
+        ] + [
+            ("ftp://synthetic-user:synthetic-pass@example.invalid/synthetic", "unknown scheme"),
+            ("https://synthetic-user:synthetic-pass@example.invalid/private/synthetic", "private URL"),
+        ]
+
+        def check_case(case, item):
+            url, reason = item
+            case.plant("src/diag.rs", f'const SYNTHETIC_URL: &str = "{url}";\n')
+            case.allow_url("src/diag.rs", url)
+            case.refused(reason)
+
+        self.run_isolated(cases, check_case)
 
 
     def test_historical_exception_does_not_replace_date_or_evidence_checks(self):
@@ -1116,7 +1291,150 @@ def load_tests(loader, tests, pattern):
     return tests
 
 
+_RELEASE_DIR = str(Path(__file__).resolve().parent)
+if sys.path[:1] != [_RELEASE_DIR]:
+    sys.path.insert(0, _RELEASE_DIR)
 from test_export_review import ExportFindings
+
+HEAVIEST_FIRST = (
+    "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish",
+    "test_candidate.Candidate.test_2127_evaluate_gives_each_publish_precondition_publish_refuses_before_its_first_write",
+    "test_candidate.Candidate.test_private_or_unrelated_source_and_absent_cutover_refuse",
+    "test_candidate.Candidate.test_any_mismatched_readback_blocks_success_and_is_never_retried",
+    "test_candidate.Candidate.test_r11_only_a_revocation_posted_after_its_record_revokes_it",
+    "test_candidate.Candidate.test_missing_failed_unreadable_or_untrusted_ci_and_privacy_refuse",
+    "test_candidate.Candidate.test_each_risk_category_without_its_live_result_refuses",
+    "test_candidate.EarlyPublish.test_early_publish_lead_time_report_under_and_over_72h_never_blocks",
+    "test_candidate.Candidate.test_r12_preparing_the_same_candidate_refreshes_its_supporting_inputs",
+    "test_candidate.EarlyPublish.test_unconfigured_path_unchanged_and_invalid_repo_or_failed_gate_writes_nothing",
+    "test_candidate.Candidate.test_r3_kit_authority_must_name_this_scope_and_still_apply",
+    "test_candidate.EarlyPublish.test_early_publish_uncertain_write_inspects_without_blind_retry",
+    "test_candidate.Candidate.test_2552_the_tag_reads_back_as_the_intended_annotated_object",
+    "test_candidate.Waiver.test_a_revocation_added_by_editing_an_older_comment_refuses",
+    "test_candidate.Candidate.test_prepare_refuses_each_broken_binding_and_publish_its_prewrite_checks",
+    "test_candidate.Candidate.test_rl6_curated_notes_pass_every_gate_and_publish_exactly",
+)
+HEAVIEST_RANK = {name: index for index, name in enumerate(HEAVIEST_FIRST)}
+CLASS_PRIORITY = (
+    ("test_candidate.Rehearsal.", 10),
+    ("test_candidate.Candidate.", 20),
+    ("test_candidate.EarlyPublish.", 30),
+    ("test_candidate.Waiver.", 40),
+    ("test_backfill.", 50),
+    ("test_candidate.Notes.", 60),
+    ("__main__.ReleaseCheck.", 70),
+    ("test_entry.", 80),
+    ("test_publish.", 85),
+    ("live_smoke_test_receipt.", 90),
+    ("test_review.", 95),
+    ("test_open.", 100),
+    ("test_help.", 105),
+)
+
+
+def _test_priority(test):
+    tid = test.id()
+    if tid in HEAVIEST_RANK:
+        return (0, HEAVIEST_RANK[tid], tid)
+    for prefix, rank in CLASS_PRIORITY:
+        if tid.startswith(prefix):
+            return (1, rank, tid)
+    return (2, 999, tid)
+
+
+def prioritize_tests(tests):
+    return sorted(tests, key=_test_priority)
+
+
+class ReleaseRunner(unittest.TestCase):
+    def test_scheduler_starts_slowest_suites_first_without_dropping_tests(self):
+        tests = collect_tests()
+        ordered = prioritize_tests(tests)
+        self.assertEqual(len(ordered), len(tests))
+        self.assertEqual({t.id() for t in ordered}, {t.id() for t in tests})
+        positions = {t.id(): index for index, t in enumerate(ordered)}
+        rehearsal = "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish"
+        self.assertLess(positions[rehearsal], 8, f"slowest rehearsal test queued at position {positions[rehearsal]}")
+        for fast in (t.id() for t in ordered if ".ExportFindings." in t.id()):
+            self.assertLess(positions[rehearsal], positions[fast])
+
+    def test_release_check_template_isolates_parallel_cases(self):
+        first = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+        second = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+        first.setUp()
+        self.addCleanup(first.doCleanups)
+        second.setUp()
+        self.addCleanup(second.doCleanups)
+        self.assertNotEqual(first.root, second.root)
+        self.assertEqual(first.base, second.base)
+        self.assertEqual(first.plan.read_text(), second.plan.read_text())
+        tpl_readme = (_release_check_template()["root"] / "source/README.md").read_text()
+        (first.repo / "README.md").write_text("# Mutated\n")
+        self.assertEqual((second.repo / "README.md").read_text(), tpl_readme)
+        self.assertEqual((_release_check_template()["root"] / "source/README.md").read_text(), tpl_readme)
+
+    def test_patched_cli_overrides_cached_template_tools(self):
+        with tempfile.TemporaryDirectory(prefix="release-cli-override-") as tmp:
+            override = Path(tmp) / "release-dir"
+            shutil.copytree(_DEFAULT_CLI.parent, override, ignore=shutil.ignore_patterns("__pycache__", "evidence"))
+            (override / "override-marker.txt").write_text("synthetic override\n")
+            previous = getattr(_CLI_LOCAL, "cli", None)
+            _CLI_LOCAL.cli = override / "release"
+            try:
+                case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                self.assertEqual((case.cli.parent / "override-marker.txt").read_text(), "synthetic override\n")
+                self.assertFalse((_release_check_template()["root"] / "fixture-tools/release/override-marker.txt").exists())
+            finally:
+                if previous is None:
+                    delattr(_CLI_LOCAL, "cli")
+                else:
+                    _CLI_LOCAL.cli = previous
+
+    def test_cli_override_does_not_leak_to_parallel_release_checks(self):
+        _release_check_template()
+        stop = threading.Event()
+        errors, leaked = [], []
+
+        def worker():
+            while not stop.is_set():
+                case = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
+                try:
+                    case.setUp()
+                    if (case.cli.parent / "override-marker.txt").exists():
+                        leaked.append(str(case.cli.parent))
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                finally:
+                    case.doCleanups()
+
+        with ThreadPoolExecutor(3) as pool:
+            futures = [pool.submit(worker) for _ in range(3)]
+            try:
+                for _ in range(15):
+                    self.test_patched_cli_overrides_cached_template_tools()
+            finally:
+                stop.set()
+            for future in futures:
+                future.result()
+        self.assertEqual(errors, [])
+        self.assertEqual(leaked, [])
+
+
+def collect_tests():
+    tests = [test for case in (ReleaseCheck, ExportFindings, ReleaseRunner)
+             for test in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
+    import test_backfill, test_candidate, test_entry, test_help, test_publish, test_open, test_review
+
+    def flat(suite):
+        for item in suite:
+            yield from (flat(item) if isinstance(item, unittest.TestSuite) else (item,))
+    for module in (test_entry, test_help, test_publish, test_backfill, test_open, test_review, live_smoke_receipts(),
+                   test_candidate):
+        tests += list(flat(unittest.defaultTestLoader.loadTestsFromModule(module)))
+    return tests
+
 
 def cpus():
     count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -1132,16 +1450,7 @@ def cpus():
 def main():
     if len(sys.argv) > 1:
         unittest.main(verbosity=2)
-    tests = [test for case in (ReleaseCheck, ExportFindings)
-             for test in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
-    import test_backfill, test_candidate, test_entry, test_help, test_publish, test_open, test_review
-
-    def flat(suite):
-        for item in suite:
-            yield from (flat(item) if isinstance(item, unittest.TestSuite) else (item,))
-    for module in (test_entry, test_help, test_publish, test_backfill, test_open, test_review, live_smoke_receipts(),
-                   test_candidate):
-        tests += list(flat(unittest.defaultTestLoader.loadTestsFromModule(module)))
+    tests = prioritize_tests(collect_tests())
     if not tests:
         print("no release proofs found", file=sys.stderr)
         return 1
@@ -1152,19 +1461,24 @@ def main():
         test.run(result)
         return test, result, time.monotonic()-began
 
+    global _IN_POOL
     began = time.monotonic()
     workers = min(8, 2*cpus())
     print(f"Running {len(tests)} tests on {workers} threads", file=sys.stderr, flush=True)
     problems, failed = [], 0
-    with ThreadPoolExecutor(workers) as pool:
-        for done in as_completed([pool.submit(run, test) for test in tests]):
-            test, result, seconds = done.result()
-            status = "ERROR" if result.errors else "ok" if result.wasSuccessful() else "FAIL"
-            failed += status != "ok"
-            problems += [("ERROR", case, trace) for case, trace in result.errors]
-            problems += [("FAIL", case, trace) for case, trace in result.failures]
-            problems += [("UNEXPECTED SUCCESS", case, "") for case in result.unexpectedSuccesses]
-            print(f"{test._testMethodName} ({test.id()}) ... {status} ({seconds:.2f} s)", file=sys.stderr, flush=True)
+    _IN_POOL = True
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            for done in as_completed([pool.submit(run, test) for test in tests]):
+                test, result, seconds = done.result()
+                status = "ERROR" if result.errors else "ok" if result.wasSuccessful() else "FAIL"
+                failed += status != "ok"
+                problems += [("ERROR", case, trace) for case, trace in result.errors]
+                problems += [("FAIL", case, trace) for case, trace in result.failures]
+                problems += [("UNEXPECTED SUCCESS", case, "") for case in result.unexpectedSuccesses]
+                print(f"{test._testMethodName} ({test.id()}) ... {status} ({seconds:.2f} s)", file=sys.stderr, flush=True)
+    finally:
+        _IN_POOL = False
     for status, case, trace in problems:
         print(f"{'='*70}\n{status}: {case}\n{'-'*70}\n{trace}", file=sys.stderr)
     print(f"{'-'*70}\nRan {len(tests)} tests in {time.monotonic()-began:.3f}s\n", file=sys.stderr)

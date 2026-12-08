@@ -1,0 +1,20 @@
+$ python3 -I docs/evidence/4111/check_guide.py
+0 failure(s)
+exit 0
+
+$ python3 -I docs/evidence/4111/check_mutants.py
+caught a runner row is gone: comparison table: want one row each for Cloudroom, T3, cron, systemd, GitHub Actions, in that order
+caught a planned runner reads as shipped: T3 row: wrong availability 'Shipped'
+caught the opt-in is gone: no sentence covers: opt-in selection (wants planned, explicit choice)
+caught the T3 quiet session is gone: no sentence covers: quiet T3 run still opens a session (wants quiet T3 run, opens a session)
+caught succeeded reads as finished: no sentence covers: T3 succeeded means dispatched only (wants `succeeded`, dispatched)
+caught the starter rule is gone: no sentence covers: a missing starter is refused (wants refuses, missing starter)
+caught the UTC opt-in is gone: GitHub Actions row: wants the UTC cron schedule and the explicit opt-in to UTC
+caught unmanaged objects are touched: no sentence covers: unmanaged objects are left alone (wants unmanaged, left alone)
+caught a refusal is unnamed: refusal not named: actions-secrets
+caught a link is gone: link missing: https://github.com/openwizdev/OpenWiz/issues/3503
+caught a command example: docs/loop-runners.md:23: a command example; the planned runners have no shipped command
+caught a live claim: docs/loop-runners.md:19: a claim of live validation
+caught a secret value: docs/loop-runners.md:48: looks like a secret value
+13 of 13 planted breaks caught
+exit 0

@@ -53,11 +53,10 @@ CREDENTIAL_SHAPES = re.compile(
 # PRIVACY: sprite's own words (its stderr, its output on a failure) are only classified, never repeated
 SIGNED_OUT = re.compile(r'sign|login|auth|401|unauthori[sz]ed|expired|token', re.I)
 SIGN_IN = 'sign in with `sprite login` yourself'
-INSTALL_REFUSALS = ((r'refused: tag v\S+ is not the pinned commit', 'its tag is not the pinned commit'),
-                    (r'refused: commit \S+ is not the pinned tree', 'its commit is not the pinned tree'),
-                    (r'refused: the installed release is not the pinned (?:commit|tree)',
-                     'the installed release is not the pinned one'),
-                    (r'refused: \S+ exists', 'another skill of that name is installed there'),
+INTEGRITY_REFUSED = 'fetch integrity refused: Sprites skill install: install.sh'
+INTEGRITY = re.compile(r'refused: (?:tag v\S+ is not the pinned commit|commit \S+ is not the pinned tree|'
+                       r'the installed release is not the pinned (?:commit|tree))')
+INSTALL_REFUSALS = ((r'refused: \S+ exists', 'another skill of that name is installed there'),
                     (r'refused: the harness did not install', 'the harness did not install'))
 TURN = ('cd "$HOME/$1" 2>/dev/null || cd "$HOME"; shift; . "$HOME/.openwiz/env" && command -v "$1" >/dev/null 2>&1 '
         '&& echo %s && exec "$@"' % TURN_BEGAN)
@@ -799,6 +798,9 @@ def install(name, org, lock, req, run, urls):
         done = p.returncode == 0 and ('openwiz-ready ' + lock['version']) in p.stdout
     except subprocess.TimeoutExpired:
         out, done = '', False
+    if not done and INTEGRITY.search(out):
+        raise Refused(INTEGRITY_REFUSED, 'the Sprite was not given the pinned WizSkills release: check that the '
+                                         'pinned release (wizskills.lock) is the one published, then start again')
     if not done:
         refused = [why for pattern, why in INSTALL_REFUSALS if re.search(pattern, out)]
         raise Refused(line('the pinned WizSkills skills (%s), %s and openwiz-push could not be installed in Sprite %s: '

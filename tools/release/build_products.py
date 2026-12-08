@@ -33,6 +33,7 @@ RUNTIME_NAMES = (
     ('tools/install/setup/github_login.py', 'runtime/setup/github_login.py'),
 )
 INSTALLER_RUNNABLE_FOLDER = re.compile(r'[a-z0-9-]+')
+HARNESS_FOLDER = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
 
 
 class BadRelease(Refused):
@@ -73,7 +74,23 @@ def drivers(root, source):
             raise
         except (Refused, ValueError, RecursionError):
             raise BadRelease(f'{path}: not {{"extra_files": [...]}} naming tracked regular files in its folder') from None
-        selected += [folder + name for name in ('driver', 'schema.json', *extra)]
+        rows = []
+        extra_set = set(extra)
+        prefix = folder + 'harnesses/'
+        for candidate in sorted(tree):
+            if not candidate.startswith(prefix):
+                continue
+            tail = candidate[len(prefix):].split('/')
+            if len(tail) != 2 or tail[1] != 'row.json':
+                continue
+            if not HARNESS_FOLDER.fullmatch(tail[0]):
+                raise BadRelease(f'{candidate}: its harness folder name is not a valid harness name')
+            if not regular(candidate):
+                raise BadRelease(f'{candidate}: not a tracked regular file')
+            relative = candidate[len(folder):]
+            if relative not in extra_set:
+                rows.append(relative)
+        selected += [folder + name for name in ('driver', 'schema.json', *extra, *rows)]
     return selected
 
 

@@ -1,0 +1,4 @@
+cargo test --locked -p openwiz-tests --test cli-agent settings_show
+The newly merged auto-patches.json contract fixture returned read_failed (1).
+Expected settings show to accept the stored auto-patches option (0).
+test result: FAILED. 2 passed; 1 failed.

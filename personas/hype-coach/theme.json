@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "hype-coach",
+  "light": {"background": "#FFF5F0", "surface": "#FFFFFF", "text": "#2A1630", "muted": "#63506A", "accent": "#B0246B", "border": "#E6C9D2"},
+  "dark": {"background": "#1E1024", "surface": "#2E1A36", "text": "#FFEFF6", "muted": "#D0B3CB", "accent": "#FF8FB8", "border": "#5C4266"},
+  "sounds": {
+    "needs_you": {"waveform": "triangle", "frequency_hz": 523, "duration_ms": 110, "gain": 0.055},
+    "status": {"waveform": "sine", "frequency_hz": 659, "duration_ms": 60, "gain": 0.03}
+  },
+  "room": {"palette": ["#2E1A36", "#FF8FB8", "#E6C9D2"], "lighting": "Bright stadium glow with a warm pink edge.", "mood": ["upbeat", "bold"]}
+}

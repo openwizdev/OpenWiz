@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -198,8 +199,12 @@ class Journey:
         self.settings = {k: said[k] for k in ('harness', 'model', 'effort')}
 
     def git(self, *args):
-        return subprocess.run(['git', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', *args],
-                              check=True, capture_output=True, timeout=60)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        return subprocess.run(
+            ['git', '-c', 'core.hooksPath=' + os.devnull, '-c', 'user.name=Synthetic',
+             '-c', 'user.email=synthetic@example.invalid', *args],
+            check=True, capture_output=True, env=env, timeout=60)
 
     def origin_write(self, files):
         work = Path(tempfile.mkdtemp(prefix='origin-', dir=self.dir))
@@ -1063,6 +1068,79 @@ class DemoToInit(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stdout)
         self.assertEqual(self.world(j)['repos'], world['repos'], 'a repeat only reads')
         self.assertEqual(self.writes(j), [['POST', 'user/repos'], *SEED_WRITES])
+
+    def test_git_helper_ignores_host_pre_push_hook(self):
+        with tempfile.TemporaryDirectory(prefix='onboard-hook-') as raw:
+            root = Path(raw)
+            hooks = root / 'hooks'
+            hooks.mkdir()
+            hook = hooks / 'pre-push'
+            hook.write_text('#!/bin/sh\necho blocked-by-host-hook >&2\nexit 1\n')
+            hook.chmod(0o755)
+            gitconfig = root / 'gitconfig'
+            gitconfig.write_text('[core]\n\thooksPath = %s\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent\n' % hooks)
+            overrides = {
+                'GIT_CONFIG_GLOBAL': str(gitconfig),
+                'GIT_CONFIG_COUNT': '2',
+                'GIT_CONFIG_KEY_0': 'core.hooksPath',
+                'GIT_CONFIG_VALUE_0': str(hooks),
+                'GIT_CONFIG_KEY_1': 'commit.gpgsign',
+                'GIT_CONFIG_VALUE_1': 'true',
+            }
+            prior = {k: os.environ.get(k) for k in overrides}
+            os.environ.update(overrides)
+            try:
+                j = Journey(self)
+                j.origin_write({'probe.txt': 'ok\n'})
+                pushed = j.git('--git-dir', str(j.origin), 'show', 'main:probe.txt').stdout
+                self.assertEqual(pushed, b'ok\n')
+            finally:
+                for k, v in prior.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_git_helper_keeps_caller_repository_untouched(self):
+        def snapshot(root):
+            return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob('*')) if p.is_file()}
+
+        with tempfile.TemporaryDirectory(prefix='onboard-caller-') as raw:
+            caller = Path(raw) / 'caller'
+            caller.mkdir()
+            base = ['git', '-c', 'core.hooksPath=' + os.devnull, '-c', 'user.name=Synthetic',
+                    '-c', 'user.email=synthetic@example.invalid']
+            clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+            clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+            subprocess.run([*base, 'init', '-q', '-b', 'main', str(caller)], check=True, capture_output=True, env=clean)
+            (caller / 'existing.txt').write_text('staged by the caller\n')
+            subprocess.run([*base, '-C', str(caller), 'add', 'existing.txt'], check=True, capture_output=True, env=clean)
+            git_dir = caller / '.git'
+            variants = {
+                'GIT_INDEX_FILE': {'GIT_INDEX_FILE': str(git_dir / 'index')},
+                'GIT_DIR': {'GIT_DIR': str(git_dir)},
+                'GIT_WORK_TREE': {'GIT_WORK_TREE': str(caller)},
+                'GIT_OBJECT_DIRECTORY': {'GIT_OBJECT_DIRECTORY': str(git_dir / 'objects')},
+                'GIT_COMMON_DIR': {'GIT_COMMON_DIR': str(git_dir)},
+            }
+            for name, overrides in variants.items():
+                with self.subTest(variable=name):
+                    before = snapshot(caller)
+                    pushed = None
+                    with mock.patch.dict(os.environ, overrides):
+                        try:
+                            j = Journey(self)
+                            j.origin_write({'probe.txt': 'ok\n'})
+                        except subprocess.CalledProcessError as error:
+                            pushed = error
+                    self.assertEqual(snapshot(caller), before, '%s let the fixture write the caller repository' % name)
+                    self.assertIsNone(pushed, '%s broke the fixture git call' % name)
+                    tree = j.git('--git-dir', str(j.origin), 'ls-tree', '--name-only', 'main').stdout
+                    self.assertEqual(tree, b'README.md\nprobe.txt\n', name)
+            staged = subprocess.run([*base, '-C', str(caller), 'ls-files', '--stage'],
+                                    check=True, capture_output=True, env=clean).stdout
+            self.assertEqual(staged.split(b'\t')[-1], b'existing.txt\n')
+            self.assertEqual(staged.count(b'\n'), 1)
 
 if __name__ == '__main__':
     unittest.main()

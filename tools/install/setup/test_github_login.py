@@ -34,6 +34,16 @@ with open(here / 'calls.log', 'a') as log:
 def save():
     (here / 'scenario.json').write_text(json.dumps(scenario))
 args = sys.argv[1:]
+if args[:2] == ['auth', 'status']:
+    status_out = scenario.get('auth_status_out')
+    if status_out is not None:
+        print(status_out, file=sys.stderr)
+        sys.exit(1)
+    if scenario.get('account') is None and scenario.get('failure') is None:
+        print('You are not logged into any GitHub hosts. To log in, run: gh auth login', file=sys.stderr)
+        sys.exit(1)
+    print('github.com\n  Logged in', file=sys.stderr)
+    sys.exit(0)
 if args[:2] == ['auth', 'login']:
     mode = scenario['login']
     if mode == 'pending':
@@ -248,9 +258,32 @@ class SignIn(Recording):
         self.assertEqual(self.sign_ins(), [])
 
     def test_an_environment_token_is_refused_not_used_as_the_browser_login(self):
-        result = self.tool('sign-in', '--yes', env={'GH_TOKEN': 'synthetic-not-a-token'})
-        self.assertEqual(result['code'], 'login_token_environment')
+        secret = 'synthetic-not-a-token'
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'):
+            for args in (('sign-in',), ('sign-in', '--yes')):
+                with self.subTest(variable=name, args=args):
+                    result = self.tool(*args, env={name: secret})
+                    self.assertEqual((result['code'], result['login']), ('login_token_environment', None))
+                    step = result.get('next')
+                    self.assertIsInstance(step, str)
+                    self.assertTrue(step and '\n' not in step, step)
+                    self.assertIn(name, step)
+                    self.assertIn('gh auth login', step)
+                    self.assertIn('unset', step)
+                    self.assertNotIn(secret, step)
+        both = self.tool('sign-in', env={'GH_TOKEN': secret, 'GITHUB_TOKEN': secret})
+        self.assertEqual(both['code'], 'login_token_environment')
+        self.assertIn('GH_TOKEN', both['next'])
+        self.assertIn('GITHUB_TOKEN', both['next'])
+        self.assertNotIn(secret, both['next'])
         self.assertEqual(self.calls(), [])
+        guide = (HERE.parents[2] / 'docs/install.md').read_text(encoding='utf-8')
+        step3 = guide.split('3. **Setup and logins.**', 1)[1].split('\n4. **', 1)[0]
+        self.assertIn('`identity_unreadable`', step3)
+        self.assertIn('`login_token_environment`', step3)
+        self.assertIn('GITHUB_TOKEN', step3)
+        self.assertIn('gh auth login', step3)
+        self.assertIn('unset', step3)
 
     def test_the_selected_repository_access_is_read_back(self):
         self.prepare()
@@ -258,6 +291,99 @@ class SignIn(Recording):
         self.assertEqual(self.tool('sign-in')['repository'], 'identity_verified')
         self.update_scenario(push={'synthetic-owner': {REPOSITORY: False}})
         self.assertEqual(self.tool('sign-in')['repository'], 'identity_no_push')
+
+
+class FileGuards(Recording):
+    def _refused_sign_in(self):
+        result = subprocess.run([sys.executable, '-I', '-B', str(TOOL), 'sign-in', '--yes'],
+                                capture_output=True, text=True, env=self.env,
+                                stdin=subprocess.DEVNULL, timeout=10)
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('refused:', result.stderr)
+        self.assertEqual(self.sign_ins(), [])
+        return result.stderr
+
+    def test_pending_refuses_symlink_fifo_loose_mode_hardlink_and_oversized(self):
+        self.prepare()
+        pending = self.state / 'setup/github-login-pending.json'
+        outside = self.base / 'outside.json'
+        outside.write_text('{"pid": null}')
+
+        os.symlink(outside, pending)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": null}')
+        pending.chmod(0o644)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": null}')
+        pending.chmod(0o600)
+        alias = self.state / 'setup/hardlink.json'
+        os.link(pending, alias)
+        self._refused_sign_in()
+        alias.unlink()
+        pending.unlink()
+
+        os.mkfifo(pending, 0o600)
+        self._refused_sign_in()
+        pending.unlink()
+
+        pending.write_text('{"pid": ' + ' ' * 5000 + 'null}')
+        pending.chmod(0o600)
+        self._refused_sign_in()
+        pending.unlink()
+
+    def test_lock_refuses_symlink_fifo_loose_mode_and_hardlink(self):
+        self.prepare()
+        lock = self.state / 'setup/.github-login.lock'
+        outside = self.base / 'outside.lock'
+        outside.write_text('')
+
+        os.symlink(outside, lock)
+        self._refused_sign_in()
+        lock.unlink()
+
+        lock.write_text('')
+        lock.chmod(0o644)
+        self._refused_sign_in()
+        lock.unlink()
+
+        lock.write_text('')
+        lock.chmod(0o600)
+        alias = self.state / 'setup/lock-hardlink'
+        os.link(lock, alias)
+        self._refused_sign_in()
+        alias.unlink()
+        lock.unlink()
+
+        os.mkfifo(lock, 0o600)
+        self._refused_sign_in()
+        lock.unlink()
+
+    def test_mark_pending_uses_random_excl_temp_and_refuses_symlink_target(self):
+        saved = self.prepare()
+        import github_login
+        predictable = saved.dir / f'.{github_login.PENDING}.{os.getpid()}.tmp'
+        outside = self.base / 'trap.tmp'
+        outside.write_text('untouched')
+        os.symlink(outside, predictable)
+        github_login.mark_pending(saved, 4242)
+        self.assertEqual(outside.read_text(), 'untouched')
+        self.assertEqual(json.loads((saved.dir / github_login.PENDING).read_text()), {'pid': 4242})
+        self.assertEqual(os.stat(saved.dir / github_login.PENDING).st_mode & 0o777, 0o600)
+        predictable.unlink()
+        (saved.dir / github_login.PENDING).unlink()
+
+        os.symlink(outside, saved.dir / github_login.PENDING)
+        with self.assertRaises(store.Refused):
+            github_login.mark_pending(saved, False)
+        self.assertTrue((saved.dir / github_login.PENDING).is_symlink())
+        with self.assertRaises(store.Refused):
+            github_login.mark_pending(saved, 4242)
+        self.assertTrue((saved.dir / github_login.PENDING).is_symlink())
 
 
 class Packaged(Recording):
@@ -299,6 +425,30 @@ class ForeignHost(Recording):
             with self.subTest(failure=failure):
                 self.update_scenario(account=None, enterprise_account='synthetic-enterprise', failure=failure)
                 self.assertEqual(self.tool('sign-in', '--yes')['code'], 'identity_unreadable')
+        self.assertEqual(self.sign_ins(), [])
+
+    def test_signed_out_rate_limited_ip_still_offers_browser_sign_in(self):
+        self.prepare()
+        rate_limit = 'gh: API rate limit exceeded for 192.0.2.1. (HTTP 403)'
+        for status_out in (
+            'You are not logged into any GitHub hosts. To log in, run: gh auth login',
+            'You are not logged into any accounts on github.com',
+        ):
+            with self.subTest(status_out=status_out):
+                self.update_scenario(
+                    account=None,
+                    failure=rate_limit,
+                    auth_status_out=status_out,
+                )
+                preview = self.tool('sign-in')
+                self.assertEqual(preview['code'], 'login_needed')
+                self.assertEqual(self.sign_ins(), [])
+        self.update_scenario(
+            account='synthetic-owner',
+            failure=rate_limit,
+            auth_status_out=None,
+        )
+        self.assertEqual(self.tool('sign-in', '--yes')['code'], 'identity_unreadable')
         self.assertEqual(self.sign_ins(), [])
 
 

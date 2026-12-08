@@ -36,6 +36,7 @@ refused before its key goes anywhere. --factory is the explicit, separate
 setting for the factory's public multi-account App and its named installations.
 """
 
+sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "setup"), str(HERE.parent / "install" / "setup")]
 import app
@@ -571,13 +572,19 @@ def main():
                 app.require(type(new_id) is int and new_id > 0)
                 slug = result.get("slug")
                 app.require(isinstance(slug, str) and re.fullmatch(r"[a-z0-9-]{1,64}", slug) is not None)
+                created_by = (result.get("owner") or {}).get("login")
+                if not isinstance(created_by, str) or created_by.lower() != owner:
+                    result = None
+                    self.reply(403, "This App was created by another GitHub account than the repository owner. "
+                               "No key was saved.")
+                    return
                 pem = result["pem"].encode("ascii")
                 app.require(0 < len(pem) <= 16384)
                 app.openssl(["rsa", "-check", "-noout"], pem)
                 app.save_file(directory, "private-key.pem", pem)
                 app.save_file(directory, "app.json", json.dumps({"app_id": new_id}).encode())
                 os.fsync(directory)
-                outcome.update(app_id=new_id, slug=slug, done=False, owner=(result.get("owner") or {}).get("login"))
+                outcome.update(app_id=new_id, slug=slug, done=False, owner=created_by)
                 print(f"App ID: {new_id}. Install: {install_link()}", flush=True)
                 self.reply(200, '<!doctype html><title>App saved</title><p>Key saved on this host. '
                            f'<a href="{html.escape(install_link(), quote=True)}">Install the App</a> '
@@ -597,8 +604,10 @@ def main():
                 login = ((found or {}).get("account") or {}).get("login")
                 if (status != 200 or found.get("id") != installation or found.get("app_id") != outcome["app_id"]
                         or not isinstance(login, str) or login.lower() != owner
-                        or not isinstance(outcome["owner"], str) or outcome["owner"].lower() != owner):
-                    self.reply(400, "That installation does not belong to this App and repository owner.")
+                        or not isinstance(outcome["owner"], str) or outcome["owner"].lower() != owner
+                        or found.get("repository_selection") != "selected"):
+                    self.reply(400, "That installation does not belong to this App and repository owner with selected "
+                               "repositories only.")
                     return
                 ids = {"app_id": outcome["app_id"], "installation_id": installation}
 

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use openwiz_adapter_cloudroom::allowlist::{
     Invocation, LoopAgentArgs, LoopCreateArgs, LoopReschedule, LoopTrigger, LoopUpdateArgs,
@@ -530,11 +531,24 @@ const INIT_LAUNCHER: &str = "../crates/cli/src/init.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3065#issuecomment-7077406386
 const MODELS_ACL_LISTER: &str = "../crates/cli/src/models.rs";
 
+/// BG2 (#3494), approved by Jake 2026-11-30 and re-approved 2026-12-07:
+/// `openwiz usage` starts only an installed, turned-on driver executable with
+/// the fixed `usage` argument, documented JSON on stdin, no shell and a
+/// per-driver timeout.
+/// Private records:
+/// - https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
+/// - https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7507756260
+const USAGE_DRIVER_RUNNER: &str = "../crates/cli/src/usage.rs";
+
 const JEV_ASKER: &str = "../crates/cli/src/typesafe.rs";
 
 #[test]
 fn allowlist_source_contracts_preserve_original_cases() {
-    let cases: [(&str, fn()); 14] = [
+    let cases: [(&str, fn()); 15] = [
+        (
+            "bg2_usage_driver_exception_rejects_planted_widening",
+            bg2_usage_driver_exception_rejects_planted_widening,
+        ),
         (
             "init_interpreter_exception_rejects_planted_widening",
             init_interpreter_exception_rejects_planted_widening,
@@ -598,6 +612,27 @@ fn allowlist_source_contracts_preserve_original_cases() {
     }
 }
 
+#[test]
+fn ghost_sidecar_restricts_allowlisted_requests_to_configured_loopback_ports() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let result = Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-I",
+            "tools/ghost-t3/test_sidecar.py",
+            "GuardTests.test_host_route_payload_and_target_guards",
+            "GuardTests.test_redirects_are_refused_and_token_never_follows",
+            "GuardTests.test_debug_discovery_refuses_redirect_and_retries_the_same_port",
+        ])
+        .output()
+        .expect("run the sidecar loopback proofs");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/adapters/cloudroom")
@@ -628,6 +663,11 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
         .canonicalize()
         .expect("the models writer");
     let mut models_listed = false;
+    let usage_runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(USAGE_DRIVER_RUNNER)
+        .canonicalize()
+        .expect("the usage driver runner");
+    let mut usage_ran = false;
     let jev_asker = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(JEV_ASKER)
         .canonicalize()
@@ -683,6 +723,15 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             models_listed = true;
             continue;
         }
+        if canonical == usage_runner {
+            assert_eq!(
+                usage_driver_problems(&text),
+                Vec::<String>::new(),
+                "{USAGE_DRIVER_RUNNER}"
+            );
+            usage_ran = true;
+            continue;
+        }
         if canonical == jev_asker {
             assert_eq!(
                 jev_asker_problems(&text),
@@ -692,6 +741,10 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             jev_asked = true;
             continue;
         }
+        assert!(
+            !text.contains("spawn_driver_usage"),
+            "{path:?} injects a driver usage launcher"
+        );
         assert!(
             !text.contains("run_models_listing_acls"),
             "{path:?} injects a models ACL lister"
@@ -746,6 +799,7 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     );
     assert!(init_launched, "{INIT_LAUNCHER} was not checked");
     assert!(models_listed, "{MODELS_ACL_LISTER} was not checked");
+    assert!(usage_ran, "{USAGE_DRIVER_RUNNER} was not checked");
     assert!(jev_asked, "{JEV_ASKER} was not checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
@@ -1962,6 +2016,154 @@ fn init_interpreter_exception_rejects_planted_widening() {
     ] {
         assert!(
             !init_launcher_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
+            "missed {extra}"
+        );
+    }
+}
+
+fn usage_driver_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 7),
+            ("NoUsageCommand", 5),
+            ("Command::new(", 1),
+            ("process::", 1),
+            ("Commandas", 0),
+            ("processas", 0),
+            ("locate_driver", 2),
+            ("spawn_driver_usage", 2),
+            ("run_driver_usage", 2),
+            (".arg(", 1),
+            (".args(", 0),
+            (".env(", 0),
+            (".envs(", 0),
+            (".env_clear(", 0),
+            (".env_remove(", 0),
+            (".current_dir(", 0),
+            (".output(", 0),
+            (".status(", 0),
+            (".exec(", 0),
+            (".spawn(", 1),
+            ("::spawn(", 1),
+            ("thread::spawn(", 1),
+            ("::output(", 0),
+            ("::status(", 0),
+            ("::exec(", 0),
+            (
+                "if!enabled{collected.extend(off_lanes(driver,&accounts,&current_budgets,&now_utc));continue;}",
+                1,
+            ),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn locate_driver(root: &Path, driver: &str) -> Option<PathBuf>",
+        r#"fn locate_driver(root: &Path, driver: &str) -> Option<PathBuf> {
+    if !is_driver_name(driver) { return None; }
+    let dir = root.join(driver);
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() { return None; }
+    let path = dir.join("driver");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(path)
+}"#,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn spawn_driver_usage(driver_path: &Path) -> io::Result<Child>",
+        r#"fn spawn_driver_usage(driver_path: &Path) -> io::Result<Child> {
+    Command::new(driver_path).arg("usage").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+}"#,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn run_driver_usage(driver_path: &Path, stdin_json: &[u8], timeout: Duration,) -> Option<(Option<i32>, Vec<u8>)>",
+        r#"fn run_driver_usage(driver_path: &Path, stdin_json: &[u8], timeout: Duration,) -> Option<(Option<i32>, Vec<u8>)> {
+    let mut child = spawn_driver_usage(driver_path).ok()?;
+    let stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take((MAX_DRIVER_STDOUT + 1) as u64).read_to_end(&mut buf);
+        buf
+    });
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(stdin_json); }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    };
+    let buf = reader.join().ok()?;
+    if buf.len() > MAX_DRIVER_STDOUT { return None; }
+    Some((status.code(), buf))
+}"#,
+    );
+    problems
+}
+
+fn bg2_usage_driver_exception_rejects_planted_widening() {
+    let code = l3_compact(include_str!("../../crates/cli/src/usage.rs"));
+    assert_eq!(usage_driver_problems(&code), Vec::<String>::new());
+    for (from, to) in [
+        (r#"Command::new(driver_path)"#, r#"Command::new("/bin/sh")"#),
+        (r#".arg("usage")"#, r#".arg("start")"#),
+        (r#".arg("usage")"#, r#".arg("usage").arg("--extra")"#),
+        (r#".arg("usage")"#, r#".args(["usage"])"#),
+        (".stdin(Stdio::piped())", ".stdin(Stdio::inherit())"),
+        (
+            ".stdin(Stdio::piped())",
+            r#".env("TOKEN", "syn").stdin(Stdio::piped())"#,
+        ),
+        (
+            ".stdin(Stdio::piped())",
+            r#".current_dir("/synthetic").stdin(Stdio::piped())"#,
+        ),
+        (".spawn()", ".output()"),
+        ("if !is_driver_name(driver)", "if false"),
+        (
+            "if !meta.is_file() || meta.file_type().is_symlink() || meta.permissions().mode() & 0o111 == 0",
+            "if false",
+        ),
+        ("if Instant::now() >= deadline", "if false"),
+        (
+            "if !enabled { collected.extend(off_lanes(driver, &accounts, &current_budgets, &now_utc)); continue; }",
+            "if false {}",
+        ),
+    ] {
+        let planted = l3_plant(&code, from, to);
+        assert!(
+            !usage_driver_problems(&planted).is_empty(),
+            "missed {from} -> {to}"
+        );
+    }
+    for extra in [
+        r#"fn extra() { Command::new("/bin/sh").spawn(); }"#,
+        r#"use std::process::Command as C; fn extra() { C::spawn(&mut C::new("/bin/sh")); }"#,
+        r#"type C = Command; fn extra() { C::new("/bin/sh").spawn(); }"#,
+        r#"fn extra(c: &mut Command) { let _ = Command::spawn(c); }"#,
+        r#"fn extra(p: &Path) { let _ = spawn_driver_usage(p); }"#,
+    ] {
+        assert!(
+            !usage_driver_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
             "missed {extra}"
         );
     }

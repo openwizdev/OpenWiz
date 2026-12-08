@@ -1,0 +1,135 @@
+FFFFFF
+======================================================================
+FAIL: test_lost_create_reply_recovers_working_task_without_second_create (__main__.Driver.test_lost_create_reply_recovers_working_task_without_second_create)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 251, in test_lost_create_reply_recovers_working_task_without_second_create
+    self.assertEqual(self.driver('start', START, OPENWIZ_OPENHANDS_WAIT='0'), (0, {'run': run}))
+AssertionError: Tuples differ: (1, {'error': 'run c53eca60-e39d-4bbb-aa4e[187 chars]it'}) != (0, {'run': '00000000-0000-4000-8000-0000000000ff'})
+
+First differing element 0:
+1
+0
+
++ (0, {'run': '00000000-0000-4000-8000-0000000000ff'})
+- (1,
+-  {'error': 'run 00000000-0000-4000-8000-0000000000ff may have started: '
+-            'OpenHands Cloud has not confirmed the previous start',
+-   'next': 'retry start to check run 00000000-0000-4000-8000-0000000000ff, or '
+-           'use `driver stop` to end it'})
+
+======================================================================
+FAIL: test_lost_create_reply_with_failed_task_allows_start_again (__main__.Driver.test_lost_create_reply_with_failed_task_allows_start_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 265, in test_lost_create_reply_with_failed_task_allows_start_again
+    self.assertEqual((code, out), (1, {'error': 'run %s never started on OpenHands Cloud' % run,
+AssertionError: Tuples differ: (1, {[46 chars]df1a may have started: OpenHands Cloud has not[132 chars]it'}) != (1, {[46 chars]df1a never started on OpenHands Cloud', 'next'[16 chars]un'})
+
+First differing element 1:
+{'err[42 chars]df1a may have started: OpenHands Cloud has not[131 chars] it'}
+{'err[42 chars]df1a never started on OpenHands Cloud', 'next'[15 chars]run'}
+
+  (1,
+-  {'error': 'run 00000000-0000-4000-8000-0000000000ff may have started: '
+?                                                      ^^^^^^          ^
+
++  {'error': 'run 00000000-0000-4000-8000-0000000000ff never started on '
+?                                                      ^^  +        ^^^
+
++            'OpenHands Cloud',
++   'next': 'start a new run'})
+-            'OpenHands Cloud has not confirmed the previous start',
+-   'next': 'retry start to check run 00000000-0000-4000-8000-0000000000ff, or '
+-           'use `driver stop` to end it'})
+
+======================================================================
+FAIL: test_rate_limited_create_allows_start_again (__main__.Driver.test_rate_limited_create_allows_start_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 223, in test_rate_limited_create_allows_start_again
+    self.assertEqual(code, 0, out)
+AssertionError: 1 != 0 : {'error': 'run 00000000-0000-4000-8000-0000000000ff may have started: OpenHands Cloud has not confirmed the previous start', 'next': 'retry start to check run 00000000-0000-4000-8000-0000000000ff, or use `driver stop` to end it'}
+
+======================================================================
+FAIL: test_stop_clears_pending_only_after_both_lookups_confirm_absence (__main__.Driver.test_stop_clears_pending_only_after_both_lookups_confirm_absence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 238, in test_stop_clears_pending_only_after_both_lookups_confirm_absence
+    self.assertEqual(self.driver('stop', {'run': run}), (0, {'run': run, 'stopped': True}))
+AssertionError: Tuples differ: (1, {'error': 'OpenHands Cloud has not con[197 chars]ME'}) != (0, {'run': '2c657c1a-fa3f-4c86-a217-07f8f[22 chars]rue})
+
+First differing element 0:
+1
+0
+
++ (0, {'run': '00000000-0000-4000-8000-0000000000ff', 'stopped': True})
+- (1,
+-  {'error': 'OpenHands Cloud has not confirmed the outcome of start for run '
+-            '00000000-0000-4000-8000-0000000000ff',
+-   'next': 'check run 00000000-0000-4000-8000-0000000000ff and any pending '
+-           'start in OpenHands Cloud, then see the driver README'})
+
+======================================================================
+FAIL: test_wake_deadline_after_resume_or_poll_refuses_with_retry (__main__.Driver.test_wake_deadline_after_resume_or_poll_refuses_with_retry) (sandbox_status='PAUSED')
+----------------------------------------------------------------------
+driver.Refused: the key helper gave no answer
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 292, in test_wake_deadline_after_resume_or_poll_refuses_with_retry
+    with self.assertRaisesRegex(module.Refused, 'sandbox did not come back'):
+AssertionError: "sandbox did not come back" does not match "the key helper gave no answer"
+
+======================================================================
+FAIL: test_wake_deadline_after_resume_or_poll_refuses_with_retry (__main__.Driver.test_wake_deadline_after_resume_or_poll_refuses_with_retry) (sandbox_status='RUNNING')
+----------------------------------------------------------------------
+driver.Refused: the key helper gave no answer
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 292, in test_wake_deadline_after_resume_or_poll_refuses_with_retry
+    with self.assertRaisesRegex(module.Refused, 'sandbox did not come back'):
+AssertionError: "sandbox did not come back" does not match "the key helper gave no answer"
+
+----------------------------------------------------------------------
+Ran 5 tests in 4.023s
+
+FAILED (failures=6)
+
+Two further state probes also failed before the fix.
+======================================================================
+FAIL: test_lost_create_reply_with_deleted_conversation_allows_start_again (__main__.Driver.test_lost_create_reply_with_deleted_conversation_allows_start_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 280, in test_lost_create_reply_with_deleted_conversation_allows_start_again
+    self.assertEqual((code, out), (1, {'error': 'run %s is stopped' % run, 'next': 'start a new run'}))
+AssertionError: Tuples differ: (1, {[46 chars]ff6a may have started: OpenHands Cloud has not[132 chars]it'}) != (1, {[46 chars]ff6a is stopped', 'next': 'start a new run'})
+
+First differing element 1:
+{'err[42 chars]ff6a may have started: OpenHands Cloud has not[131 chars] it'}
+{'err[42 chars]ff6a is stopped', 'next': 'start a new run'}
+
+  (1,
+-  {'error': 'run 00000000-0000-4000-8000-0000000000ff may have started: '
+?                                                      ^^^^^^^^   ^^^  --
+
++  {'error': 'run 00000000-0000-4000-8000-0000000000ff is stopped',
+?                                                      ^^   ^^^   +
+
++   'next': 'start a new run'})
+-            'OpenHands Cloud has not confirmed the previous start',
+-   'next': 'retry start to check run 00000000-0000-4000-8000-0000000000ff, or '
+-           'use `driver stop` to end it'})
+
+======================================================================
+FAIL: test_stop_preserves_a_file_that_is_not_a_valid_pending_receipt (__main__.Driver.test_stop_preserves_a_file_that_is_not_a_valid_pending_receipt)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "adapters/openhands/test_driver.py", line 288, in test_stop_preserves_a_file_that_is_not_a_valid_pending_receipt
+    self.assertEqual(self.refused('stop', run)['error'], 'the pending start for run %s is unreadable' % run)
+AssertionError: 'OpenHands Cloud has not confirmed the out[54 chars]00ff' != 'the pending start for run 00000000-0000-4[31 chars]able'
+- OpenHands Cloud has not confirmed the outcome of start for run 00000000-0000-4000-8000-0000000000ff
++ the pending start for run 00000000-0000-4000-8000-0000000000ff is unreadable

@@ -1,0 +1,31 @@
+Command: cargo +1.99.1 test --locked -p openwiz-cli --lib usage_args::tests
+
+running 2 tests
+test usage_args::tests::selects_only_the_requested_flags ... FAILED
+test usage_args::tests::rejects_arguments_outside_the_usage_forms ... FAILED
+
+failures:
+
+---- usage_args::tests::selects_only_the_requested_flags stdout ----
+
+thread 'usage_args::tests::selects_only_the_requested_flags' (14118) panicked at crates/cli/src/usage_args.rs:29:13:
+assertion `left == right` failed: ["--json"]
+  left: Ok(UsageArgs { json: false, record: false })
+ right: Ok(UsageArgs { json: true, record: false })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- usage_args::tests::rejects_arguments_outside_the_usage_forms stdout ----
+
+thread 'usage_args::tests::rejects_arguments_outside_the_usage_forms' (14117) panicked at crates/cli/src/usage_args.rs:47:13:
+assertion `left == right` failed: ["--unknown"]
+  left: Ok(UsageArgs { json: false, record: false })
+ right: Err(UsageError("expected [--json] [--record]"))
+
+
+failures:
+    usage_args::tests::rejects_arguments_outside_the_usage_forms
+    usage_args::tests::selects_only_the_requested_flags
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p openwiz-cli --lib`

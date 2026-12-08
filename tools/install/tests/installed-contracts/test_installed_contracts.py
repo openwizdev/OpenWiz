@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -75,12 +76,18 @@ class InstalledContracts(unittest.TestCase):
         self.assertEqual(self.skills.get('outcome'), 'installed', self.skills)
 
     def test_the_installed_plan_checker_reads_its_contract_from_every_install(self):
-        for base in self.bases:
+        def check_base(base):
+            checker = base / 'skills/to-tickets/scripts/check-approval.sh'
+            if not checker.is_file():
+                return checker, None
+            return checker, run(['sh', str(checker), '--checkpoints', '7'], input=OLD_SPEC_WITHOUT_CHECKPOINTS,
+                                env={'PATH': os.environ['PATH'], 'HOME': str(self.home)})
+
+        with ThreadPoolExecutor(max_workers=min(len(self.bases), max(2, os.cpu_count() or 2))) as pool:
+            results = list(pool.map(check_base, self.bases))
+        for base, (checker, result) in zip(self.bases, results):
             with self.subTest(installed=str(base)):
-                checker = base / 'skills/to-tickets/scripts/check-approval.sh'
-                self.assertTrue(checker.is_file(), checker)
-                result = run(['sh', str(checker), '--checkpoints', '7'], input=OLD_SPEC_WITHOUT_CHECKPOINTS,
-                             env={'PATH': os.environ['PATH'], 'HOME': str(self.home)})
+                self.assertIsNotNone(result, checker)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('#7 checkpoint answers are valid', result.stdout)
 
@@ -95,13 +102,19 @@ class InstalledContracts(unittest.TestCase):
         version = next(line[len('version: '):] for line in
                        (self.root / 'skills/launch-fleet/SKILL.md').read_text().splitlines()
                        if line.startswith('version: '))
-        for base in self.bases[:1] + self.bases[2:]:
+        targets = self.bases[:1] + self.bases[2:]
+
+        def check_status(base):
+            return run([sys.executable, '-I', str(base / 'skills/launch-fleet/scripts/status.py'), 'write',
+                        '--repo', 'synthetic/repo', '--ticket', '7', '--agent', 'builder',
+                        '--harness', 'claude-code', '--model', 'synthetic', '--state', 'working',
+                        '--skills', 'launch-fleet@' + version, '--step', 'Testing the install.'],
+                       env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
+
+        with ThreadPoolExecutor(max_workers=min(len(targets), max(2, os.cpu_count() or 2))) as pool:
+            results = list(pool.map(check_status, targets))
+        for base, result in zip(targets, results):
             with self.subTest(installed=str(base)):
-                result = run([sys.executable, '-I', str(base / 'skills/launch-fleet/scripts/status.py'), 'write',
-                              '--repo', 'synthetic/repo', '--ticket', '7', '--agent', 'builder',
-                              '--harness', 'claude-code', '--model', 'synthetic', '--state', 'working',
-                              '--skills', 'launch-fleet@' + version, '--step', 'Testing the install.'],
-                             env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
                 self.assertNotIn('refused', result.stderr)
                 self.assertIn('docs/agents/fleet.md', result.stderr)
 
@@ -132,10 +145,14 @@ class InstalledContracts(unittest.TestCase):
             '    sys.stderr.write("\\n".join(failures) + "\\n")\n'
             '    sys.exit(1)\n'
         )
-        for base in self.bases:
+        def check_imports(base):
+            return run([sys.executable, '-I', '-c', probe, str(base)],
+                       env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
+
+        with ThreadPoolExecutor(max_workers=min(len(self.bases), max(2, os.cpu_count() or 2))) as pool:
+            results = list(pool.map(check_imports, self.bases))
+        for base, result in zip(self.bases, results):
             with self.subTest(installed=str(base)):
-                result = run([sys.executable, '-I', '-c', probe, str(base)],
-                             env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_remove_previews_the_contracts_copies(self):

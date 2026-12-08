@@ -91,6 +91,29 @@ def paused(*args):
 t.sandbox_state = paused
 t.main()
 '''
+QUICK_RESUME = '''import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('boat', importlib.machinery.SourceFileLoader('boat', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.RESUME_WAIT = t.STOP_WAIT = 1
+t.main()
+'''
+WRITES_NOTHING = '''import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('boat', importlib.machinery.SourceFileLoader('boat', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+save = t.saved
+def unsaved(run, state=None):
+    if state is not None:
+        raise OSError(30, 'Read-only file system')
+    return save(run)
+def denied(*args):
+    raise OSError(30, 'Read-only file system')
+t.saved, t.mark_stopping, t.os.remove = unsaved, lambda run: False, denied
+t.main()
+'''
 ODD_BOAT = '''import json, os, sys
 if sys.argv[1:2] == ['exec'] and 'openwiz-push-ok' in ' '.join(sys.argv) and os.environ.get('PUSH_ANSWER'):
     ok = os.environ['PUSH_ANSWER'] == 'ok'
@@ -470,22 +493,255 @@ class Boat(unittest.TestCase):
         with open(self.env['FAKE_BOAT_STATE'], 'w') as f:
             json.dump(boat, f)
 
-    def test_a_wake_never_resumes_a_stopped_sandbox_and_stop_ends_it(self):
-        # catches: a wake that resumes a stopped sandbox (after boat's auto-stop, or a stop whose every local
-        # write failed) and runs the builder again, and a stop that leaves the sandbox running on boat.dev.
-        code, started = self.driver('start', REQUEST)
-        self.assertEqual(code, 0, started)
-        boxes = self.sandboxes()
-        self.assertEqual(list(boxes.values()), ['running'])
-        sid = next(iter(boxes))
-        subprocess.run(['boat', 'stop', sid, '--json'], env=self.env, capture_output=True, check=True)
-        code, err = self.driver('wake', started)
-        self.assertEqual((code, self.sandboxes(), self.notes()), (1, {sid: 'stopped'}, [(1, 'started the throwaway ticket')]))
-        self.assertIn('is stopped, not running', err['error'])  # its reason: boat's state, read where boat puts it
+    def edit_box(self, change):
+        with open(self.env['FAKE_BOAT_STATE']) as f:
+            boat = json.load(f)
+        change(boat['sandboxes'], max(boat['sandboxes']))
+        with open(self.env['FAKE_BOAT_STATE'], 'w') as f:
+            json.dump(boat, f)
+
+    def started_then_stopped_by_boat(self, stopped='stopped'):
+        code, out = self.driver('start', REQUEST)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the first turn never ended')
+
+        def stopped_by_its_auto_stop(boxes, newest):
+            boxes[newest].update(state=stopped, archiveAfter=time.time() - 10, stoppedAt=time.time() - 7)
+        self.edit_box(stopped_by_its_auto_stop)
+        return out, max(self.sandboxes())
+
+    def spawn(self, cmd, request, **env):
+        p = subprocess.Popen([DRIVER, cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(self.env, **env))
+        self.addCleanup(p.stdout.close)
+        p.stdin.write(json.dumps(request).encode())
+        p.stdin.close()
+        return p
+
+    def answer_of(self, p):
+        with p.stdout:
+            return p.wait(60), json.loads(p.stdout.read())
+
+    def made(self, calls):
+        return [c[0] for c in self.boat_calls(calls)]
+
+    def lost(self, run):
+        return {'error': "run %s: its sandbox no longer holds the run's agent session, so it was not woken and its "
+                         'sandbox is left stopped' % run,
+                'next': 'start a new run with `start`; the driver never starts a fresh agent for an old run'}
+
+    def test_a_wake_starts_a_stopped_box_and_resumes_the_same_session(self):
+        for stopped in ('stopped', 'archived'):
+            with self.subTest(state=stopped):
+                self.tearDown()
+                self.setUp()
+                calls = os.path.join(self.folder, 'calls')
+                out, sid = self.started_then_stopped_by_boat(stopped)
+                self.assertEqual(self.driver('wake', out, FAKE_BOAT_ARGS=calls), (0, dict(out, woke=True)))
+                self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the woken turn never ended')
+                self.assertEqual([t[2:] for t in self.logged()], [('c1', 'first'), ('c1', 'woken')])
+                self.assertEqual(self.notes(), [(1, 'woke and read the ticket again')])
+                made = [c for c in self.boat_calls(calls) if c[:1] != ['info']]
+                self.assertEqual([c[0] for c in made], ['conversations', 'limits', 'resume', 'prompt'])
+                self.assertEqual(made[2], ['resume', sid, '--json'])
+                self.assertEqual(made[3][:8], ['prompt', sid, '--resume', 'c1', '--provider', 'claude', '--model',
+                                               'claude-opus-5-5'])
+                self.assertEqual(self.sandboxes(), {sid: 'running'})
+                self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
+                self.assertEqual((self.sandboxes(), self.live_descendants_of_this_test()), ({sid: 'stopped'}, []))
+                code, err = self.driver('wake', out, FAKE_BOAT_ARGS=calls)
+                self.assertEqual((code, self.sandboxes(), len(self.logged())), (1, {sid: 'stopped'}, 2), err)
+                self.assertIn('start a new run', err['next'])
+                self.assertEqual([c[0] for c in self.boat_calls(calls)].count('resume'), 1)
+                for _ in range(2):
+                    self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
+                    self.assertEqual(self.sandboxes(), {sid: 'stopped'})
+
+    def test_a_wake_of_a_deleted_box_refuses_and_starts_nothing(self):
+        calls = os.path.join(self.folder, 'calls')
+        out, sid = self.started_then_stopped_by_boat()
+        self.edit_box(lambda boxes, newest: boxes.pop(newest))
+        before = set(self.live_descendants_of_this_test())
+        code, err = self.driver('wake', out, FAKE_BOAT_ARGS=calls)
+        self.assertEqual((code, err), (1, {
+            'error': 'run %s: its sandbox is gone from boat.dev (deleted), so it was not woken and nothing was '
+                     'started' % out['run'],
+            'next': 'start a new run with `start`; the driver never starts a fresh agent for an old run'}))
+        self.assertEqual([c[0] for c in self.boat_calls(calls)], ['info'])
+        self.assertEqual((self.sandboxes(), len(self.logged())), ({}, 1))
+        self.assertLessEqual(set(self.live_descendants_of_this_test()), before, 'the wake started a process')
+
+    def test_a_wake_whose_session_was_lost_refuses_and_starts_nothing(self):
+        def renamed(boxes, newest):
+            boxes[newest]['name'] = 'someone-else'
+
+        def forgotten(boxes, newest):
+            boxes[newest]['conversations'] = {}
+
+        def named_by_another(boxes, newest):
+            boxes[newest]['conversations'] = {'c2': {'note': None, 'preview': 'c1'}}
+
+        unread = "run %s: boat's list of its sandbox's conversations could not be read, so its stopped sandbox was not " \
+                 'started and the run is not woken'
+        for how, change, env, error in (('no mark', renamed, {}, None), ('no session', forgotten, {}, None),
+                                        ('another conversation names it', named_by_another, {}, None),
+                                        ('unreadable', None, {'FAKE_BOAT_FAIL': 'conversations'}, unread),
+                                        ('unknown shape', None, {'FAKE_BOAT_CONVERSATIONS': 'envelope'}, unread)):
+            with self.subTest(how=how):
+                calls = os.path.join(self.folder, 'calls-' + how.replace(' ', '-'))
+                out, sid = self.started_then_stopped_by_boat()
+                turns = len(self.logged())
+                if change:
+                    self.edit_box(change)
+                before = set(self.live_descendants_of_this_test())
+                code, err = self.driver('wake', out, FAKE_BOAT_ARGS=calls, **env)
+                self.assertEqual((code, err.get('error')), (1, error % out['run'] if error else self.lost(out['run'])['error']))
+                self.assertIn('wake it again' if error else 'start a new run with `start`', err['next'])
+                self.assertEqual([c for c in self.made(calls) if c in ('resume', 'stop', 'prompt')], [])
+                self.assertEqual((self.sandboxes()[sid], len(self.logged())), ('stopped', turns))
+                self.assertLessEqual(set(self.live_descendants_of_this_test()), before, 'the wake started a process')
+
+    def test_a_wake_past_the_plans_start_limits_refuses_before_starting(self):
+        for period in ('minute', 'hour', 'day'):
+            with self.subTest(period=period):
+                calls = os.path.join(self.folder, 'calls-' + period)
+                out, sid = self.started_then_stopped_by_boat()
+                code, err = self.driver('wake', out, FAKE_BOAT_ARGS=calls, FAKE_BOAT_STARTS=period + '=0')
+                self.assertEqual((code, err), (1, {
+                    'error': "run %s: boat's start limit for this %s is used up, so its stopped sandbox was not "
+                             'started and the run is not woken' % (out['run'], period),
+                    'next': 'wake it again once `boat limits --all` shows a start left this %s' % period}))
+                self.assertEqual(self.made(calls), ['info', 'info', 'conversations', 'limits'])
+                self.assertEqual((self.sandboxes()[sid], [t[3] for t in self.logged()].count('woken')), ('stopped', 0))
+        out, sid = self.started_then_stopped_by_boat()
+        code, err = self.driver('wake', out, FAKE_BOAT_FAIL='limits')
+        self.assertEqual((code, err['error']), (1, "run %s: boat's start limits could not be read, so its stopped "
+                                                   'sandbox was not started and the run is not woken' % out['run']))
+        self.assertEqual(self.sandboxes()[sid], 'stopped')
+
+    def test_a_stop_during_a_wakes_start_leaves_nothing_running(self):
+        out, sid = self.started_then_stopped_by_boat()
+        starting = os.path.join(self.folder, 'resume-hold')
+        open(starting, 'w').close()
+        open(self.hold, 'w').close()
+        wake = self.spawn('wake', out, FAKE_RESUME_HOLD=starting)
+        self.assertTrue(self.until(lambda: self.sandboxes()[sid] == 'provisioning'), 'the wake never began the start')
+        stop = self.spawn('stop', out, FAKE_RESUME_HOLD=starting)
+        time.sleep(1)
+        self.assertIsNone(stop.poll(), 'the stop did not wait for the wake to finish')
+        os.remove(starting)
+        self.assertEqual(self.answer_of(wake), (0, dict(out, woke=True)))
+        self.assertEqual(self.answer_of(stop), (0, dict(out, stopped=True)))
+        self.assertEqual([t[3] for t in self.logged()], ['first', 'woken'])
+        self.assertEqual((self.sandboxes(), self.live_descendants_of_this_test()), ({sid: 'stopped'}, []))
+        self.assertFalse(any(alive(t[1]) for t in self.logged()), "a turn's worker still runs")
+        self.assertEqual(self.driver('wake', out)[0], 1)
+        self.assertEqual(self.sandboxes(), {sid: 'stopped'})
+
+    def test_a_box_that_does_not_get_ready_in_time_is_stopped_again(self):
+        out, sid = self.started_then_stopped_by_boat()
+        starting = os.path.join(self.folder, 'resume-hold')
+        open(starting, 'w').close()
+        before = set(self.live_descendants_of_this_test())
+        code, err = self.driver('wake', out, program=self.wrapper('quick', QUICK_RESUME), FAKE_RESUME_HOLD=starting)
+        self.assertEqual((code, err['error']), (1, 'run %s: its sandbox did not get ready within 1 seconds of `boat '
+                                                   'resume`, so it was stopped again and the run is not woken'
+                                                   % out['run']), err)
+        self.assertEqual((self.sandboxes(), len(self.logged())), ({sid: 'stopped'}, 1))
+        self.assertLessEqual(set(self.live_descendants_of_this_test()), before, 'the wake left a process running')
         self.assertIn('start a new run', err['next'])
-        for _ in range(2):  # stopping a stopped run answers again
-            self.assertEqual(self.driver('stop', started), (0, dict(started, stopped=True)))
-            self.assertEqual(self.sandboxes(), {sid: 'stopped'})
+        code, err = self.driver('wake', out)
+        self.assertEqual((code, self.sandboxes(), len(self.logged())), (1, {sid: 'stopped'}, 1), err)
+        self.assertIn('boat does not show that its own auto-stop stopped it', err['error'])
+
+    def test_a_resume_that_never_proves_the_box_ready_is_not_prompted(self):
+        out, sid = self.started_then_stopped_by_boat()
+        calls, unready = os.path.join(self.folder, 'calls'), os.path.join(self.folder, 'resume-unready')
+        open(unready, 'w').close()
+        code, err = self.driver('wake', out, program=self.wrapper('quick', QUICK_RESUME), FAKE_RESUME_UNREADY=unready,
+                                FAKE_BOAT_ARGS=calls)
+        self.assertEqual((code, err.get('error')), (1, 'run %s: its sandbox did not get ready within 1 seconds of `boat '
+                                                   'resume`, so it was stopped again and the run is not woken'
+                                                   % out['run']), err)
+        self.assertNotIn('prompt', self.made(calls))
+        self.assertEqual((self.sandboxes(), len(self.logged())), ({sid: 'stopped'}, 1))
+
+    def test_a_cleanup_stop_boat_has_not_finished_is_not_called_stopped(self):
+        out, sid = self.started_then_stopped_by_boat()
+        starting = os.path.join(self.folder, 'resume-hold')
+        open(starting, 'w').close()
+        code, err = self.driver('wake', out, program=self.wrapper('quick', QUICK_RESUME), FAKE_RESUME_HOLD=starting,
+                                FAKE_STOP_LEAVES='archiving')
+        self.assertEqual((code, err), (1, {
+            'error': 'run %s: its sandbox did not get ready within 1 seconds of `boat resume`, and the run is not '
+                     'woken; its sandbox %s was asked to stop, and boat still shows it archiving after 1 seconds'
+                     % (out['run'], sid),
+            'next': 'check `boat info %s` until it shows stopped, and run `boat stop %s` yourself if it does not'
+                    % (sid, sid)}))
+        self.assertEqual(self.sandboxes(), {sid: 'archiving'})
+
+    def test_a_stop_that_could_write_nothing_is_never_undone_by_a_wake(self):
+        def no_stop_time(boxes, newest):
+            boxes[newest]['stoppedAt'] = None
+
+        for how in ('stopped by the driver', 'no stop time'):
+            with self.subTest(how=how):
+                calls = os.path.join(self.folder, 'calls-' + how.replace(' ', '-'))
+                if how == 'no stop time':
+                    out, sid = self.started_then_stopped_by_boat()
+                    self.edit_box(no_stop_time)
+                else:
+                    code, out = self.driver('start', REQUEST)
+                    self.assertEqual(code, 0, out)
+                    self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the first turn never ended')
+                    sid = max(self.sandboxes())
+                    code, err = self.driver('stop', out, program=self.wrapper('nothing', WRITES_NOTHING))
+                    self.assertEqual((code, self.sandboxes()[sid]), (1, 'stopped'), err)
+                    with open(os.path.join(self.folder, 'state', out['run'] + '.json')) as f:
+                        self.assertFalse(json.load(f)['stopped'])
+                    self.assertTrue(os.path.exists(os.path.join(self.folder, 'state', out['run'] + '.0.log')))
+                turns = len(self.logged())
+                code, err = self.driver('wake', out, FAKE_BOAT_ARGS=calls)
+                self.assertEqual((code, len(self.logged()), self.sandboxes()[sid]), (1, turns, 'stopped'), err)
+                self.assertEqual(err, {
+                    'error': 'the sandbox of run %s is stopped, not running, and boat does not show that its own '
+                             'auto-stop stopped it, so a stop of the run cannot be ruled out and the run is not woken'
+                             % out['run'],
+                    'next': 'a stopped run stays stopped: start a new run'})
+                self.assertNotIn('resume', self.made(calls))
+
+    def two_wakes_at_once_with_one_start_left(self, extra_starts):
+        runs = [self.started_then_stopped_by_boat()[0] for _ in range(2)]
+        calls, hold = os.path.join(self.folder, 'calls'), os.path.join(self.folder, 'limits-hold')
+        open(hold, 'w').close()
+        wakes = [self.spawn('wake', run, FAKE_BOAT_ARGS=calls, FAKE_BOAT_STARTS='day=1', FAKE_LIMITS_HOLD=hold,
+                            FAKE_BOAT_EXTRA_STARTS=extra_starts) for run in runs]
+        self.assertTrue(self.until(lambda: self.made(calls).count('limits') == 2), 'both wakes never read the limits')
+        os.remove(hold)
+        answers = [self.answer_of(wake) for wake in wakes]
+        with open(self.env['FAKE_BOAT_STATE']) as f:
+            return runs, answers, json.load(f).get('extra_starts', 0)
+
+    def test_two_wakes_never_buy_a_start_past_the_plans_last_included_one(self):
+        runs, answers, bought = self.two_wakes_at_once_with_one_start_left('wallet')
+        self.assertEqual((answers, bought), ([(1, {
+            'error': 'run %s: boat can charge for a start past the plan\'s included starts, so its stopped sandbox '
+                     'was not started and the run is not woken' % run['run'],
+            'next': 'run `boat billing extra-starts fail` so boat refuses a start past a limit, then wake it again'})
+            for run in runs], 0))
+        self.assertEqual((sorted(self.sandboxes().values()), [t[3] for t in self.logged()].count('woken')),
+                         (['stopped', 'stopped'], 0))
+
+    def test_the_wake_boat_refuses_at_a_full_limit_answers_the_limit_line(self):
+        runs, answers, bought = self.two_wakes_at_once_with_one_start_left('fail')
+        self.assertEqual((sorted(code for code, _ in answers), bought), ([0, 1], 0), answers)
+        run, refused = [(run, out) for run, (code, out) in zip(runs, answers) if code][0]
+        self.assertEqual(refused, {
+            'error': "run %s: boat's start limit for this day is used up, so its stopped sandbox was not started and "
+                     'the run is not woken' % run['run'],
+            'next': 'wake it again once `boat limits --all` shows a start left this day'})
+        self.assertEqual((sorted(self.sandboxes().values()), [t[3] for t in self.logged()].count('woken')),
+                         (['running', 'stopped'], 1))
+        self.assertEqual(self.driver('wake', run, FAKE_BOAT_STARTS='day=5'), (0, dict(run, woke=True)))
 
     def files_holding(self, marker):
         found = []
@@ -1009,6 +1265,20 @@ class Boat(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
 
+    def test_a_review_start_skips_the_git_push_check(self):
+        review = dict(REQUEST, skill='review-ticket')
+        code, out = self.driver('start', review, FAKE_BOAT_PUSH='denied')
+        self.assertEqual(code, 0, out)
+        home = self.env['FAKE_BOAT_STATE'] + '.homes/bx_fake0001'
+        pushes = os.path.join(home, '.fake-github-pushes')
+        with open(pushes) if os.path.exists(pushes) else open(os.devnull) as f:
+            self.assertEqual(f.read().splitlines(), [])
+        for root in ('.claude', '.agents'):
+            self.assertEqual(os.readlink(os.path.join(home, root, 'skills', 'build-ticket')),
+                             os.path.join(home, 'wizskills', 'skills', 'build-ticket'))
+        self.assertEqual(len(self.logged()), 1)
+        self.assertEqual(self.driver('stop', out), (0, dict(out, stopped=True)))
+
     def test_the_kits_start_check_names_the_push_fix(self):
         p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site',
                             '--ticket', '7', '--harness', 'claude', '--model', 'claude-opus-5-5',
@@ -1062,6 +1332,20 @@ class Boat(unittest.TestCase):
         self.assertTrue(any(' -A ' in ' %s ' % c for c in asked), 'the driver never listed processes through ps')
         self.assertEqual([c for c in asked if '-E' in c.split() or 'e' in c.split()], [],
                          'the driver asked ps for process environments')
+
+    def test_without_proc_as_on_macos_a_run_is_found_from_another_time_zone(self):
+        open(self.hold, 'w').close()
+        macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
+        code, out = self.driver('start', REQUEST, TZ='EAST-9', **macos)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.until(lambda: len(self.logged()) == 1))
+        prompt_pid, worker_pid = self.logged()[0][:2]
+        self.assertEqual(self.driver('wake', out, TZ='WEST+5', **macos), (0, dict(out, woke=True)))
+        time.sleep(0.5)
+        self.assertEqual(len(self.logged()), 1, 'wake in another time zone started a second turn')
+        self.assertEqual(self.driver('stop', out, TZ='UTC0', **macos), (0, dict(out, stopped=True)))
+        self.assertEqual((alive(prompt_pid), alive(worker_pid)), (False, False),
+                         'the run still runs after a stop in another zone')
 
     def test_without_proc_as_on_macos_stop_ends_a_worker_writing_the_log_after_its_supervisor_is_gone(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}

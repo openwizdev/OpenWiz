@@ -1,0 +1,7 @@
+{
+  "synthetic_revision": "synthetic-revision-a",
+  "synthetic_sha256": {
+    "synthetic-config.txt": "synthetic-sha256:29440a3ed55640405a7cc4ec263c77394539c8a124649c5161664b5502bc21fb",
+    "synthetic-weights.txt": "synthetic-sha256:ea72c66d0926530681d94200c68bd1adbb9a0d821a73fdfd07f8fe786bac3c81"
+  }
+}

@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("test_token_service", HERE / "test_token_service.py")
 SERVICE_TESTS = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(SERVICE_TESTS)
+SUPPORT = SERVICE_TESTS.SUPPORT
 ASKER = SERVICE_TESTS.ASKER
 APPS = {"a": (1001, 2001, {"synthetic-owner/alpha", "synthetic-owner/shared"}),
         "b": (1002, 2002, {"synthetic-owner/beta", "synthetic-owner/shared"})}
@@ -91,8 +92,7 @@ def fake_github():
                              "repositories": [{"full_name": "synthetic-owner/" + n} for n in body["repositories"]]})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    thread = SUPPORT.start_server(server)
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls
     finally:
@@ -114,8 +114,7 @@ class SelectorTests(unittest.TestCase):
             for path in (state, state / "service"):
                 path.chmod(0o700)
             key = state / "service/app/private-key.pem"
-            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
-                            "-out", str(key)], check=True, capture_output=True)
+            key.write_bytes(SUPPORT.rsa_pem(2048))
             key.chmod(0o600)
             (state / "service/app/app.json").write_text(json.dumps({"app_id": app_id}))
             (state / "service/app/app.json").chmod(0o600)
@@ -135,7 +134,8 @@ class SelectorTests(unittest.TestCase):
 
     def select(self, url, message):
         env = {k: v for k, v in os.environ.items() if not k.startswith("OPENWIZ_")}
-        env.update(OPENWIZ_APP_SELECT_CONFIG=str(self.config), OPENWIZ_STATE_DIR=str(self.default))
+        env.update(OPENWIZ_APP_SELECT_CONFIG=str(self.config), OPENWIZ_STATE_DIR=str(self.default),
+                   OPENWIZ_SYNTHETIC_GITHUB="1")
         done = subprocess.run(["python3", "-I", "-c", HOOK, str(self.argv_log), str(SELECTOR), "mint",
                                "--api-base", url], input=json.dumps(message), capture_output=True, text=True,
                               timeout=60, env=env)
@@ -264,4 +264,11 @@ class SelectorTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    SUPPORT.rsa_pem(2048)
+    SUPPORT.run_main(
+        sys.modules[__name__],
+        heavy=(
+            "test_a_missing_unsafe_or_unclear_config_refuses_before_any_call",
+            "test_every_mode_refuses_an_invalid_request_before_any_service_call",
+        ),
+    )

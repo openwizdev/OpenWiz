@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,19 @@ import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+
+def _load_support():
+    if "test_support" in sys.modules:
+        return sys.modules["test_support"]
+    spec = importlib.util.spec_from_file_location("test_support", HERE / "test_support.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["test_support"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SUPPORT = _load_support()
 WORKFLOW = ROOT / ".github/workflows/pr-opener.yml"
 SCRIPT = HERE / "pr-opener.py"
 EXACT_PERMS = {"pull_requests": "write", "contents": "read", "metadata": "read"}
@@ -113,9 +127,7 @@ def check_workflow_text(text, pinned):
 
 
 def make_throwaway_key():
-    proc = subprocess.run(["/usr/bin/openssl", "genrsa", "2048"], capture_output=True, timeout=30)
-    assert proc.returncode == 0
-    return proc.stdout
+    return SUPPORT.rsa_pem(2048)
 
 
 @contextmanager
@@ -200,8 +212,7 @@ def fake_github():
                 self._send(404, {"message": "Not Found"})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    thread = SUPPORT.start_server(server)
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls, state
     finally:
@@ -229,6 +240,7 @@ class PrOpenerTests(unittest.TestCase):
             "OPENWIZ_PR_TITLE": "#3194: synthetic PR",
             "OPENWIZ_PR_BODY": "Closes #3194\n",
             "OPENWIZ_PR_DRAFT": "false",
+            "OPENWIZ_SYNTHETIC_GITHUB": "1",
         }
         if summary_path is not None:
             env["GITHUB_STEP_SUMMARY"] = str(summary_path)
@@ -406,4 +418,5 @@ class PrOpenerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    SUPPORT.rsa_pem(2048)
+    SUPPORT.run_main(sys.modules[__name__], verbosity=2)

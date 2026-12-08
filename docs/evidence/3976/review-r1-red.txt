@@ -1,0 +1,84 @@
+Synthetic settings homes. Legacy writer at c818e91 with the seven new CLI proofs.
+Command: cargo test --locked -p openwiz-tests --test cli-agent settings_set_inventory
+Local Rust 1.97.1 required --ignore-rust-version for Cargo and its fixture build.
+Exit: 101
+
+running 7 tests
+test settings_set::settings_set_inventory_ignores_unchanged_account_with_unlisted_harness ... FAILED
+test settings_set::settings_set_inventory_ignores_retired_picks_for_telemetry ... FAILED
+test settings_set::settings_set_inventory_ignores_unchanged_uninstalled_driver ... FAILED
+test settings_set::settings_set_inventory_repairs_fallback_with_retired_primary ... FAILED
+test settings_set::settings_set_inventory_repairs_retired_orchestrator ... FAILED
+test settings_set::settings_set_inventory_retries_after_snapshot_read_failure ... FAILED
+test settings_set::settings_set_inventory_repairs_retired_builder ... FAILED
+
+failures:
+
+---- settings_set::settings_set_inventory_ignores_unchanged_account_with_unlisted_harness stdout ----
+
+thread 'settings_set::settings_set_inventory_ignores_unchanged_account_with_unlisted_harness' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set accounts.family.reserved: openwiz: Unknown harness in settings.
+
+  left: Some(5)
+ right: Some(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- settings_set::settings_set_inventory_ignores_retired_picks_for_telemetry stdout ----
+
+thread 'settings_set::settings_set_inventory_ignores_retired_picks_for_telemetry' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set telemetry: openwiz: A settings model or effort is not offered by its harness.
+
+  left: Some(5)
+ right: Some(0)
+
+---- settings_set::settings_set_inventory_ignores_unchanged_uninstalled_driver stdout ----
+
+thread 'settings_set::settings_set_inventory_ignores_unchanged_uninstalled_driver' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set telemetry: openwiz: A settings driver is not installed.
+
+  left: Some(5)
+ right: Some(0)
+
+---- settings_set::settings_set_inventory_repairs_fallback_with_retired_primary stdout ----
+
+thread 'settings_set::settings_set_inventory_repairs_fallback_with_retired_primary' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set roles.builder.fallback: openwiz: A settings model or effort is not offered by its harness.
+
+  left: Some(5)
+ right: Some(0)
+
+---- settings_set::settings_set_inventory_repairs_retired_orchestrator stdout ----
+
+thread 'settings_set::settings_set_inventory_repairs_retired_orchestrator' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set roles.orchestrator.model: openwiz: A settings model or effort is not offered by its harness.
+
+  left: Some(5)
+ right: Some(0)
+
+---- settings_set::settings_set_inventory_retries_after_snapshot_read_failure stdout ----
+
+thread 'settings_set::settings_set_inventory_retries_after_snapshot_read_failure' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set telemetry: openwiz: Cannot read an offered models snapshot.
+
+  left: Some(5)
+ right: Some(0)
+
+---- settings_set::settings_set_inventory_repairs_retired_builder stdout ----
+
+thread 'settings_set::settings_set_inventory_repairs_retired_builder' panicked at tests/cli-agent/settings_set.rs:216:5:
+assertion `left == right` failed: set roles.builder.model: openwiz: A settings model or effort is not offered by its harness.
+
+  left: Some(5)
+ right: Some(0)
+
+
+failures:
+    settings_set::settings_set_inventory_ignores_retired_picks_for_telemetry
+    settings_set::settings_set_inventory_ignores_unchanged_account_with_unlisted_harness
+    settings_set::settings_set_inventory_ignores_unchanged_uninstalled_driver
+    settings_set::settings_set_inventory_repairs_fallback_with_retired_primary
+    settings_set::settings_set_inventory_repairs_retired_builder
+    settings_set::settings_set_inventory_repairs_retired_orchestrator
+    settings_set::settings_set_inventory_retries_after_snapshot_read_failure
+
+test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 137 filtered out; finished in 0.40s

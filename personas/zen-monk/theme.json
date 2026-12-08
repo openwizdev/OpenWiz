@@ -1,0 +1,11 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "zen-monk",
+  "light": {"background": "#F5F3EE", "surface": "#FDFCF9", "text": "#2B2A27", "muted": "#5F5C55", "accent": "#4A5D73", "border": "#D3CFC5"},
+  "dark": {"background": "#1B1C1E", "surface": "#27292C", "text": "#ECE9E2", "muted": "#B3AFA6", "accent": "#9DB4CC", "border": "#484B50"},
+  "sounds": {
+    "needs_you": {"waveform": "sine", "frequency_hz": 262, "duration_ms": 200, "gain": 0.04},
+    "status": {"waveform": "sine", "frequency_hz": 196, "duration_ms": 120, "gain": 0.02}
+  },
+  "room": {"palette": ["#27292C", "#9DB4CC", "#D3CFC5"], "lighting": "Even morning light over raked gravel and still water.", "mood": ["still", "spacious"]}
+}
