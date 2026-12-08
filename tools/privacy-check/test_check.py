@@ -312,7 +312,7 @@ class Check(unittest.TestCase):
         for label in labels:
             for runner in (label, '[' + label + ']', "'" + label + "'"):
                 self.workflow('on: push\njobs:\n  test:\n    runs-on: ' + runner + '\n    steps:\n      - run: echo ok\n')
-        for variable in ('CI_RUNS_ON', 'CI_RUST_RUNS_ON'):
+        for variable in ('CI_RUNS_ON', 'CI_RUST_RUNS_ON', 'OPENWIZ_RUNS_ON'):
             self.workflow("jobs:\n  test:\n    runs-on: ${{ vars." + variable + " || 'ubuntu-24.04' }}\n")
         self.workflow('jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-15]\n')
         self.workflow('jobs:\n  test:\n    runs-on:\n      - ubuntu-latest\n')
@@ -323,7 +323,8 @@ class Check(unittest.TestCase):
     def test_refused_workflows(self):
         for runner in ('self-hosted', '[self-hosted, Linux, X64]', 'unknown', '[ubuntu-latest, macos-15]',
                        '{group: planted}', '${{ inputs.runner }}',
-                       "${{ vars.OTHER || 'ubuntu-latest' }}", "${{ vars.CI_RUNS_ON || 'unknown' }}"):
+                       "${{ vars.OTHER || 'ubuntu-latest' }}", "${{ vars.CI_RUNS_ON || 'unknown' }}",
+                       "${{ vars.OPENWIZ_RUNS_ON || 'unknown' }}"):
             self.workflow('jobs:\n  test:\n    runs-on: ' + runner + '\n', 'F2')
         for body in (
             'jobs:\n  test:\n    uses: someone/repo/.github/workflows/x.yml@main\n',
