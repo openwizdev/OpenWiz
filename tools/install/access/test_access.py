@@ -356,7 +356,7 @@ class Access(unittest.TestCase):
                 self.close_connection = True
         keys = json.dumps({'keys': self.provider.keys}).encode()
         server = HTTPServer(('127.0.0.1', 0), Truncated)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
         worker.start()
         cut = f'http://127.0.0.1:{server.server_port}'
         answers = {'nested': lambda: (200, b'[' * 100_000),
@@ -473,7 +473,7 @@ class Access(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b'Synthetic response')
         server = HTTPServer(('127.0.0.1', 0), Handler)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
         worker.start()
         base = f'http://127.0.0.1:{server.server_port}'
         try:
@@ -542,6 +542,17 @@ class Access(unittest.TestCase):
         os.link(products / 'runtime/access/access.py', tool)
         with self.assertRaises(collector.Refused):
             collect(rejected)
+
+    def test_rsa_key_encodes_spki_pem_accepted_by_openssl_and_libressl(self):
+        pem = access.rsa_key(self.provider.keys[0])
+        self.assertTrue(pem.startswith(b'-----BEGIN PUBLIC KEY-----\n'))
+        self.assertTrue(pem.endswith(b'-----END PUBLIC KEY-----\n'))
+        self.assertNotIn(b'BEGIN RSA PUBLIC KEY', pem)
+        key_path = self.root / 'spki.pem'
+        key_path.write_bytes(pem)
+        parsed = subprocess.run(['/usr/bin/openssl', 'pkey', '-pubin', '-in', str(key_path), '-noout'],
+                                capture_output=True, timeout=10, env={})
+        self.assertEqual(parsed.returncode, 0, parsed.stderr.decode(errors='replace'))
 
 
 if __name__ == '__main__':

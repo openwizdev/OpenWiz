@@ -24,7 +24,7 @@ Ghost text is a different engine (autocomplete). This tool does not touch it.
 
 1. Serve a MeMo checkpoint with an OpenAI-compatible server, for example vLLM:
 
-   ```sh
+   ```sh no-run: needs an installed vLLM server and model
    python3 -m vllm.entrypoints.openai.api_server \
      --host 127.0.0.1 --port 8000 \
      --model <checkpoint> \
@@ -35,7 +35,7 @@ Ghost text is a different engine (autocomplete). This tool does not touch it.
 
 2. Opt in from the operator's environment:
 
-   ```sh
+   ```sh no-run: needs a configured memo model and local service
    export OPENWIZ_MEMO_ENABLED=1
    export OPENWIZ_MEMO_ENDPOINT=http://127.0.0.1:8000/v1
    ```
@@ -49,7 +49,7 @@ Ghost text is a different engine (autocomplete). This tool does not touch it.
 
 Any agent runs one sub-query per call:
 
-```sh
+```sh no-run: needs the memo script and local model service
 python3 -I tools/memo/memo.py ask -- "Which ticket owns the fleet merge?"
 ```
 
@@ -70,7 +70,7 @@ Run it from the project root, or pass `--root`. `--settings` selects a project s
 
 Training is not part of CI and does not run unless you opt in on a machine with GPUs. From a checkout of OpenWiz:
 
-```sh
+```sh no-run: needs the OpenWiz checkout and its documentation corpus
 python3 -I tools/memo/memo.py build --corpus docs
 python3 -I tools/memo/memo.py build --corpus docs --out /tmp/openwiz-memo --execute
 ```
@@ -83,7 +83,7 @@ python3 -I tools/memo/memo.py build --corpus docs --out /tmp/openwiz-memo --exec
 
 Then, on a GPU machine:
 
-```sh
+```sh no-run: needs the OpenWiz checkout and an opted-in training environment
 OPENWIZ_MEMO_TRAIN=1 python3 -I tools/memo/memo.py build --corpus docs --out /tmp/openwiz-memo --train
 ```
 
@@ -113,7 +113,7 @@ On synthetic fixtures, an experimental MeMo tool can ask a Memory model and fall
 
 ## Tests
 
-```sh
+```sh no-run: needs the OpenWiz checkout and memo test fixtures
 python3 -I tools/memo/test_memo.py
 ```
 

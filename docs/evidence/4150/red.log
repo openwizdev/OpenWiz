@@ -1,0 +1,8 @@
+FAIL: test_calls_and_controls_point_at_source (__main__.Corpus.test_calls_and_controls_point_at_source)
+AssertionError: False is not true : the hand-written call expectations are missing
+FAIL: test_deleted_variant_has_exactly_one_missing_call (__main__.Corpus.test_deleted_variant_has_exactly_one_missing_call)
+AssertionError: False is not true : the hand-written call expectations are missing
+FAIL: test_sources_are_inert_fixture_data (__main__.Corpus.test_sources_are_inert_fixture_data)
+AssertionError: False is not true : the synthetic source tree is missing
+Ran 3 tests in 0.001s
+FAILED (failures=3)

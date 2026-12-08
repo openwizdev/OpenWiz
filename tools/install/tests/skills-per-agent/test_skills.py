@@ -220,12 +220,15 @@ class Isolation(base.Bundles):
         home = self.base / 'developer-home'
         home.mkdir()
         before = base.snapshot(self.base)
-        for suite in ('installer/test_root_safety.py', 'installer/test_installer.py'):
+        suites = ('installer/test_root_safety.py', 'installer/test_installer.py')
+        env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'CODEX_HOME': str(codex), 'TMPDIR': str(self.base / 'tmp')}
+        procs = [(suite, subprocess.Popen([sys.executable, '-I', str(INSTALL / 'tests' / suite)],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env))
+                 for suite in suites]
+        for suite, proc in procs:
             with self.subTest(suite=suite):
-                run = subprocess.run([sys.executable, '-I', str(INSTALL / 'tests' / suite)], capture_output=True,
-                                     text=True, env={'PATH': os.environ['PATH'], 'HOME': str(home),
-                                                     'CODEX_HOME': str(codex), 'TMPDIR': str(self.base / 'tmp')})
-                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                _, stderr = proc.communicate()
+                self.assertEqual(proc.returncode, 0, stderr[-2000:])
         self.assertEqual({k: v for k, v in base.snapshot(self.base).items() if not k.startswith('tmp')}, before)
 
 

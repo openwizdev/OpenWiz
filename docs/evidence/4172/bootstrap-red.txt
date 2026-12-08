@@ -1,0 +1,5 @@
+$ python3 -I tools/install/tests/bootstrap/test_verify_bootstrap.py BootstrapTest.test_wrong_commit_with_matching_tree
+Synthetic baseline: an unchecked caller, represented by a verifier stub that exits zero.
+FAIL: test_wrong_commit_with_matching_tree (__main__.BootstrapTest.test_wrong_commit_with_matching_tree)
+AssertionError: Tuples differ: (0, '', '') != (1, '', 'fetch integrity refused: Install bootstrap: tools/install/install\n')
+FAILED (failures=1)

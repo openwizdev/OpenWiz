@@ -163,6 +163,49 @@ def prompt(args):
     say(data={'conversationId': cid, 'status': 'finished'}, event='chat', final=True)
 
 
+def stamp(seconds):
+    return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(seconds))
+
+
+def starts_left(state):
+    left = {'minute': 5, 'hour': 30, 'day': 100}
+    left.update((k, int(v)) for k, _, v in (x.partition('=') for x in os.environ.get(
+        'FAKE_BOAT_STARTS', '').split(',') if x))
+    return {k: max(0, v - state.get('resumes', 0)) for k, v in left.items()}
+
+
+def extra_starts():
+    return os.environ.get('FAKE_BOAT_EXTRA_STARTS', 'fail')
+
+
+def held(name):
+    while os.environ.get(name) and os.path.exists(os.environ[name]):
+        time.sleep(0.05)
+
+
+def resume(sid):
+    def begin(state):
+        box, full = sandbox(state, sid), [k for k, v in starts_left(state).items() if v < 1]
+        if full and extra_starts() == 'fail':
+            say(event='error', error='a start limit is full', code='rate_limited', status=429, window=full[0])
+            sys.exit(1)
+        state['resumes'] = state.get('resumes', 0) + 1
+        state['extra_starts'] = state.get('extra_starts', 0) + bool(full)
+        box.update(state='provisioning', archiveAfter=time.time() + 3600, stoppedAt=None)
+    update(begin)
+    held('FAKE_RESUME_HOLD')
+
+    def ready(state):
+        box = sandbox(state, sid)
+        if box['state'] == 'provisioning':
+            box['state'] = 'running'
+        return box['state']
+    if update(ready) != 'running':
+        fail('sandbox_not_ready', 'the sandbox was stopped while it started')
+    held('FAKE_RESUME_UNREADY')
+    say(event='ready', id=sid)
+
+
 def leak(how):
     marker = os.environ['FAKE_MARKER']
     if how == 'json':
@@ -188,7 +231,8 @@ def main():
     if cmd == 'new' and len(rest) == 3 and rest[0] == '--name' and rest[2] == '--json':
         def create(state):
             sid = os.environ.get('FAKE_BOAT_ID') or 'bx_fake%04d' % (len(state['sandboxes']) + 1)
-            state['sandboxes'][sid] = {'name': rest[1], 'state': 'running', 'conversations': {}, 'interrupts': 0}
+            state['sandboxes'][sid] = {'name': rest[1], 'state': 'running', 'conversations': {}, 'interrupts': 0,
+                                       'archiveAfter': time.time() + 3600, 'stoppedAt': None}
             return sid
         sid = update(create)
         say(event='creating', id=sid)
@@ -198,17 +242,65 @@ def main():
         if os.environ.get('FAKE_BOAT_INFO') == 'flat':
             say(id=rest[0], state=box['state'])
         else:
-            say(sandbox={'id': rest[0], 'name': box['name'], 'state': box['state']})
-    elif cmd in ('resume', 'stop', 'interrupt') and rest[-1] == '--json' and (
+            say(sandbox=dict({'id': rest[0], 'name': box['name'], 'state': box['state']}, **{
+                k: box[k] and stamp(box[k]) for k in ('archiveAfter', 'stoppedAt') if k in box}))
+    elif cmd == 'resume' and len(rest) == 2 and rest[1] == '--json':
+        resume(rest[0])
+    elif cmd == 'limits' and (rest == ['--json'] or (len(rest) == 3 and rest[0] == '--org' and rest[2] == '--json')):
+        selected_org = rest[1] if len(rest) == 3 else (
+            os.environ.get('BOAT_ORG') or os.environ.get('FAKE_BOAT_ACTIVE_ORG') or 'personal'
+        )
+        mode = os.environ.get('FAKE_BOAT_LIMITS')
+        if mode is not None:
+            held('FAKE_LIMITS_HOLD')
+            if mode == 'http401':
+                say(ok=False, type='sandbox.error', status=401, code='unauthorized',
+                    error='Unauthorized', message='Synthetic token invalid')
+                sys.exit(1)
+            if mode.startswith('raw:'):
+                sys.stdout.write(mode[4:])
+                sys.stdout.flush()
+                return
+        left, paid = update(starts_left), extra_starts() != 'fail'
+        held('FAKE_LIMITS_HOLD')
+        if selected_org != 'personal':
+            org_quota, org_rem = 2000000, (1200000 if selected_org == 'org-alpha' else 800000)
+            say(accountStatus='active', billingStatus='active', sandboxPlanKey='box_100',
+                teamId='team_syn_' + re.sub(r'[^A-Za-z0-9_-]', '_', selected_org), teamRole='owner',
+                canStart=paid or min(left.values()) > 0, keepGoing={'mode': extra_starts()},
+                startLimitsWithWallet={k: 6 * v for k, v in left.items()} if paid else None,
+                starts={k: {'remaining': v} for k, v in left.items()},
+                planIncluded={'vmHours': round(org_quota / 3600, 2), 'vmHoursRemaining': round(org_rem / 3600, 2),
+                              'periodEnd': '2030-02-01T00:00:00.000Z'},
+                subscriptionQuotaSeconds=org_quota, subscriptionRemainingSeconds=org_rem,
+                subscriptionCurrentPeriodEnd='2030-02-01T00:00:00.000Z')
+            return
+        say(accountStatus='active', billingStatus='active', sandboxPlanKey='box_20',
+            canStart=paid or min(left.values()) > 0, keepGoing={'mode': extra_starts()},
+            startLimitsWithWallet={k: 6 * v for k, v in left.items()} if paid else None,
+            starts={k: {'remaining': v} for k, v in left.items()},
+            planIncluded={'vmHours': 2.0, 'vmHoursRemaining': 1.5, 'periodEnd': '2030-02-01T00:00:00.000Z'},
+            subscriptionQuotaSeconds=7200, subscriptionRemainingSeconds=5400,
+            subscriptionCurrentPeriodEnd='2030-02-01T00:00:00.000Z')
+    elif cmd == 'conversations' and len(rest) == 2 and rest[1] == '--json':
+        kept = update(lambda s: sandbox(s, rest[0]))['conversations']
+        rows = [{'id': cid, 'prompts': 1, 'running': False, 'lastPromptPreview': c.get('preview', 'Build the ticket')}
+                for cid, c in kept.items()]
+        if os.environ.get('FAKE_BOAT_CONVERSATIONS') == 'envelope':
+            say(ok=True, type='conversation.list', id=rest[0], conversations=rows)
+        for row in [] if os.environ.get('FAKE_BOAT_CONVERSATIONS') else rows:
+            say(**row)
+    elif cmd in ('stop', 'interrupt') and rest[-1] == '--json' and (
             len(rest) == 2 or cmd == 'interrupt' and len(rest) == 4 and rest[1] == '--convo'):
         def act(state):
             box = sandbox(state, rest[0])
             if cmd == 'interrupt':
                 box['interrupts'] += 1
             else:
-                box['state'] = 'running' if cmd == 'resume' else 'stopped'
+                if box['state'] not in ('stopped', 'archived'):
+                    box.update(state=os.environ.get('FAKE_STOP_LEAVES', 'stopped'), stoppedAt=time.time())
         update(act)
-        say(event='ready' if cmd == 'resume' else 'done', id=rest[0])
+        say(event='done', id=rest[0])
     elif cmd == 'exec':
         run_in_sandbox(rest)
     elif cmd == 'prompt' and rest == ['--help', '--no-update']:

@@ -1,0 +1,5 @@
+V1 applies the API-check record form to the owned path.
+The form needs one disposition and six dated vendor findings. Existing checks do not require this specific record.
+Before the documentation change, the record-presence assertion failed:
+AssertionError: missing docs/drivers/api-checks/vercel-sandbox.md
+Exit: 1

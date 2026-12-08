@@ -5,25 +5,35 @@
   </picture>
 </h1>
 
-**OpenWiz is the open kernel for agent factories. Bring your own everything. Owned by no one.** This repo is the kernel itself; the [other repos](https://github.com/openwizdev) add skills, loops and the app on top.
+**OpenWiz is the open kernel for agent factories: you approve a plan, and coding agents build, review and merge its tickets.** Bring your own everything. Owned by no one. This repo is the kernel itself; the [other repos](https://github.com/openwizdev) add skills, loops and the app on top.
 
-You make the decisions: answer a few questions. The agents run the factory: they write the spec and the tickets, build, review and merge. You watch it ship.
+![How OpenWiz runs a factory from an approved plan to merged pull requests](docs/how-openwiz-works.png)
 
-**Status:** OpenWiz 0.1.0 ("OpenWiz 0.01") is the current release: the [release](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.0) installs on macOS (Apple silicon or Intel) and on Linux on x86_64 (glibc 2.34 or later), with no CloudRoom. CloudRoom offers no Intel Mac build today, so on an Intel Mac your agents run on this computer or on boat.dev. OpenWiz 0.1.1 ("OpenWiz 0.02") is coming next and is not released yet. OpenWiz builds itself, in public, in this repo.
+**Install in one line** — tell your coding agent (Claude Code, Codex, Cursor or another) `Install OpenWiz`, then check your first run:
+
+```sh
+openwiz --help
+```
+
+If OpenWiz is useful to you, starring this repository helps other developers find it.
+
+**Status:** OpenWiz 0.1.1 ("OpenWiz 0.02") is the current release, published 2026-12-01: the [release](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.1) installs on macOS (Apple silicon or Intel) and on Linux on x86_64 or ARM64 (aarch64) with glibc 2.34 or later, with no CloudRoom. CloudRoom offers no Intel Mac build and no ARM64 Linux build today, so on an Intel Mac or ARM64 Linux your agents run on this computer or on boat.dev. On ARM64 Linux, install from the [0.1.1 install guide](https://github.com/openwizdev/OpenWiz/blob/v0.1.1/docs/install.md#what-the-agent-does) for now, because the install skill your agent follows still turns ARM Linux away. The previous release is OpenWiz 0.1.0 ("OpenWiz 0.01"). OpenWiz builds itself, in public, in this repo.
 
 ## Quick start
 
-You need Python 3.9 or later, `git`, and the GitHub CLI (`gh`). Then paste this line into your coding agent (Claude Code, Codex or another):
+Tell your coding agent (Claude Code, Codex, Cursor or another):
 
-> Install OpenWiz from github.com/openwizdev/OpenWiz
+> Install OpenWiz
 
-Your agent follows 0.1.0's [install skill](https://github.com/openwizdev/WizSkills/blob/33eef93ba30cd8db256f6fe270e3ed28747a79bd/skills/install/SKILL.md) (WizSkills `maint/0.2`). First it asks where your agents run: **this computer**, with the Claude Code or Codex you're signed in to; **boat.dev**; or **[CloudRoom](https://cloudroom.dev)**. CloudRoom is optional: the install never needs it, and its install and sign-in run only if you pick it. In 0.1.0 the automatic fleet runs in CloudRoom; without CloudRoom you plan, start each builder by hand on this computer or on boat.dev, and review its pull request yourself.
-
-It checks your computer, installs the verified prebuilt 0.1.0 release (no Rust or Node), puts OpenWiz's skills into your agents, and checks each connection. Nothing starts until you approve a plan. People: see the [install guide's 0.1.0 steps](docs/install.md#openwiz-010) for every step and command. OpenWiz is free. Your model and host charges are your own.
+That phrase is the whole install instruction. The agent follows [Install OpenWiz](AGENTS.md#install-openwiz): it reads GitHub's Latest release and that release's install skill, then runs the install. Any release other than 0.1.0 is cloned only when the whole value of `<tag>` matches `v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)`, using `git clone --depth 1 --branch "$tag" -- https://github.com/openwizdev/OpenWiz "$openwiz"`, and follows the `commit` in that clone's `wizskills.lock`. You need Python 3.9 or later, `git`, and the GitHub CLI (`gh`). It asks where your agents run: **this computer**, with the Claude Code or Codex you're signed in to; **boat.dev**; or **[CloudRoom](https://cloudroom.dev)**. CloudRoom is optional: the install never needs it, and its install and sign-in run only if you pick it. It checks your computer, installs the verified prebuilt release (no Rust or Node), puts OpenWiz's skills into your agents, and checks each connection. Nothing starts until you approve a plan. OpenWiz is free. Your model and host charges are your own.
 
 ### OpenWiz 0.1.1
 
-OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: a scheduled job on this computer, shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) already describes its steps.
+OpenWiz 0.1.1 ("OpenWiz 0.02") is the current release ([v0.1.1](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.1), published 2026-12-01). In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: on this computer it starts in your session, and on boat.dev (or on this computer, if you opt in) a local heartbeat, a scheduled job on this computer shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) describes its steps.
+
+### OpenWiz 0.1.0
+
+OpenWiz 0.1.0 ("OpenWiz 0.01") is the previous release. Its commands are the [install guide's 0.1.0 steps](docs/install.md#openwiz-010). In 0.1.0 the automatic fleet runs in CloudRoom; without CloudRoom you plan, start each builder by hand on this computer or on boat.dev, and review its pull request yourself.
 
 ## How it works
 
@@ -35,7 +45,7 @@ OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 t
 The kernel is small. Three parts:
 
 - **Records on GitHub.** Specs, tickets and one status note per agent live in your repo's issues. Anything that follows [the rules](kernel/records.v1.md) can read and write your factory. The [records kit](kernel/records-kit/README.md) checks them.
-- **Drivers.** A driver is a tiny program, in any language, that answers four commands: `version`, `start`, `wake`, `stop` ([driver v1](kernel/driver.v1.md)). Copy [the template](adapters/template/README.md) to plug in your own host. The release carries drivers for your computer or a VPS, CloudRoom and boat.dev.
+- **Drivers.** A driver is a tiny program, in any language, that answers four commands: `version`, `start`, `wake`, `stop` ([driver v1](kernel/driver.v1.md)). Copy [the template](adapters/template/README.md) to plug in your own host. The 0.1.0 release carries drivers for your computer or a VPS, CloudRoom and boat.dev; `adapters/` on `main` adds drivers for Capy, Conductor, Cursor cloud agents, Devin, Factory, Fly Sprites, GitHub Codespaces, Hermes, Ona, OpenClaw, OpenHands Cloud, Pane, SSH and Tembo.
 - **A test kit.** The [driver kit](kernel/driver-kit/README.md) checks a driver on its real host. A driver that passes can merge.
 
 OpenWiz never touches a login. Your agents use their own signed-in tools, and there is no server of ours.

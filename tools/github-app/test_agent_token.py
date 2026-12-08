@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import concurrent.futures
 import fcntl
 import hashlib
 import http.server
@@ -35,6 +36,7 @@ sys.dont_write_bytecode = True
 service_spec = importlib.util.spec_from_file_location("test_token_service", HERE / "test_token_service.py")
 SERVICE_TESTS = importlib.util.module_from_spec(service_spec)
 service_spec.loader.exec_module(SERVICE_TESTS)
+SUPPORT = SERVICE_TESTS.SUPPORT
 TOKEN, TOKEN2 = "synthetic-agent-token-1", "synthetic-agent-token-2"
 REQ = ("--requester", "builder-1", "--repository", REPO)
 NOTE = PIN["fallback"]["note"]
@@ -92,14 +94,14 @@ class FakeGitHub(socketserver.ThreadingTCPServer):
 
     def __init__(self, folder):
         cert, key = folder / "cert.pem", folder / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=github.com", "-keyout", str(key), "-out", str(cert)],
-                       check=True, capture_output=True)
+        cert_pem, key_pem = SUPPORT.self_signed_tls("github.com")
+        cert.write_bytes(cert_pem)
+        key.write_bytes(key_pem)
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(cert, key)
         self.seen = []
         super().__init__(("127.0.0.1", 0), Tunnel)
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        SUPPORT.start_server(self)
 
     def git(self):
         return ["git", "-c", f"http.proxy=http://127.0.0.1:{self.server_address[1]}",
@@ -398,7 +400,8 @@ class Sealed(Helper):
         self.addCleanup(github.__exit__, None, None, None)
         fake["expires_at"] = int(time.time()) + 3600
         wrapped = self.root / "wrapped.py"
-        wrapped.write_text(f"import runpy, sys\nsys.argv = {[str(SERVICE_TESTS.SERVICE), 'mint', '--state-dir', str(fixture.state), '--api-base', url]!r}\n"
+        wrapped.write_text("import os, runpy, sys\nos.environ['OPENWIZ_SYNTHETIC_GITHUB'] = '1'\n"
+                           f"sys.argv = {[str(SERVICE_TESTS.SERVICE), 'mint', '--state-dir', str(fixture.state), '--api-base', url]!r}\n"
                            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
         (self.bin / "python3").unlink()
         self.pairing = self.root / "pairing.log"
@@ -497,21 +500,44 @@ class Fallback(Helper):
         bad_exit = dict(refusal("permission"), exit=0)
         injected = answer(token="synthetic\nusername=x")
         failed_answer = dict(answer(), exit=5)
-        for reason, item in [*cases.items(), ("bad-answer", wider), ("bad-answer", short),
-                             ("bad-answer", long), ("bad-answer", twice), ("bad-answer", bad_exit),
-                             ("bad-answer", injected), ("bad-answer", failed_answer), ("bad-answer", plain),
-                             ("bad-answer", beside), ("bad-answer", other_key), ("bad-answer", answer(token="a" * 318 * 9)), ("bad-answer", listed),
-                             *[("bad-answer", item) for item in unsealed]]:
-            with self.subTest(reason=reason, item=item["stdout"][:60]):
-                self.log.unlink(missing_ok=True)
-                self.answers(item)
-                result = self.start()
-                self.assertEqual(result.returncode, 0)
-                self.assert_fallback(result, reason)
-                if item in (plain, unsealed[0]):
-                    self.assertIn(TOKEN, Path(f"{self.log}.out").read_text())
-                    Path(f"{self.log}.out").unlink()
-                self.assert_never_exposed(result)
+        items = [*cases.items(), ("bad-answer", wider), ("bad-answer", short),
+                 ("bad-answer", long), ("bad-answer", twice), ("bad-answer", bad_exit),
+                 ("bad-answer", injected), ("bad-answer", failed_answer), ("bad-answer", plain),
+                 ("bad-answer", beside), ("bad-answer", other_key), ("bad-answer", answer(token="a" * 318 * 9)),
+                 ("bad-answer", listed), *[("bad-answer", item) for item in unsealed]]
+
+        def run_case(index, item):
+            case_dir = self.root / f"case-{index}"
+            case_dir.mkdir()
+            case_log = case_dir / "calls.log"
+            case_private = case_dir / "private"
+            case_answers = case_dir / "answers.json"
+            case_answers.write_text(json.dumps([item]))
+            result = self.start(FAKE_LOG=str(case_log), FAKE_ANSWERS=str(case_answers),
+                                OPENWIZ_AGENT_TOKEN_DIR=str(case_private))
+            out_path = Path(f"{case_log}.out")
+            out_text = None
+            if item in (plain, unsealed[0]) and out_path.exists():
+                out_text = out_path.read_text()
+                out_path.unlink()
+            return case_log, case_private, result, out_text
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 4)) as pool:
+            outcomes = list(pool.map(lambda pair: run_case(pair[0], pair[1][1]), enumerate(items)))
+
+        orig_log, orig_private = self.log, self.private
+        try:
+            for (reason, item), (case_log, case_private, result, out_text) in zip(items, outcomes):
+                with self.subTest(reason=reason, item=item["stdout"][:60]):
+                    self.log, self.private = case_log, case_private
+                    self.assertEqual(result.returncode, 0)
+                    self.assert_fallback(result, reason)
+                    if item in (plain, unsealed[0]):
+                        self.assertIsNotNone(out_text)
+                        self.assertIn(TOKEN, out_text)
+                    self.assert_never_exposed(result)
+        finally:
+            self.log, self.private = orig_log, orig_private
         reasons = {c["reason"] for c in json.loads((FIXTURES / "fallback.json").read_text())["cases"]
                    if "reason" in c}
         self.assertLessEqual(reasons, set(PIN["fallback"]["reasons"]))
@@ -525,12 +551,12 @@ class Fallback(Helper):
 
     def test_a_service_that_does_not_answer_in_time(self):
         helper = load_helper()
-        self.answers({"exit": 0, "stdout": "", "sleep": 5})
-        helper.TIMEOUT_S = 1
+        self.answers({"exit": 0, "stdout": "", "sleep": 3})
+        helper.TIMEOUT_S = 0.3
         started = time.monotonic()
         reason = helper.ask([str(self.bin / "room-cli"), "x"], b"{}", self.env)[0]
         self.assertEqual(reason, "unreachable")
-        self.assertLess(time.monotonic() - started, 4)
+        self.assertLess(time.monotonic() - started, 2.5)
 
     def test_no_service_configured_is_exactly_as_today(self):
         result = self.start(OPENWIZ_TOKEN_SERVICE=None)
@@ -959,7 +985,7 @@ class FakeAPI(http.server.ThreadingHTTPServer):
     def __init__(self, status=204, location=None):
         self.status, self.location, self.watch, self.seen, self.during = status, location, None, [], None
         super().__init__(("127.0.0.1", 0), FakeAPIHandler)
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        SUPPORT.start_server(self)
 
     def base(self):
         return f"http://127.0.0.1:{self.server_address[1]}"
@@ -2382,7 +2408,7 @@ class ActionsRoute(unittest.TestCase):
         state = {"mode": mode, "dispatches": [], "deleted": [], "redirect_auth": [],
                  "artifacts": [], "logs": [], "rate_hits": 0, "poll_count": 0, "run_pages": []}
         owner_repo = "synthetic-owner/private-ops"
-        other_pub = self.helper.one_time_key()[1] if mode == "unopenable" else None
+        other_pub = SERVICE_TESTS.ASKER.key if mode == "unopenable" else None
 
         def seal_to(token, key):
             sealed = b""
@@ -2519,8 +2545,7 @@ class ActionsRoute(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.helper = self.helper
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+        SUPPORT.start_server(server)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
         base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -2660,4 +2685,23 @@ class ActionsRoute(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    SUPPORT.rsa_pem(2048)
+    SUPPORT.self_signed_tls("github.com")
+    SUPPORT.run_main(
+        sys.modules[__name__],
+        heavy=(
+            "test_each_fixture_fallback_reason",
+            "test_actions_failures_fall_back_with_right_reason",
+            "test_a_fallback_whose_revoke_fails_keeps_the_token_file",
+            "test_a_failed_revoke_keeps_the_token_and_says_so_in_one_line",
+            "test_a_kept_expiring_token_is_never_handed_out_again",
+            "test_r1_an_unreadable_or_corrupt_cache_file_is_never_deleted_or_replaced",
+            "test_a_fallback_revokes_a_live_token_before_deleting_it",
+            "test_a_read_that_fails_never_leaves_a_retired_name_active",
+            "test_r2_a_refresh_revokes_the_token_it_replaces_unless_a_run_still_holds_it",
+            "test_r4_a_failed_revoke_after_the_folder_went_leaves_a_retry_copy",
+            "test_r8_a_mint_in_flight_stores_or_revokes_its_answer",
+            "test_a_refused_emergency_delete_reports_kept_only_when_a_copy_is_findable",
+            "test_r13_a_reply_that_crosses_the_refresh_boundary_in_flight_is_refused",
+        ),
+    )

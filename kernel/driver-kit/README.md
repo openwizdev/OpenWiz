@@ -11,13 +11,30 @@ python3 -I kernel/driver-kit/test_hostkey.py # the key helper's own tests: every
 
 It prints one line per check, in the order version, start, wake, stop, token: `pass <check>: <what>` or `fail <check>: <why>`. Exit 0: all five pass. 1: a check failed. 2: the kit could not run; it says why on stderr, `kit.py: <why>`. The wake and stop checks run only after start passes. Once `start` has answered a run id, the kit always calls the driver's `stop` for that run before it goes on or exits, even when the start check failed; that stop is not the stop check.
 
+## Usage check
+
+Run the optional read-only `usage` command on Linux with Python 3.9 or later:
+
+```sh
+python3 -I kernel/driver-kit/usage_check.py --driver adapters/<host>/driver [--timeout 120]
+python3 -I kernel/driver-kit/test_usage_check.py
+```
+
+The check sends the synthetic account label `demo` for Claude and validates the
+response against [usage v1](../../contracts/usage.v1.md). Run fixture tests with
+fake meter tools on `PATH`. It prints one verdict: `usage: pass` or `usage: none`
+(exit 0 for a valid response or the driver's unknown-command refusal), or
+`usage: fail <why>` (exit 1). It samples the driver process tree for credentials,
+checks both output streams and cleans up surviving descendants. Short-lived
+processes can exit between samples. The five kit checks run separately.
+
 ## Effort
 
 The `start` check also checks effort ([driver v1](../driver.v1.md#effort)). For a driver that declares it (effort in `can`, or an `Effort:` line), the line ends `; effort: <what>`. A failed effort part fails `start`. `--effort` is the word the kit sends (default `medium`). The kit reads the `Effort:` line in the `README.md` beside the driver, and the table of harness and flag (or `can't (<why>)`) right after it.
 
 - **`can` lists `effort`:** the README needs an `Effort:` line naming the setting in backticks: `Effort: passed as <flag>`, or a table with one per harness. The kit's start carries `effort`, and that setting must reach the host:
   - **A flag** such as `` `--effort <level>` `` or `` `-c model_reasoning_effort=<level>` ``: the last token in the backticks holding a placeholder such as `<level>`, with the word put in, must be in the command line of a process the run started, right after the token before it in the backticks (`--effort medium`, not `--model medium`). A `NAME=<level>` setting also counts as that variable in the process's environment, unless the kit gave it unchanged. The kit watches every few milliseconds while `start` runs, and then the processes the token check watches, so a one-shot host command, such as `room-cli thread spawn --reasoning-level <level>`, counts.
-  - **A request field** such as `` the `effort` field ``, for a key-host driver ([Key hosts](#key-hosts)): the kit first sends that start against its loopback fake host, then stops it, and a JSON request body the fake host received must hold that field with the word. The helper takes its request on stdin, so the command line doesn't count.
+  - **A request field** such as `` the `effort` field ``, for a key-host driver ([Key hosts](#key-hosts)): the kit first sends that start against its loopback fake host, then stops it, and a JSON request body the fake host received must hold that field with the word (or with `<value>` when the word is listed as `` word (`<value>`) ``). The helper takes its request on stdin, so the command line doesn't count.
   - **Or it is refused:** with exactly the contract's refusal `next`, nothing left running and, for a key-host driver, no `POST` sent to the fake host; and the README says this harness can't (`Effort: the host can't set it`, or `can't` in the harness's row), or the word is not in the README's list (`, for low, medium and high` right after the setting, ending the sentence or followed by `,`, `.`, `;` or ` with`; a setting with no list claims every word). Then the kit runs the rest without `effort`. A refusal of a word the README lists fails, and so does a start taken for a harness the README says can't. A refusal with another `next` fails `start` with the driver's own error and `next`, with no second start.
 - **`can` doesn't list `effort`:** the kit sends one extra start with `effort` first. It must be refused (D1), with nothing left running, and the README's `Effort:` line must say `Effort: the host can't set it (<why>)`.
 - **No `Effort:` line, and `can` doesn't list `effort`:** the start still passes, and its line is unchanged. The kit prints the note on stderr: `note start: effort: not declared yet; required from EF14`. EF14 removes this.

@@ -418,7 +418,7 @@ fn read(text: &str) -> Result<Value, String> {
         let kept = older_rows(&older_view(&older));
         for (i, (table, now)) in older_rows(&resolved).into_iter().enumerate() {
             let was = &kept[i].1;
-            if &now != was {
+            if spawned(&now) != spawned(was) {
                 let (new, old) = values(&now, was);
                 warnings.push(json!({
                     "kind": "older_table_kept", "table": table, "models_table": new, "older": old,
@@ -486,6 +486,7 @@ fn every_show_fixture_is_its_fleet_files_reading() {
         ("one-table/fleet.md", "one-table/show.json"),
         ("five-tables/fleet.md", "five-tables/show.json"),
         ("both/fleet.md", "both/show.json"),
+        ("display-name/fleet.md", "display-name/show.json"),
         ("overridden/fleet.md", "overridden/show.json"),
         ("same-family/fleet.md", "same-family/show.json"),
         ("set-namespaced/after.md", "set-namespaced/show.json"),
@@ -686,6 +687,60 @@ fn every_handoff_line_runs_the_set_it_names() {
                         .any(|m| m["model"] == to["model"]
                             && m["efforts"].as_array().unwrap().contains(&to["effort"]))),
             "{line}"
+        );
+    }
+}
+
+#[test]
+fn show_report_accepts_settings_and_fleet_sources_and_refuses_mismatches() {
+    let schema = schema();
+    let base = load("one-table/show.json");
+
+    let mut fleet = base.clone();
+    fleet["source"] = json!("fleet.md");
+    assert_eq!(check(&schema, &fleet), Vec::<String>::new());
+    assert_eq!(validate(&schema, &fleet), Vec::<String>::new());
+
+    let mut settings = base.clone();
+    settings["source"] = json!("settings");
+    settings["file"] = json!(".openwiz/settings.json");
+    settings["read"] = json!("settings");
+    settings["older_tables_present"] = json!(false);
+    assert_eq!(check(&schema, &settings), Vec::<String>::new());
+    assert_eq!(validate(&schema, &settings), Vec::<String>::new());
+
+    type Case = (&'static str, fn(&mut Value));
+    let cases: [Case; 5] = [
+        ("settings source with fleet.md file", |d| {
+            d["source"] = json!("settings");
+            d["read"] = json!("settings");
+        }),
+        ("settings source with models_table read", |d| {
+            d["source"] = json!("settings");
+            d["file"] = json!(".openwiz/settings.json");
+        }),
+        ("settings source with older_tables_present true", |d| {
+            d["source"] = json!("settings");
+            d["file"] = json!(".openwiz/settings.json");
+            d["read"] = json!("settings");
+            d["older_tables_present"] = json!(true);
+        }),
+        ("fleet.md source with settings file", |d| {
+            d["source"] = json!("fleet.md");
+            d["file"] = json!(".openwiz/settings.json");
+        }),
+        ("missing source with settings file and read", |d| {
+            d["file"] = json!(".openwiz/settings.json");
+            d["read"] = json!("settings");
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        assert!(!check(&schema, &bad).is_empty(), "{label} passed check");
+        assert!(
+            !validate(&schema, &bad).is_empty(),
+            "{label} passed validate"
         );
     }
 }

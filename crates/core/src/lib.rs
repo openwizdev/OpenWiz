@@ -10,4 +10,7 @@ pub mod models;
 pub mod new_thread;
 pub mod ops;
 pub mod prompt;
+pub mod settings;
 pub mod source;
+pub mod usage;
+pub mod usage_pace;

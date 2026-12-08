@@ -1,0 +1,22 @@
+F
+======================================================================
+FAIL: test_ls_remote_pattern_is_not_a_local_option (__main__.Audit.test_ls_remote_pattern_is_not_a_local_option)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tools/egress-audit/test_audit.py", line 120, in test_ls_remote_pattern_is_not_a_local_option
+    self.assertEqual(sites, [(2, "git ls-remote")])
+AssertionError: Lists differ: [] != [(2, 'git ls-remote')]
+
+Second list contains 1 additional elements.
+First extra element 0:
+(2, 'git ls-remote')
+
+- []
++ [(2, 'git ls-remote')]
+
+----------------------------------------------------------------------
+Ran 1 test in 0.005s
+
+FAILED (failures=1)
+
+Exit status: 1

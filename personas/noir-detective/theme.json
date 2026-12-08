@@ -1,0 +1,46 @@
+{
+  "schema": "openwiz.persona.v1",
+  "id": "noir-detective",
+  "light": {
+    "background": "#F4EEE3",
+    "surface": "#FFFAF2",
+    "text": "#231F22",
+    "muted": "#5B4E58",
+    "accent": "#76452E",
+    "border": "#CABDB3"
+  },
+  "dark": {
+    "background": "#19191F",
+    "surface": "#262530",
+    "text": "#F6EADC",
+    "muted": "#C5B5BC",
+    "accent": "#E8AE82",
+    "border": "#544956"
+  },
+  "sounds": {
+    "needs_you": {
+      "waveform": "sine",
+      "frequency_hz": 262,
+      "duration_ms": 120,
+      "gain": 0.04
+    },
+    "status": {
+      "waveform": "triangle",
+      "frequency_hz": 196,
+      "duration_ms": 70,
+      "gain": 0.02
+    }
+  },
+  "room": {
+    "palette": [
+      "#262530",
+      "#E8AE82",
+      "#C5B5BC"
+    ],
+    "lighting": "A muted desk lamp against a rain-dark window.",
+    "mood": [
+      "quiet",
+      "watchful"
+    ]
+  }
+}

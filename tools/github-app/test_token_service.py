@@ -21,6 +21,13 @@ SERVICE = HERE / "token-service.py"
 FIXTURES = HERE.parents[1] / "contracts/fixtures/token-service"
 SCHEMA = json.loads((FIXTURES.parents[1] / "token-service.v1.schema.json").read_text())
 sys.dont_write_bytecode = True
+if "test_support" in sys.modules:
+    SUPPORT = sys.modules["test_support"]
+else:
+    _support_spec = importlib.util.spec_from_file_location("test_support", HERE / "test_support.py")
+    SUPPORT = importlib.util.module_from_spec(_support_spec)
+    sys.modules["test_support"] = SUPPORT
+    _support_spec.loader.exec_module(SUPPORT)
 spec = importlib.util.spec_from_file_location("contract_fixtures", FIXTURES / "test_fixtures.py")
 CONTRACT = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(CONTRACT)
@@ -160,8 +167,7 @@ def fake_github(pem, installed):
             self.end_headers()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    thread = SUPPORT.start_server(server)
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls, behavior
     finally:
@@ -186,10 +192,9 @@ class ServiceFixture(unittest.TestCase):
         for path in (self.state, self.state / "service"):
             path.chmod(0o700)
         self.key = self.app / "private-key.pem"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
-                        "-out", str(self.key)], check=True, capture_output=True)
+        self.pem = SUPPORT.rsa_pem(2048)
+        self.key.write_bytes(self.pem)
         self.key.chmod(0o600)
-        self.pem = self.key.read_bytes()
         (self.app / "app.json").write_text('{"app_id":1001}')
         (self.app / "app.json").chmod(0o600)
         self.log = self.state / "service/token-service/mint-log.jsonl"
@@ -204,6 +209,7 @@ class ServiceFixture(unittest.TestCase):
         text = request if isinstance(request, str) else json.dumps(request)
         self.clock.write_text(str(NOW))
         environment = {k: v for k, v in os.environ.items() if k != "OPENWIZ_GITHUB_APP_MODE"}
+        environment["OPENWIZ_SYNTHETIC_GITHUB"] = "1"
         program = script or (AUDIT if audit else CLOCK)
         prefix = [str(audit)] if audit else []
         return subprocess.run(["python3", "-I", "-c", program, *prefix,
@@ -372,7 +378,8 @@ class SealingTests(ServiceFixture):
         keys = {"missing": None, "empty": "", "not text": 7, "malformed": "not a key", "a private key": ASKER.private.decode(),
                 "cut short": ASKER.key[:-40], "junk after": ASKER.key + "x", "a second key": ASKER.key * 2, "a blank line after": ASKER.key + "\n",
                 "CRLF": ASKER.key.replace("\n", "\r\n"),
-                "broken base64": ASKER.key.replace("A", "!"), "2048": rsa("-pkeyopt", "rsa_keygen_bits:2048"),
+                "broken base64": ASKER.key.replace("A", "!"),
+                "2048": openssl("pkey", "-pubout", data=SUPPORT.rsa_pem(2048)).decode(),
                 "4096": CONTRACT.public_key(4096), "3071": CONTRACT.public_key(3072).replace("/", "B", 1),
                 "exponent 1": CONTRACT.public_key(exponent=1),
                 "exponent 3": rsa("-pkeyopt", "rsa_keygen_bits:3072", "-pkeyopt", "rsa_keygen_pubexp:3"),
@@ -421,6 +428,49 @@ class FactoryTests(ServiceFixture):
             done = self.mint(url, request, {"OPENWIZ_GITHUB_APP_MODE": "factory"})
             self.assertEqual(json.loads(done.stdout).get("refusal"), "not-installed", "start's setting wins")
             self.assertEqual(self.control("start", {"OPENWIZ_GITHUB_APP_MODE": "public"}).returncode, 1)
+
+
+class KeyUseTests(ServiceFixture):
+    def test_mints_append_only_app_key_name_and_utc_time_at_mode_0600(self):
+        path = self.state / 'key-use.log'
+        with fake_github(self.pem, REQUESTS["installed"]) as (url, calls, fake):
+            for count in (1, 2):
+                done = self.mint(url, SMALL, {"OPENWIZ_KEY_USE_LOG": str(path)})
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertEqual(ASKER.open(json.loads(done.stdout)["sealed_token"]), fake["token"])
+                self.assert_nothing_exposed(fake["token"], done.stdout, done.stderr)
+                self.assertEqual(sum(method == "POST" for method, _, _ in calls), count)
+                self.assertTrue(path.is_file(), "the mint did not record its key use")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                expected = datetime.fromtimestamp(NOW, timezone.utc).strftime("github-app %Y-%m-%dT%H:%M:%SZ")
+                self.assertEqual(path.read_text(encoding="utf-8").splitlines(keepends=True), [expected + "\n"] * count)
+
+    def test_short_key_use_write_preserves_old_lines_and_allows_retry(self):
+        path = self.state / 'key-use.log'
+        prior = b"devin 2026-01-01T00:00:00Z\n"
+        path.write_bytes(prior)
+        path.chmod(0o600)
+        short_write = """
+import os
+write = os.write
+def partial(fd, data):
+    if isinstance(data, bytes) and data.startswith(b"github-app "):
+        return write(fd, data[:10])
+    return write(fd, data)
+os.write = partial
+""" + CLOCK
+        env = {"OPENWIZ_KEY_USE_LOG": str(path)}
+        with fake_github(self.pem, REQUESTS["installed"]) as (url, calls, fake):
+            for settings, script in (({}, None), (env, short_write), (env, None)):
+                done = self.mint(url, SMALL, settings, script=script)
+                self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+                self.assertEqual(ASKER.open(json.loads(done.stdout)["sealed_token"]), fake["token"])
+                self.assert_nothing_exposed(fake["token"], done.stdout, done.stderr)
+                if not settings or script:
+                    self.assertEqual(path.read_bytes(), prior)
+            self.assertEqual(sum(method == "POST" for method, _, _ in calls), 3)
+        expected = datetime.fromtimestamp(NOW, timezone.utc).strftime("github-app %Y-%m-%dT%H:%M:%SZ\n").encode()
+        self.assertEqual(path.read_bytes(), prior + expected)
 
 
 class NeverExposedTests(ServiceFixture):
@@ -491,4 +541,12 @@ class RunbookTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    SUPPORT.rsa_pem(2048)
+    SUPPORT.run_main(
+        sys.modules[__name__],
+        heavy=(
+            "test_a_bad_answer_key_is_a_usage_refusal_and_mints_nothing",
+            "test_every_request_fixture_gets_its_answer_exit_and_log_line",
+            "test_every_message_the_schema_refuses_is_a_usage_refusal_with_no_github_call",
+        ),
+    )

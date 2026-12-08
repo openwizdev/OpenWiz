@@ -1,0 +1,1 @@
+Assertion failed: phone has no PNG for review of API decision and publish gating.

@@ -1,0 +1,11 @@
+Command: python3 -I tools/fetch-integrity/test_wizskills.py -v
+Exit: 1
+test_changed_installer_tree_is_refused_before_execution (__main__.WizSkillsIntegrity.test_changed_installer_tree_is_refused_before_execution) ... FAIL
+test_checked_release_reaches_the_installer (__main__.WizSkillsIntegrity.test_checked_release_reaches_the_installer) ... ok
+test_mismatched_release_record_is_refused_before_execution (__main__.WizSkillsIntegrity.test_mismatched_release_record_is_refused_before_execution) ... FAIL
+test_pin_mismatch_preserves_the_previously_installed_release (__main__.WizSkillsIntegrity.test_pin_mismatch_preserves_the_previously_installed_release) ... FAIL
+AssertionError: 'fetch integrity refused: WizSkills install: install.sh' not found in ['wizskills: refused: release tag v0.1.1 does not match the lock']
+AssertionError: 'fetch integrity refused: WizSkills install: install.sh' not found in ['wizskills: refused: release tag v0.1.1 does not match the lock']
+AssertionError: 'fetch integrity refused: WizSkills install: install.sh' not found in ['wizskills: refused: .wizskills does not match the lock (another version or commit)']
+Ran 4 tests in 0.833s
+FAILED (failures=3)
