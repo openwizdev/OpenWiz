@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use crate::{fleets, tick, tickets};
 
 #[derive(Clone, Copy, Debug)]
@@ -15,11 +17,30 @@ const REPOSITORY_PRIVACY: Module = Module {
     allows: allows_repository_privacy,
 };
 
+fn is_positive_number(arg: &str) -> bool {
+    arg.bytes().all(|b| b.is_ascii_digit())
+        && !arg.starts_with('0')
+        && arg.parse::<NonZeroU64>().is_ok()
+}
+
+fn allows_issue_comments(argv: &[&str]) -> bool {
+    match argv {
+        ["issue", "view", n, "--json", "comments"] => is_positive_number(n),
+        _ => false,
+    }
+}
+
+const ISSUE_COMMENTS: Module = Module {
+    name: "issue_comments",
+    allows: allows_issue_comments,
+};
+
 pub const MODULES: &[Module] = &[
     fleets::ALLOWLIST,
     tickets::ALLOWLIST,
     tick::ALLOWLIST,
     REPOSITORY_PRIVACY,
+    ISSUE_COMMENTS,
 ];
 
 pub fn allowed(argv: &[&str]) -> bool {
@@ -110,11 +131,35 @@ mod tests {
             &[][..],
             &["--version"],
             &["issue", "view", "1", "--json", "title"],
+            &["issue", "view", "901", "--json", "comments"],
             &["synthetic", "read"],
         ] {
             let any = MODULES.iter().any(|m| (m.allows)(argv));
             assert_eq!(allowed(argv), any, "{argv:?}");
             assert_eq!(Invocation::new(argv).is_some(), any, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn issue_comments_allowlist_requires_positive_issue_number() {
+        assert!(allowed(&["issue", "view", "1", "--json", "comments"]));
+        assert!(allowed(&["issue", "view", "901", "--json", "comments"]));
+        for refused in [
+            &["issue", "view", "0", "--json", "comments"][..],
+            &["issue", "view", "0901", "--json", "comments"],
+            &["issue", "view", "-1", "--json", "comments"],
+            &["issue", "view", "+901", "--json", "comments"],
+            &[
+                "issue",
+                "view",
+                "18446744073709551616",
+                "--json",
+                "comments",
+            ],
+            &["issue", "view", "901", "--json", "title"],
+            &["pr", "view", "901", "--json", "comments"],
+        ] {
+            assert!(!allowed(refused), "{refused:?}");
         }
     }
 }
