@@ -69,6 +69,26 @@ class Help(unittest.TestCase):
                                      capture_output=True, text=True, timeout=30)
                 self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 
+    def test_release_top_level_help_lists_all_three_subcommands(self):
+        env = dict(os.environ, COLUMNS='200')
+        for flag in ('--help', '-h'):
+            with self.subTest(flag=flag):
+                run = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/release/release'), flag],
+                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                for token in ('{check,candidate,publish}', 'check', 'candidate', 'publish'):
+                    self.assertIn(token, run.stdout)
+        for sub, words in (
+            ('check', 'usage: release check'),
+            ('candidate', 'Prepare, evaluate and publish one'),
+            ('publish', 'Publish an exact checked export,'),
+        ):
+            with self.subTest(sub=sub):
+                run = subprocess.run([sys.executable, '-I', str(ROOT / 'tools/release/release'), sub, '--help'],
+                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                self.assertIn(words, ' '.join(run.stdout.split()))
+
 
 if __name__ == '__main__':
     unittest.main()
