@@ -793,6 +793,36 @@ fn env_configuration_value() {}
         self.assertEqual(len(logs),1)
         self.assertIn("synthetic tool failure",logs[0].read_text())
 
+    def test_stage_reads_blobs_in_batch_without_per_file_git_show(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        git_calls = [c["args"] for c in calls if c["tool"] == "git"]
+        show_calls = [args for args in git_calls if "show" in args]
+        batch_calls = [args for args in git_calls if "cat-file" in args and "--batch" in args]
+        self.assertEqual(show_calls, [], f"per-file git show should be batched: {show_calls[:5]}")
+        self.assertGreaterEqual(len(batch_calls), 2, f"expected batched cat-file reads: {git_calls}")
+        release_dir = str(Path(__file__).resolve().parent)
+        if release_dir not in sys.path:
+            sys.path.insert(0, release_dir)
+        import check as release_check
+        self.assertTrue(hasattr(release_check, "blobs"))
+        head = self.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        got = release_check.blobs(self.repo, head, ["README.md", "Cargo.toml", "README.md"])
+        self.assertEqual(got["README.md"], (self.repo / "README.md").read_bytes())
+        self.assertEqual(got["Cargo.toml"], (self.repo / "Cargo.toml").read_bytes())
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["missing-fixture.txt"])
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["README.md"], git_cmd=lambda *a, **kw: b"0" * 40 + b" tree 3\nabc\n")
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["README.md"], git_cmd=lambda *a, **kw: b"0" * 40 + b" blob 5\nabc\n")
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(
+                self.repo, head, ["README.md"],
+                git_cmd=lambda *a, **kw: b"0" * 40 + b" blob 3\nabc\nextra\n",
+            )
+
     def regression_fixture(self):
         proofs = {
             "crates/adapters/cloudroom/src/process.rs":"// Synthetic process\n",

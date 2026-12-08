@@ -524,6 +524,15 @@ class Publish(unittest.TestCase):
         self.save()
         self.refused(self.publish(), "identity")
 
+    def test_verify_files_reads_blobs_in_batch_without_per_file_git_show(self):
+        r = self.publish()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        git_calls = [c["args"] for c in self.calls() if c["tool"] == "git"]
+        blob_shows = [args for args in git_calls if "show" in args and "-s" not in args]
+        batch_calls = [args for args in git_calls if "cat-file" in args and "--batch" in args]
+        self.assertEqual(blob_shows, [], f"per-file git show should be batched: {blob_shows[:5]}")
+        self.assertGreaterEqual(len(batch_calls), 2, f"expected batched cat-file reads: {git_calls}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
