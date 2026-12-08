@@ -99,6 +99,14 @@ spec.loader.exec_module(t)
 t.RESUME_WAIT = t.STOP_WAIT = 1
 t.main()
 '''
+QUICK_COUNT = '''import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('boat', importlib.machinery.SourceFileLoader('boat', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.CAP_LOCK_WAIT = 0.3
+t.main()
+'''
 WRITES_NOTHING = '''import importlib.machinery, importlib.util, os, sys
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_loader('boat', importlib.machinery.SourceFileLoader('boat', %r))
@@ -468,8 +476,9 @@ class Boat(unittest.TestCase):
             lines = f.read().splitlines()
         rest = [x for x in lines[lines.index('Login: held by boat.dev') + 1:] if x.strip()]
         self.assertTrue(rest[0].startswith('Effort: passed as `boat prompt --reasoning-effort <effort>`'), rest[0])
+        self.assertEqual(rest[1], 'Cap: OPENWIZ_BOAT_MAX')  # driver v1 F5: right under the Effort line
         rows = {}
-        for row in rest[1:]:
+        for row in rest[2:]:
             if not row.startswith('|'):
                 break
             cells = [c.strip().strip('`') for c in row.strip().strip('|').split('|')]
@@ -1464,7 +1473,7 @@ class Boat(unittest.TestCase):
     def records(self):
         state = self.env['OPENWIZ_BOAT_STATE']
         found = {}
-        for name in sorted(self.run_files()):
+        for name in sorted(set(self.run_files()) - {'cap.lock'}):  # the driver's own lock, not a saved run
             with open(os.path.join(state, name), 'rb') as f:
                 found[name] = f.read()
         return found
@@ -1557,6 +1566,24 @@ class Boat(unittest.TestCase):
         self.assertEqual([code for code, _ in answers], [0, 1], answers)
         self.assertEqual(answers[1][1], self.full('2 of 2 agents are running'))
         self.assertEqual(sorted(self.sandboxes().values()), ['running', 'running'])
+
+
+    def test_a_count_another_start_holds_answers_full_and_a_wake_never_waits_for_it(self):
+        # catches: a start that waits without limit for the count's lock (past the caller's time), or goes ahead
+        # without it; and a wake that takes the count's lock at all.
+        import fcntl
+        code, out = self.driver('start', REQUEST)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.until(lambda: not alive(self.logged()[-1][0])), 'the first turn never ended')
+        self.set_state('idle')
+        quick = self.wrapper('quick-count', QUICK_COUNT)
+        with open(os.path.join(self.env['OPENWIZ_BOAT_STATE'], 'cap.lock'), 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.driver('start', REQUEST, program=quick, OPENWIZ_BOAT_MAX='9'),
+                             (1, self.full('another start held the count of its agents for 0.3 seconds')))
+            self.assertEqual(self.driver('wake', out, OPENWIZ_BOAT_MAX='1'), (0, dict(out, woke=True)))
+        self.assertEqual((len(self.sandboxes()), self.driver('start', REQUEST, program=quick, OPENWIZ_BOAT_MAX='9')[0]),
+                         (1, 0))
 
 
 if __name__ == '__main__':
