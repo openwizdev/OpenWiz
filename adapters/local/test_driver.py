@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import importlib.machinery
 import importlib.util
 import json
@@ -16,6 +17,27 @@ import types
 import unittest
 
 sys.dont_write_bytecode = True
+
+
+def _available_cpus():
+    detected = os.cpu_count() or 1
+    try:
+        quota, period = open('/sys/fs/cgroup/cpu.max').read().split()[:2]
+        if quota != 'max' and int(period) > 0:
+            detected = min(detected, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return detected
+
+
+def _worker_count(task_count, cap=4):
+    raw = os.environ.get('OPENWIZ_TEST_WORKERS')
+    if raw:
+        try:
+            return max(1, min(int(raw), task_count))
+        except ValueError:
+            pass
+    return max(1, min(_available_cpus(), cap, task_count))
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER = os.path.join(HERE, 'driver')
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
@@ -284,19 +306,30 @@ class Local(unittest.TestCase):
                 self.no_new_turn(count)
 
     def test_kit_passes_all_five_with_each_harness(self):
-        for harness, effort in (('claude', 'medium'), ('codex', 'medium'), ('claude', 'ultra'), ('codex', 'minimal')):
-            with self.subTest(harness=harness, effort=effort):
-                self.tearDown()
-                self.setUp()
+        cases = (('claude', 'medium'), ('codex', 'medium'), ('claude', 'ultra'), ('codex', 'minimal'))
+
+        def run_case(pair):
+            harness, effort = pair
+            case = Local('test_kit_passes_all_five_with_each_harness')
+            case.setUp()
+            try:
                 p = subprocess.run([sys.executable, '-I', os.path.join(KIT, 'kit.py'), '--driver', DRIVER,
                                     '--repo', 'example/site', '--ticket', '7', '--harness', harness,
-                                    '--model', 'synthetic-1', '--tracker', self.tracker, '--wait', '15',
-                                    '--effort', effort], env=self.env, capture_output=True, text=True, timeout=180)
+                                    '--model', 'synthetic-1', '--tracker', case.tracker, '--wait', '15',
+                                    '--effort', effort], env=case.env, capture_output=True, text=True, timeout=180)
+                return harness, effort, p.returncode, p.stdout.splitlines(), p.stderr
+            finally:
+                case.tearDown()
+
+        with ThreadPoolExecutor(max_workers=_worker_count(len(cases))) as pool:
+            results = list(pool.map(run_case, cases))
+        for harness, effort, code, out, err in results:
+            with self.subTest(harness=harness, effort=effort):
                 said = PASS if effort == 'medium' else [PASS[0], PASS[1].replace(
                     'medium reached a process the run started',
                     'refused %s with the refusal text, a word its README does not list for %s' % (effort, harness))
                 ] + PASS[2:]
-                self.assertEqual((p.returncode, p.stdout.splitlines()), (0, said), p.stderr)
+                self.assertEqual((code, out), (0, said), err)
 
     def test_kit_passes_all_five_with_each_listed_row_reading_this_readme(self):
         loader = importlib.machinery.SourceFileLoader('harness_rows', os.path.join(HERE, 'test_harnesses.py'))
@@ -307,14 +340,19 @@ class Local(unittest.TestCase):
             def stage_effort(self):
                 os.symlink(os.path.join(HERE, 'README.md'), os.path.join(os.path.dirname(self.driver_path), 'README.md'))
 
-        for name in LISTED_ROWS:
+        def run_row(name):
+            folder, row = runner.check_row(runner.ROWS, name)
+            names = set(row['env']) | {k for s in row['effort'].values() if isinstance(s, dict) for k in s['env']} \
+                if isinstance(row['effort'], dict) else set(row['env'])
+            with ThisReadme(runner.ROWS, name, row['program'], runner.check_folder(folder, row),
+                            next(iter(row['modes'])), sorted(names)) as machine:
+                return name, machine.kit(), runner.passes(name, row)
+
+        with ThreadPoolExecutor(max_workers=_worker_count(len(LISTED_ROWS))) as pool:
+            results = list(pool.map(run_row, LISTED_ROWS))
+        for name, actual, expected in results:
             with self.subTest(name):
-                folder, row = runner.check_row(runner.ROWS, name)
-                names = set(row['env']) | {k for s in row['effort'].values() if isinstance(s, dict) for k in s['env']} \
-                    if isinstance(row['effort'], dict) else set(row['env'])
-                with ThisReadme(runner.ROWS, name, row['program'], runner.check_folder(folder, row),
-                                next(iter(row['modes'])), sorted(names)) as machine:
-                    self.assertEqual(machine.kit(), runner.passes(name, row))
+                self.assertEqual(actual, expected)
 
     def test_several_runs_at_once_stop_only_their_own(self):
         answers = []
@@ -1115,5 +1153,90 @@ class Local(unittest.TestCase):
         with self.assertRaises(drv.Broken):
             drv.check_row(dict(row, limit='.*'), 'custom')
 
+def _iter_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_tests(item)
+        else:
+            yield item
+
+
+def _run_parallel(heavy=(), verbosity=2):
+    if len(sys.argv) > 1 or os.environ.get('OPENWIZ_TEST_SERIAL') == '1':
+        unittest.main(verbosity=verbosity)
+        return
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules['__main__'])
+    tests = list(_iter_tests(suite))
+    workers = _worker_count(len(tests))
+    if workers <= 1 or len(tests) <= 1:
+        unittest.main(verbosity=verbosity)
+        return
+    rank = {name: i for i, name in enumerate(heavy)}
+    ordered = sorted(
+        tests,
+        key=lambda t: (rank.get(t._testMethodName, len(rank)), f'{type(t).__name__}.{t._testMethodName}'),
+    )
+    script = os.path.abspath(__file__)
+    child_env = dict(os.environ, OPENWIZ_TEST_SERIAL='1')
+    ran_re = re.compile(r'^Ran (\d+) tests? in ', re.M)
+    skip_re = re.compile(r'^OK \(skipped=(\d+)\)', re.M)
+
+    def run_one(test_name):
+        proc = subprocess.run([sys.executable, '-I', script, test_name],
+                              env=child_env, capture_output=True, text=True)
+        out = (proc.stdout or '') + (proc.stderr or '')
+        m = ran_re.search(out)
+        count = int(m.group(1)) if m else 0
+        sm = skip_re.search(out)
+        skipped = int(sm.group(1)) if sm else 0
+        return test_name, proc.returncode, count, skipped, out
+
+    started = time.monotonic()
+    total_ran = 0
+    total_skipped = 0
+    failed = []
+    names = [f'{type(t).__name__}.{t._testMethodName}' for t in ordered]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(run_one, name) for name in names]
+        for fut in as_completed(futs):
+            name, code, count, skipped, out = fut.result()
+            total_ran += count
+            total_skipped += skipped
+            ok = code == 0 and count == 1
+            if not ok:
+                failed.append((name, code, count, out))
+            if verbosity >= 2:
+                status = 'skipped' if (ok and skipped) else ('ok' if ok else 'FAIL')
+                sys.stderr.write(f'{name} ... {status}\n')
+            else:
+                sys.stderr.write(('s' if skipped else '.') if ok else 'F')
+            sys.stderr.flush()
+    if verbosity < 2:
+        sys.stderr.write('\n')
+    for name, code, count, out in failed:
+        sys.stderr.write('=' * 70 + f'\nFAIL: {name} (exit={code}, ran={count})\n' + '-' * 70 + f'\n{out}\n')
+    elapsed = time.monotonic() - started
+    sys.stderr.write('-' * 70 + f'\nRan {total_ran} tests in {elapsed:.3f}s\n\n')
+    if not failed and total_ran == len(names):
+        note = f' (skipped={total_skipped})' if total_skipped else ''
+        sys.stderr.write(f'OK{note}\n')
+        sys.stderr.flush()
+        return
+    sys.stderr.write(f'FAILED (failures={len(failed)}, ran={total_ran}, expected={len(names)})\n')
+    sys.stderr.flush()
+    sys.exit(1)
+
+
 if __name__ == '__main__':
-    unittest.main(verbosity=2)
+    _run_parallel(
+        heavy=(
+            'test_kit_passes_all_five_with_each_listed_row_reading_this_readme',
+            'test_kit_passes_all_five_with_each_harness',
+            'test_without_proc_as_on_macos_the_kit_passes_and_stop_ends_each_grandchild',
+            'test_every_level_each_cli_documents_reaches_it',
+            'test_each_built_in_gets_the_effort_flag_at_start_and_at_wake',
+            'test_usage_limit_waits_and_resumes_once_on_same_model',
+            'test_overload_without_reset_time_backs_off_60_120_then_stops',
+        ),
+        verbosity=2,
+    )
