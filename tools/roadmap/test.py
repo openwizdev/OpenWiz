@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
+import concurrent.futures
+import io
+import itertools
 import json
+import multiprocessing
 import os
 import resource
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -664,6 +669,47 @@ class FailsClosed(Case):
         self.assertTrue(r.err.startswith(f"roadmap: could not write {target}: "), r.err)
         self.assertFalse(target.exists())
         self.assert_root_untouched()
+
+
+class ParallelRunner(unittest.TestCase):
+    def test_parallel_runner_executes_and_fails_closed(self):
+        runner = getattr(sys.modules[__name__], "run_parallel", None)
+        self.assertTrue(callable(runner), "run_parallel must be defined")
+
+        class _SamplePass(unittest.TestCase):
+            def test_one(self):
+                self.assertEqual(1 + 1, 2)
+
+            def test_two(self):
+                self.assertTrue(True)
+
+        class _SampleFail(unittest.TestCase):
+            def test_ok(self):
+                self.assertTrue(True)
+
+            def test_subtest_fail(self):
+                with self.subTest("planted"):
+                    self.fail("planted subtest failure")
+
+        class _SampleError(unittest.TestCase):
+            def test_boom(self):
+                raise RuntimeError("planted error")
+
+        pass_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(_SamplePass),
+                                verbosity=2, workers=2, stream=pass_buf), 0)
+        self.assertIn("Ran 2 tests in ", pass_buf.getvalue())
+        self.assertIn("\nOK\n", pass_buf.getvalue())
+
+        fail_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(_SampleFail),
+                                verbosity=1, workers=2, stream=fail_buf), 1)
+        self.assertIn("planted subtest failure", fail_buf.getvalue())
+
+        err_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(_SampleError),
+                                verbosity=1, workers=2, stream=err_buf), 1)
+        self.assertIn("planted error", err_buf.getvalue())
 
 
 if __name__ == "__main__":
