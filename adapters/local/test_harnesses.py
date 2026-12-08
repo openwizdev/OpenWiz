@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import contextlib, importlib.machinery, importlib.util, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 sys.dont_write_bytecode = True
@@ -881,41 +882,67 @@ def longest_login_env_fits(planted):
             'c' * 122, 'K' * 64, 'p' * 60)) and longer and in_env
 
 
+def row_workers():
+    return min(4, max(1, os.cpu_count() or 1))
+
+
+def run_rows(rows_dir, names, workers=None):
+    if not names:
+        return []
+    count = min(len(names), workers or row_workers())
+    if count <= 1:
+        return [check(rows_dir, name) for name in names]
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        return list(pool.map(lambda name: check(rows_dir, name), names))
+
+
 def check_driver(rows):
-    found = [("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
-              "a harness that is not a string, and a 60-character harness with a missing field",
-              broken_rows_name_their_file(rows)),
-             ("a row's session id and signed_out patterns are read from its first turn's output, never the clone's, "
-              "and the first line that has the session's JSON path decides it", rows_read_first_turn_output(rows)),
-             ("the first-turn session-id check waits for the woken turn to record before stopping it",
-              rows_read_first_turn_output_waits_for_slow_woken_turn(rows)),
-             ("an effort the row can't take is refused before the driver looks for its program, and a row's effort "
-              "ids are lower-case words of up to 20 characters", effort_checked_first_with_its_grammar(rows)),
-             ("a row whose fixed arguments in start, wake, modes or effort look like a credential, joined or as a "
-              "flag and its value, is refused naming only its field", credential_arguments_refused(rows)),
-             ("a precheck that exits non-zero, does not match or runs past its timeout is a D3 refusal that starts "
-              "no turn, runs outside the clone with the row's env, and keeps its output in the run's log only",
-              precheck_refusals_start_nothing(rows)),
-             ("a precheck that cannot open the run's log or its folder is the same D3 refusal, so its run is saved "
-              "as stopped", precheck_that_cannot_run_is_refused(rows)),
-             ("a precheck's output is left out of the first turn's sign-in check, so a first turn that ends at once "
-              "with exit 0 still starts", precheck_output_is_not_the_turns(rows)),
-             ("a precheck that names {effort} is skipped for a start without an effort, and its model and effort "
-              "fill whole arguments and match as literal text", precheck_effort_skipped_and_escaped(rows)),
-             ("a row's stop runs with the run's session while the turns still run, and a failing or hanging stop "
-              "still ends the process tree, saying so in fixed words with its output in the run's log only",
-              failing_stop_still_ends_the_tree(rows)),
-             ("a row's stop gets only its run's own reported session, and is skipped, still ending the tree, when "
-              "there is none or it starts with a dash", stop_uses_only_the_runs_own_session(rows)),
-             ("a precheck's or stop's env reaches only its own process, never the driver's environment",
-              row_commands_keep_the_drivers_environment(rows)),
-             ("a precheck or stop is still ended when the driver's watch on it fails, as when ps fails on macOS",
-              row_command_ended_when_its_watch_fails(rows)),
-             ("the longest valid login_env row's not-signed-in next fits D3's 300 characters, one character more "
-              "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits(rows))]
+    specs = [
+        ("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
+         "a harness that is not a string, and a 60-character harness with a missing field",
+         broken_rows_name_their_file, True),
+        ("a row's session id and signed_out patterns are read from its first turn's output, never the clone's, "
+         "and the first line that has the session's JSON path decides it", rows_read_first_turn_output, True),
+        ("the first-turn session-id check waits for the woken turn to record before stopping it",
+         rows_read_first_turn_output_waits_for_slow_woken_turn, True),
+        ("an effort the row can't take is refused before the driver looks for its program, and a row's effort "
+         "ids are lower-case words of up to 20 characters", effort_checked_first_with_its_grammar, True),
+        ("a row whose fixed arguments in start, wake, modes or effort look like a credential, joined or as a "
+         "flag and its value, is refused naming only its field", credential_arguments_refused, True),
+        ("a precheck that exits non-zero, does not match or runs past its timeout is a D3 refusal that starts "
+         "no turn, runs outside the clone with the row's env, and keeps its output in the run's log only",
+         precheck_refusals_start_nothing, True),
+        ("a precheck that cannot open the run's log or its folder is the same D3 refusal, so its run is saved "
+         "as stopped", precheck_that_cannot_run_is_refused, False),
+        ("a precheck's output is left out of the first turn's sign-in check, so a first turn that ends at once "
+         "with exit 0 still starts", precheck_output_is_not_the_turns, True),
+        ("a precheck that names {effort} is skipped for a start without an effort, and its model and effort "
+         "fill whole arguments and match as literal text", precheck_effort_skipped_and_escaped, True),
+        ("a row's stop runs with the run's session while the turns still run, and a failing or hanging stop "
+         "still ends the process tree, saying so in fixed words with its output in the run's log only",
+         failing_stop_still_ends_the_tree, True),
+        ("a row's stop gets only its run's own reported session, and is skipped, still ending the tree, when "
+         "there is none or it starts with a dash", stop_uses_only_the_runs_own_session, True),
+        ("a precheck's or stop's env reaches only its own process, never the driver's environment",
+         row_commands_keep_the_drivers_environment, False),
+        ("a precheck or stop is still ended when the driver's watch on it fails, as when ps fails on macOS",
+         row_command_ended_when_its_watch_fails, False),
+        ("the longest valid login_env row's not-signed-in next fits D3's 300 characters, one character more "
+         "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits, True),
+    ]
     if os.path.isdir('/proc/self'):
-        found.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
-                      supervisor_keeps_the_drivers_environment(rows)))
+        specs.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
+                      supervisor_keeps_the_drivers_environment, True))
+    results = {}
+    parallel = [(i, fn) for i, (_, fn, can_parallel) in enumerate(specs) if can_parallel]
+    with ThreadPoolExecutor(max_workers=min(len(parallel), row_workers())) as pool:
+        futures = {i: pool.submit(fn, rows) for i, fn in parallel}
+        for i, fut in futures.items():
+            results[i] = fut.result()
+    for i, (_, fn, can_parallel) in enumerate(specs):
+        if not can_parallel:
+            results[i] = fn(rows)
+    found = [(what, results[i]) for i, (what, _, _) in enumerate(specs)]
     with ThrowawayMachine(rows, 'example', 'example-cli', os.path.join(rows, 'example', 'fake'), 'auto') as env:
         lists = lambda out: out['next'].startswith('use one of: claude, codex, ') and 'example-none' in out['next']
         found.append(('an unknown harness is a D3 error that lists the built-ins and the row folders, and starts '
@@ -943,7 +970,7 @@ def folders(rows):
 
 def main(argv):
     if argv[:1] == ['--rows'] and len(argv) == 2:
-        lines = [check(os.path.abspath(argv[1]), name) for name in folders(argv[1])]
+        lines = run_rows(os.path.abspath(argv[1]), folders(argv[1]))
         print('\n'.join(lines))
         return 1 if any(x.startswith('fail ') for x in lines) else 0
     if argv:
@@ -953,8 +980,14 @@ def main(argv):
     if folders(planted) != sorted(PLANTED):
         print('unexpected: fixtures/rows holds other rows than the planted ones')
         ok = False
-    for name in sorted(PLANTED):
-        got = check(planted, name)
+    planted_names = sorted(PLANTED)
+    rows = folders(ROWS)
+    tasks = [(planted, name) for name in planted_names] + [(ROWS, name) for name in rows]
+    with ThreadPoolExecutor(max_workers=min(len(tasks), row_workers())) as pool:
+        outcomes = list(pool.map(lambda item: check(*item), tasks))
+    planted_lines = outcomes[:len(planted_names)]
+    row_lines = outcomes[len(planted_names):]
+    for name, got in zip(planted_names, planted_lines):
         print(got)
         if got != PLANTED[name]:
             print('unexpected: planted row %s should give: %s' % (name, PLANTED[name]))
@@ -962,10 +995,8 @@ def main(argv):
     for line in check_driver(planted):
         print(line)
         ok = ok and line.startswith('pass ')
-    rows = folders(ROWS)
     print('rows in adapters/local/harnesses: %s' % (', '.join(rows) or 'none yet'))
-    for name in rows:
-        line = check(ROWS, name)
+    for line in row_lines:
         print(line)
         ok = ok and line.startswith('pass ')
     return 0 if ok else 1

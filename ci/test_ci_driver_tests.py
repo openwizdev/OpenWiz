@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +96,35 @@ class DriverTests(unittest.TestCase):
                 '== adapters/local/test_driver.py',
                 '== adapters/local/test_harnesses.py',
             ])
+
+    def test_fake_http_servers_pass_short_poll_interval(self):
+        bare = re.compile(r'threading\.Thread\([^)]*target=[^,\)]*serve_forever[^)]*\)')
+        targets = [
+            ROOT / 'kernel/driver-kit/kit.py',
+            *sorted(ROOT.glob('adapters/*/fixtures/fake_*.py')),
+        ]
+        self.assertGreaterEqual(len(targets), 5)
+        for path in targets:
+            text = path.read_text(encoding='utf-8')
+            for match in bare.finditer(text):
+                self.assertIn('poll_interval', match.group(0), f'{path} omits poll_interval: {match.group(0)}')
+
+    def test_local_harnesses_parallel_rows_preserves_order_and_fails_closed(self):
+        harnesses_runner = ROOT / 'adapters/local/test_harnesses.py'
+        fixtures_rows = ROOT / 'adapters/local/fixtures/rows'
+        with tempfile.TemporaryDirectory(prefix='openwiz-harnesses-rows-') as temporary:
+            rows = Path(temporary)
+            shutil.copytree(fixtures_rows / 'row-missing', rows / 'zzz-missing')
+            shutil.copytree(fixtures_rows / 'claude', rows / 'aaa-claude')
+            result = subprocess.run(
+                [sys.executable, '-I', str(harnesses_runner), '--rows', str(rows)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 1)
+            lines = result.stdout.splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertTrue(lines[0].startswith('fail aaa-claude:'), lines)
+            self.assertTrue(lines[1].startswith('fail zzz-missing:'), lines)
 
 
 if __name__ == '__main__':
