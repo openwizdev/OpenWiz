@@ -1,0 +1,20 @@
+$ cargo test -p openwiz-tests --test cli-agent cw3_   (red, before the change; exit 101)
+test context_triggers::cw3_window_edges_sub_folders_and_codex_paths ... FAILED
+test context_triggers::cw3_unparseable_and_unreadable_logs_give_unknown_never_zero ... FAILED
+test context_triggers::cw3_golden_homes_match_the_golden_reports_trigger_counts ... FAILED
+test context_triggers::cw3_planted_marker_appears_nowhere_openwiz_prints_or_writes ... FAILED
+thread 'context_triggers::cw3_window_edges_sub_folders_and_codex_paths' (13719) panicked at tests/cli-agent/context_triggers.rs:233:5:
+assertion `left == right` failed
+  left: [("claude-code", "alpha", Object {"reason": String("not-read"), "state": String("unknown")}), ("claude-code", "beta", Object {"reason": String("not-read"), "state": String("unknown")}), ("codex", "alpha", Object {"reason": String("not-read"), "state": String("unknown")}), ("codex", "gamma-named", Object {"reason": String("not-read"), "state": String("unknown")})]
+ right: [("claude-code", "alpha", Object {"state": String("count"), "value": Number(1)}), ("claude-code", "beta", Object {"state": String("count"), "value": Number(1)}), ("codex", "alpha", Object {"state": String("count"), "value": Number(1)}), ("codex", "gamma-named", Object {"state": String("count"), "value": Number(1)})]
+thread 'context_triggers::cw3_unparseable_and_unreadable_logs_give_unknown_never_zero' (13718) panicked at tests/cli-agent/context_triggers.rs:250:5:
+assertion `left == right` failed
+  left: [("claude-code", "notes-helper", Object {"reason": String("not-read"), "state": String("unknown")})]
+ right: [("claude-code", "notes-helper", Object {"reason": String("unparseable-log"), "state": String("unknown")})]
+thread 'context_triggers::cw3_golden_homes_match_the_golden_reports_trigger_counts' (13716) panicked at tests/cli-agent/context_triggers.rs:76:9:
+assertion `left == right` failed: full
+  left: [("claude-code", "pdf-tools", Object {"reason": String("not-read"), "state": String("unknown")}), ("claude-code", "quiet-helper", Object {"reason": String("not-read"), "state": String("unknown")}), ("claude-code", "release-notes", Object {"reason": String("not-read"), "state": String("unknown")}), ("claude-code", "rust-review", Object {"reason": String("not-read"), "state": String("unknown
+ right: [("claude-code", "pdf-tools", Object {"state": String("count"), "value": Number(1)}), ("claude-code", "quiet-helper", Object {"state": String("count"), "value": Number(0)}), ("claude-code", "release-notes", Object {"state": String("count"), "value": Number(0)}), ("claude-code", "rust-review", Object {"state": String("count"), "value": Number(0)}), ("claude-code", "deploy-staging", Object {
+thread 'context_triggers::cw3_planted_marker_appears_nowhere_openwiz_prints_or_writes' (13717) panicked at tests/cli-agent/context_triggers.rs:344:5:
+assertion failed: triggers(&report).contains(&("claude-code".into(), "pdf-tools".into(),
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 179 filtered out; finished in 0.50s
