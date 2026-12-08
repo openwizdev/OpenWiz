@@ -71,15 +71,31 @@ if os.environ.get("TREE_KIND") and "ls-tree" in args:
     result = subprocess.run([REAL_GIT]+args, capture_output=True)
     sys.stdout.buffer.write(result.stdout.replace(b" blob ", b" tree ", 1))
     sys.exit(result.returncode)
+def batch_plant(suffix, fake):
+    out = bytearray()
+    for spec in sys.stdin.buffer.read().splitlines():
+        if spec.endswith(suffix):
+            out += b"0"*40 + b" blob " + str(len(fake)).encode() + b"\n" + fake + b"\n"
+        else:
+            res = subprocess.run([REAL_GIT]+args, input=spec+b"\n", capture_output=True)
+            if res.returncode:
+                sys.exit(res.returncode)
+            out += res.stdout
+    sys.stdout.buffer.write(out)
+    sys.exit(0)
 if "/export.git" in " ".join(args):
     if os.environ.get("CLONE_HEAD") and args[-2:] == ["rev-parse", "HEAD"]:
         print(os.environ["CLONE_HEAD"])
         sys.exit(0)
+    if os.environ.get("CLONE_FILE") and "cat-file" in args and "--batch" in args:
+        batch_plant(b":README.md", b"Synthetic changed disposable clone bytes\n")
     if os.environ.get("CLONE_FILE") and "show" in args and any(":README.md" in a for a in args):
         print("Synthetic changed disposable clone bytes")
         sys.exit(0)
 if "/remote.git" in " ".join(args):
     plant = os.environ.get("READBACK_PLANT")
+    if plant == "hash" and "cat-file" in args and "--batch" in args:
+        batch_plant(b":CHANGELOG.md", b"Synthetic changed remote bytes\n")
     if plant == "hash" and "show" in args and any(":CHANGELOG.md" in a for a in args):
         print("Synthetic changed remote bytes")
         sys.exit(0)
