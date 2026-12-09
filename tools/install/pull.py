@@ -366,15 +366,14 @@ def main():
         print(json.dumps(value, separators=(',', ':')))
         return 0
     except CandidateIntegrityRefused as error:
-        print(error, file=sys.stderr)
-        return 1
+        refusal = str(error)
     except Refused as error:
-        print(f'package pull: refused: {error}; last-good build retained', file=sys.stderr)
-        return 1
+        refusal = f'package pull: refused: {error}; last-good build retained'
     except (OSError, ValueError, TypeError, KeyError):
-        print('package pull: refused; last-good build retained', file=sys.stderr)
-        print(INSTALL_HELP, file=sys.stderr)
-        return 1
+        refusal = 'package pull: refused; last-good build retained'
+    print(refusal, file=sys.stderr)
+    print(INSTALL_HELP, file=sys.stderr)
+    return 1
 
 
 if __name__ == '__main__':
