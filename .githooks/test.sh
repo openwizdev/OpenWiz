@@ -9,6 +9,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig"
+unset WIZ_BUILT_BY
 git config --global user.name synthetic
 git config --global user.email synthetic@users.noreply.github.com
 
@@ -30,6 +31,10 @@ git -C "$remote" fetch -q "$work" 'HEAD:refs/heads/topic' 'HEAD:refs/heads/keep'
 mkdir -p "$tmp/.githooks" "$tmp/tools/privacy-check"
 cp "${PRE_PUSH_HOOK:-$root/.githooks/pre-push}" "$tmp/.githooks/pre-push"
 chmod +x "$tmp/.githooks/pre-push"
+if [ -e "${COMMIT_MSG_HOOK:-$root/.githooks/commit-msg}" ]; then
+  cp "${COMMIT_MSG_HOOK:-$root/.githooks/commit-msg}" "$tmp/.githooks/commit-msg"
+  chmod +x "$tmp/.githooks/commit-msg"
+fi
 cp "$root"/tools/privacy-check/*.py "$tmp/tools/privacy-check/"
 sed -e "s/^PUBLIC_ROOT = .*/PUBLIC_ROOT = '$public_root'/" \
     -e "s/^PUBLIC_ANCHOR = .*/PUBLIC_ANCHOR = '$base'/" \
@@ -105,3 +110,163 @@ GIT_AUTHOR_EMAIL='41898282+synthetic-bot[bot]@users.noreply.github.com' \
 git -C "$work" push fixture HEAD:refs/heads/keep ||
   fail 'bot author with GitHub web-flow committer must pass'
 echo 'ok: commit email checks enforce noreply, bot and web-flow committer rules'
+
+bot_name='openwiz[bot]'
+bot_email='356443998+openwiz[bot]@users.noreply.github.com'
+bot_commit() {
+  repo_dir="$1"
+  shift
+  GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+    GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+    git -C "$repo_dir" commit "$@"
+}
+
+git -C "$work" reset --hard -q "$clean"
+if bot_commit "$work" --allow-empty -m '#5682: trailerless bot commit' > "$tmp/refusal" 2>&1; then
+  fail 'openwiz[bot] non-merge commit without Built-by trailer must stop the commit'
+fi
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused trailerless openwiz[bot] commit still moved HEAD'
+
+if bot_commit "$work" --allow-empty \
+    -m '#5682: Built-by: claude-opus-5-5 in subject only' \
+    -m 'Body paragraph without trailer block.' > "$tmp/refusal" 2>&1; then
+  fail 'openwiz[bot] commit with Built-by only outside trailer block must stop the commit'
+fi
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused body-only Built-by commit still moved HEAD'
+
+if WIZ_BUILT_BY='gemini-4-neon' bot_commit "$work" --allow-empty \
+    -m '#5682: unrecognized trailer' \
+    -m 'Built-by: unknown-bot' > "$tmp/refusal" 2>&1; then
+  fail 'openwiz[bot] commit with unrecognized Built-by family must stop the commit'
+fi
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused unrecognized Built-by commit still moved HEAD'
+
+if WIZ_BUILT_BY='unknown-bot' bot_commit "$work" --allow-empty \
+    -m '#5682: unrecognized env model' > "$tmp/refusal" 2>&1; then
+  fail 'unrecognized WIZ_BUILT_BY must not satisfy commit-msg'
+fi
+if git -C "$work" config --local --get openwiz.builtBy >/dev/null 2>&1; then
+  fail 'unrecognized WIZ_BUILT_BY must not be persisted to openwiz.builtBy'
+fi
+
+bad_multiline="$(printf 'gemini-4-neon\nCo-Authored-By: Bad <bad@users.noreply.github.com>')"
+if WIZ_BUILT_BY="$bad_multiline" bot_commit "$work" --allow-empty \
+    -m '#5682: multiline env model' > "$tmp/refusal" 2>&1; then
+  fail 'multiline WIZ_BUILT_BY must be refused'
+fi
+if git -C "$work" config --local --get openwiz.builtBy >/dev/null 2>&1; then
+  fail 'multiline WIZ_BUILT_BY must not be persisted to openwiz.builtBy'
+fi
+
+WIZ_BUILT_BY='gemini-4-neon' bot_commit "$work" --allow-empty -q -m '#5682: first shell commit' ||
+  fail 'openwiz[bot] commit with valid WIZ_BUILT_BY must pass'
+git -C "$work" log -1 --format=%B | grep -qx 'Built-by: gemini-4-neon' ||
+  fail 'commit-msg did not stamp Built-by from WIZ_BUILT_BY'
+[ "$(git -C "$work" config --local --get openwiz.builtBy)" = 'gemini-4-neon' ] ||
+  fail 'commit-msg did not persist WIZ_BUILT_BY into local openwiz.builtBy'
+
+env -u WIZ_BUILT_BY GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$work" commit --allow-empty -q -m '#5682: fresh shell commit' ||
+  fail 'fresh shell openwiz[bot] commit must reuse persisted openwiz.builtBy'
+git -C "$work" log -1 --format=%B | grep -qx 'Built-by: gemini-4-neon' ||
+  fail 'fresh shell commit did not stamp Built-by from persisted openwiz.builtBy'
+
+git -C "$work" config --local --unset openwiz.builtBy
+bot_commit "$work" --allow-empty -q -m '#5682: explicit fixed-by' -m 'Fixed-by: OpenAI Codex sol-medium' ||
+  fail 'openwiz[bot] commit with explicit Fixed-by trailer must pass'
+if git -C "$work" log -1 --format=%B | grep -qi '^Built-by:'; then
+  fail 'explicit Fixed-by trailer must not also stamp Built-by'
+fi
+
+global_work="$tmp/global-work"
+git init -q -b main "$global_work"
+git -C "$global_work" config core.hooksPath "$tmp/.githooks"
+git config --global openwiz.builtBy 'claude-opus-5-5'
+cat > "$tmp/commented-msg" <<'MSG'
+#5682: subject starting with ticket hash
+
+# Please enter the commit message for your changes.
+# On branch main
+MSG
+env -u WIZ_BUILT_BY GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$global_work" commit --allow-empty -q -F "$tmp/commented-msg" ||
+  fail 'fresh repo must reuse global openwiz.builtBy and preserve ticket-hash subject'
+git -C "$global_work" log -1 --format=%B | grep -qx '#5682: subject starting with ticket hash' ||
+  fail 'ticket-hash subject was altered'
+git -C "$global_work" log -1 --format=%B | grep -qx 'Built-by: claude-opus-5-5' ||
+  fail 'global openwiz.builtBy was not stamped into trailer block'
+git config --global --unset openwiz.builtBy
+
+git -C "$work" reset --hard -q "$clean"
+git -C "$work" checkout -q -b bot-merge-side
+bot_commit "$work" --allow-empty -q -m '#5682: side commit' -m 'Built-by: gemini-4-neon'
+git -C "$work" checkout -q main
+git -C "$work" commit --allow-empty -q -m 'Human commit without Built-by trailer' ||
+  fail 'non-bot commit without Built-by must pass'
+if git -C "$work" log -1 --format=%B | grep -qi '^Built-by:'; then
+  fail 'non-bot commit must not be stamped with Built-by'
+fi
+GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$work" merge --no-ff --no-edit -q bot-merge-side ||
+  fail 'openwiz[bot] merge commit without Built-by must pass'
+bot_merge_head="$(git -C "$work" rev-parse HEAD)"
+
+private_bot="$tmp/private-bot"
+git init -q -b main "$private_bot"
+git -C "$private_bot" config core.hooksPath "$tmp/.githooks"
+git -C "$private_bot" remote add origin 'https://github.com/jparker2006/ClosedWiz.git'
+bot_commit "$private_bot" --allow-empty -q -m 'Private repo bot commit without trailer' ||
+  fail 'commit-msg must skip private ClosedWiz origin'
+
+spoof_bot="$tmp/spoof-bot"
+git init -q -b main "$spoof_bot"
+git -C "$spoof_bot" config core.hooksPath "$tmp/.githooks"
+git -C "$spoof_bot" remote add origin 'https://synthetic.invalid/user@github.com/jparker2006/ClosedWiz.git'
+if bot_commit "$spoof_bot" --allow-empty -m 'Spoofed origin bot commit' > "$tmp/refusal" 2>&1; then
+  fail 'spoofed ClosedWiz origin must not bypass commit-msg'
+fi
+echo 'ok: commit-msg persists openwiz.builtBy across fresh shells and enforces openwiz[bot] trailers'
+
+git -C "$work" push fixture "$bot_merge_head:refs/heads/keep" ||
+  fail 'pre-push must accept openwiz[bot] merge commit over valid parents'
+
+git -C "$work" reset --hard -q "$bot_merge_head"
+bot_commit "$work" --no-verify --allow-empty -q -m '#5682: bypassed trailerless bot commit'
+bad_bot="$(git -C "$work" rev-parse HEAD)"
+if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must refuse outgoing openwiz[bot] non-merge commit without Built-by trailer'
+fi
+[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$bot_merge_head" ] ||
+  fail 'refused trailerless openwiz[bot] push still updated keep'
+
+bot_commit "$work" --allow-empty -q -m '#5682: valid head over bad ancestor' -m 'Built-by: gemini-4-neon'
+if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must refuse earlier unpushed trailerless openwiz[bot] commit under valid head'
+fi
+if git -C "$work" push fixture HEAD:refs/heads/new-bot-branch > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must refuse new branch carrying trailerless openwiz[bot] commit'
+fi
+[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$bot_merge_head" ] ||
+  fail 'refused ancestor openwiz[bot] push still updated keep'
+
+git -C "$work" reset --hard -q "$bot_merge_head"
+bot_commit "$work" --no-verify --allow-empty -q -m '#5682: bad family' -m 'Built-by: unknown-bot'
+if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must refuse openwiz[bot] commit with unrecognized Built-by family'
+fi
+
+git -C "$work" reset --hard -q "$bot_merge_head"
+bot_commit "$work" --allow-empty -q -m '#5682: valid built-by push' -m 'Built-by: gemini-4-neon'
+bot_commit "$work" --allow-empty -q -m '#5682: valid fixed-by push' -m 'Fixed-by: OpenAI Codex sol-medium'
+good_bot="$(git -C "$work" rev-parse HEAD)"
+git -C "$work" push fixture HEAD:refs/heads/keep ||
+  fail 'pre-push must accept openwiz[bot] commits with valid Built-by and Fixed-by trailers'
+[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$good_bot" ] ||
+  fail 'valid openwiz[bot] push did not update keep'
+echo 'ok: pre-push enforces Built-by/Fixed-by model-family trailers on outgoing openwiz[bot] non-merge commits'
