@@ -30,6 +30,10 @@ git -C "$remote" fetch -q "$work" 'HEAD:refs/heads/topic' 'HEAD:refs/heads/keep'
 mkdir -p "$tmp/.githooks" "$tmp/tools/privacy-check"
 cp "${PRE_PUSH_HOOK:-$root/.githooks/pre-push}" "$tmp/.githooks/pre-push"
 chmod +x "$tmp/.githooks/pre-push"
+if [ -e "${COMMIT_MSG_HOOK:-$root/.githooks/commit-msg}" ]; then
+  cp "${COMMIT_MSG_HOOK:-$root/.githooks/commit-msg}" "$tmp/.githooks/commit-msg"
+  chmod +x "$tmp/.githooks/commit-msg"
+fi
 cp "$root"/tools/privacy-check/*.py "$tmp/tools/privacy-check/"
 sed -e "s/^PUBLIC_ROOT = .*/PUBLIC_ROOT = '$public_root'/" \
     -e "s/^PUBLIC_ANCHOR = .*/PUBLIC_ANCHOR = '$base'/" \
@@ -105,3 +109,71 @@ GIT_AUTHOR_EMAIL='41898282+synthetic-bot[bot]@users.noreply.github.com' \
 git -C "$work" push fixture HEAD:refs/heads/keep ||
   fail 'bot author with GitHub web-flow committer must pass'
 echo 'ok: commit email checks enforce noreply, bot and web-flow committer rules'
+
+git -C "$work" reset --hard -q "$clean"
+vendor_email='noreply''@''vendor.invalid'
+if git -C "$work" commit --allow-empty -m '#5669: synthetic change' \
+    -m "Co-Authored-By: Synthetic Model <$vendor_email>" > "$tmp/refusal" 2>&1; then
+  fail 'a vendor Co-Authored-By email must stop the commit'
+fi
+grep -q '^T3 ' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected T3 refusal on vendor Co-Authored-By email'; }
+! grep -Fq "$vendor_email" "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'commit-msg refusal leaked vendor email'; }
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused vendor Co-Authored-By commit still moved HEAD'
+
+if git -C "$work" commit --allow-empty -m "Synthetic note with $literal" > "$tmp/refusal" 2>&1; then
+  fail 'a private literal in commit message must stop the commit'
+fi
+grep -q '^T3 ' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected T3 refusal on private literal in commit message'; }
+! grep -Fq "$literal" "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'commit-msg refusal leaked private literal'; }
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused private-literal commit still moved HEAD'
+
+if OPENWIZ_PRIVACY_LITERALS="$tmp/missing" git -C "$work" commit --allow-empty -m 'Clean subject with missing literals' > "$tmp/refusal" 2>&1; then
+  fail 'an unreadable OPENWIZ_PRIVACY_LITERALS file must fail commit-msg closed'
+fi
+[ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
+  fail 'refused missing-literals commit still moved HEAD'
+
+cat > "$tmp/clean-msg" <<'MSG'
+#5669: clean synthetic subject
+
+Built-by: synthetic-model
+Co-Authored-By: Synthetic <synthetic@users.noreply.github.com>
+
+# Please enter the commit message for your changes.
+# On branch main
+MSG
+git -C "$work" commit --allow-empty -q -F "$tmp/clean-msg" ||
+  fail 'a clean commit message with Built-by and noreply trailer must pass'
+[ "$(git -C "$work" rev-parse HEAD)" != "$clean" ] ||
+  fail 'clean commit did not advance HEAD'
+
+private_work="$tmp/private-work"
+git init -q -b main "$private_work"
+git -C "$private_work" config core.hooksPath "$tmp/.githooks"
+git -C "$private_work" remote add origin 'https://github.com/jparker2006/ClosedWiz.git'
+git -C "$private_work" commit --allow-empty -q -m "Private repo commit with $literal and $vendor_email" ||
+  fail 'commit-msg must skip private ClosedWiz origin'
+
+spoof_work="$tmp/spoof-work"
+git init -q -b main "$spoof_work"
+git -C "$spoof_work" config core.hooksPath "$tmp/.githooks"
+git -C "$spoof_work" remote add origin 'https://synthetic.invalid/user@github.com/jparker2006/ClosedWiz.git'
+if git -C "$spoof_work" commit --allow-empty -m "Spoofed origin <$vendor_email>" > "$tmp/refusal" 2>&1; then
+  fail 'a spoofed origin URL must not bypass commit-msg'
+fi
+grep -q '^T3 ' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected T3 refusal on spoofed origin'; }
+echo 'ok: commit-msg blocks vendor Co-Authored-By emails and private literals while preserving ClosedWiz bypass'
+
+python3 -I - "$root/.claude/settings.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+if not path.is_file():
+    sys.exit('missing .claude/settings.json')
+data = json.loads(path.read_text(encoding='utf-8'))
+attr = data.get('attribution')
+if not isinstance(attr, dict) or attr.get('commit') != '' or attr.get('pr') != '':
+    sys.exit(f'unexpected attribution config: {attr!r}')
+PY
+echo 'ok: .claude/settings.json disables automatic commit and PR attribution'
