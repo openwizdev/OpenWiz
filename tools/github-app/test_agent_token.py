@@ -159,10 +159,36 @@ def standard_environ(values, watched):
     return os._Environ(data, str.encode, bytes.decode, str.encode, decode_value), read
 
 
-def load_helper():
+_CACHED_3072_PAIR = None
+CACHED_KEY_SHIM = (
+    "import base64, os, runpy, sys\n"
+    "pair = (base64.b64decode(os.environ.pop('OPENWIZ_TEST_CACHED_RSA_PRIV')), "
+    "os.environ.pop('OPENWIZ_TEST_CACHED_RSA_PUB'))\n"
+    "script, sys.argv = sys.argv[1], sys.argv[1:]\n"
+    "ns = runpy.run_path(script, run_name='__openwiz_agent_token_test__')\n"
+    "ns['main'].__globals__['one_time_key'] = lambda: pair\n"
+    "sys.exit(ns['main'](sys.argv[1:]))\n"
+)
+
+
+def cached_3072_key():
+    global _CACHED_3072_PAIR
+    if _CACHED_3072_PAIR is None:
+        private = SUPPORT.rsa_pem(3072)
+        public = subprocess.run(
+            ["/usr/bin/openssl", "pkey", "-pubout"],
+            input=private, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+        ).stdout.decode("ascii")
+        _CACHED_3072_PAIR = (private, public)
+    return _CACHED_3072_PAIR
+
+
+def load_helper(cached_key=True):
     spec = importlib.util.spec_from_file_location("agent_token", HELPER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if cached_key:
+        module.one_time_key = cached_3072_key
     return module
 
 
@@ -170,6 +196,8 @@ CONTRACT, SCHEMA = SERVICE_TESTS.CONTRACT, SERVICE_TESTS.SCHEMA
 
 
 class Helper(unittest.TestCase):
+    use_cached_key = True
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="agent-token-"))
         self.addCleanup(shutil.rmtree, self.root, True)
@@ -203,8 +231,14 @@ class Helper(unittest.TestCase):
         full.update(env)
         for key in [k for k, v in full.items() if v is None]:
             del full[key]
-        return subprocess.run([sys.executable, "-I", str(HELPER), *args], input=stdin,
-                              capture_output=True, text=True, env=full, timeout=30)
+        if self.use_cached_key:
+            private, public = cached_3072_key()
+            full["OPENWIZ_TEST_CACHED_RSA_PRIV"] = base64.b64encode(private).decode("ascii")
+            full["OPENWIZ_TEST_CACHED_RSA_PUB"] = public
+            cmd = [sys.executable, "-I", "-c", CACHED_KEY_SHIM, str(HELPER), *args]
+        else:
+            cmd = [sys.executable, "-I", str(HELPER), *args]
+        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=full, timeout=30)
 
     def start(self, *extra, **env):
         return self.helper("start", "--requester", "builder-1", "--repository", REPO, *extra, **env)
@@ -391,6 +425,8 @@ print(json.dumps([code, len(lines) > 30, len(keys), pipes, outside, leaks]))
 
 
 class Sealed(Helper):
+    use_cached_key = False
+
     def service(self):
         fixture = SERVICE_TESTS.ServiceFixture()
         fixture.setUp()
@@ -444,7 +480,7 @@ class Sealed(Helper):
 
     def test_a_helper_that_cannot_make_its_key_asks_nothing(self):
         # comment-ok: catches: a request sent with no key, or a traceback in place of the one fallback note.
-        helper = load_helper()
+        helper = load_helper(cached_key=False)
         helper.OPENSSL = str(self.root / "absent")
         wanted = {"requester": "builder-1", "repositories": [REPO], "permissions": WRITE}
         argv = [str(self.bin / "room-cli"), "mac"]
@@ -2684,24 +2720,61 @@ class ActionsRoute(unittest.TestCase):
             self.assertNotIn(TOKEN.encode(), raw)
 
 
+class KeygenReuse(unittest.TestCase):
+    def test_actions_failure_cases_skip_live_genpkey_while_sealed_runs_real_genpkey(self):
+        real_run = subprocess.run
+        genpkey_calls = []
+
+        def spy(args, *a, **kw):
+            if isinstance(args, (list, tuple)) and "genpkey" in args:
+                genpkey_calls.append(args)
+            return real_run(args, *a, **kw)
+
+        case = ActionsRoute("test_actions_failures_fall_back_with_right_reason")
+        case.setUp()
+        try:
+            with mock.patch.object(case.helper.subprocess, "run", side_effect=spy):
+                case.test_actions_failures_fall_back_with_right_reason()
+        finally:
+            case.doCleanups()
+        self.assertEqual(genpkey_calls, [])
+        self.assertTrue(getattr(Helper, "use_cached_key", False))
+        self.assertFalse(getattr(Sealed, "use_cached_key", True))
+
+        sub = MintedToken("test_the_request_names_repositories_and_permissions_only")
+        sub.setUp()
+        try:
+            sub.answers(answer())
+            done = sub.start()
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(sub.one_call()["stdin"])["answer_key"], cached_3072_key()[1])
+        finally:
+            sub.doCleanups()
+
+        sealed = Sealed("test_the_private_key_is_only_ever_in_memory_and_a_pipe")
+        sealed.setUp()
+        try:
+            sealed.test_the_private_key_is_only_ever_in_memory_and_a_pipe()
+        finally:
+            sealed.doCleanups()
+
+
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
+    cached_3072_key()
     SUPPORT.self_signed_tls("github.com")
     SUPPORT.run_main(
         sys.modules[__name__],
         heavy=(
+            "test_the_opened_token_is_githubs_on_both_routes_and_only_there",
+            "test_r13_a_reply_that_crosses_the_refresh_boundary_in_flight_is_refused",
+            "test_a_refused_emergency_delete_reports_kept_only_when_a_copy_is_findable",
+            "test_a_mint_that_loses_its_folder_keeps_its_token_for_a_later_revoke",
+            "test_r8_a_mint_in_flight_stores_or_revokes_its_answer",
+            "test_r2_a_refresh_revokes_the_token_it_replaces_unless_a_run_still_holds_it",
+            "test_actions_never_exposes_plaintext_token",
             "test_each_fixture_fallback_reason",
-            "test_actions_failures_fall_back_with_right_reason",
             "test_a_fallback_whose_revoke_fails_keeps_the_token_file",
             "test_a_failed_revoke_keeps_the_token_and_says_so_in_one_line",
-            "test_a_kept_expiring_token_is_never_handed_out_again",
-            "test_r1_an_unreadable_or_corrupt_cache_file_is_never_deleted_or_replaced",
-            "test_a_fallback_revokes_a_live_token_before_deleting_it",
-            "test_a_read_that_fails_never_leaves_a_retired_name_active",
-            "test_r2_a_refresh_revokes_the_token_it_replaces_unless_a_run_still_holds_it",
-            "test_r4_a_failed_revoke_after_the_folder_went_leaves_a_retry_copy",
-            "test_r8_a_mint_in_flight_stores_or_revokes_its_answer",
-            "test_a_refused_emergency_delete_reports_kept_only_when_a_copy_is_findable",
-            "test_r13_a_reply_that_crosses_the_refresh_boundary_in_flight_is_refused",
         ),
     )
