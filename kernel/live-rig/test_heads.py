@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import collections.abc
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import importlib.machinery
 import importlib.util
@@ -131,6 +131,16 @@ class Heads(unittest.TestCase):
         copy(os.path.join(FIX, 'listings.json'), os.path.join(cls._template_checkout, 'kernel', 'live-rig', 'listings.json'))
         copy(os.path.join(FIX, 'fleet.md'), os.path.join(cls._template_checkout, 'docs', 'agents', 'fleet.md'))
         shutil.copytree(os.path.join(FIX, 'hosts'), os.path.join(cls._template_checkout, 'kernel', 'live-rig', 'vps', 'hosts'))
+        kit_copy = os.path.join(cls._template_checkout, 'kernel', 'driver-kit', 'kit.py')
+        kit_src = read(kit_copy)
+        assert 'self.poll = 0.05 if tracker else 10' in kit_src
+        with open(kit_copy, 'w') as f:
+            f.write(kit_src.replace('self.poll = 0.05 if tracker else 10', 'self.poll = 0.05', 1))
+        four = os.path.join(cls._template_checkout, 'kernel', 'live-rig', 'vps', 'hosts', 'fixture-four.json')
+        cfg = json.loads(read(four))
+        cfg['wait'] = 2
+        with open(four, 'w') as f:
+            json.dump(cfg, f)
         git(cls._template_checkout, 'init', '-q', '-b', 'main')
         git(cls._template_checkout, 'add', '-A')
         git(cls._template_checkout, 'commit', '-q', '-m', 'fixture checkout')
@@ -574,80 +584,90 @@ class ParallelRunner(unittest.TestCase):
         discover = globals().get('discover_tests')
         self.assertIsNotNone(discover)
         planned = discover()
-        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
         expected = []
-
         def walk(item):
             if isinstance(item, unittest.TestSuite):
                 for sub in item:
                     walk(sub)
             else:
                 expected.append(item.id().removeprefix(f'{item.__module__}.'))
-
-        walk(suite)
-        self.assertEqual(len(planned), len(set(planned)))
-        self.assertEqual(set(planned), set(expected))
+        walk(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+        self.assertEqual((len(planned), set(planned)), (len(set(planned)), set(expected)))
+        ok_err = 'Ran 1 test in 0.001s\n\nOK\n'
         seen = []
-
         def ok_runner(name):
             seen.append(name)
-            return subprocess.CompletedProcess([name], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
-
-        self.assertEqual(run_parallel(names=['a', 'b', 'c'], runner=ok_runner, workers=2,
-                                      out=io.StringIO(), err=io.StringIO()), 0)
+            return subprocess.CompletedProcess([name], 0, '', ok_err)
+        self.assertEqual(run_parallel(['a', 'b', 'c'], ok_runner, 2, io.StringIO(), io.StringIO()), 0)
         self.assertEqual(set(seen), {'a', 'b', 'c'})
-
-        def fail_runner(name):
-            code = 1 if name == 'b' else 0
-            stderr = 'Ran 1 test in 0.001s\n\nFAILED\n' if code else 'Ran 1 test in 0.001s\n\nOK\n'
-            return subprocess.CompletedProcess([name], code, '', stderr)
-
-        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=fail_runner, workers=2,
-                                         out=io.StringIO(), err=io.StringIO()), 0)
-
-        def abort_runner(name):
-            if name == 'b':
-                raise subprocess.TimeoutExpired([name], 1)
-            return subprocess.CompletedProcess([name], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
-
-        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=abort_runner, workers=2,
-                                         out=io.StringIO(), err=io.StringIO()), 0)
-
-        def silent_drop_runner(name):
-            stderr = '' if name == 'b' else 'Ran 1 test in 0.001s\n\nOK\n'
-            return subprocess.CompletedProcess([name], 0, '', stderr)
-
-        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=silent_drop_runner, workers=2,
-                                         out=io.StringIO(), err=io.StringIO()), 0)
+        for bad in (
+            lambda n: subprocess.CompletedProcess([n], 1 if n == 'b' else 0, '', 'FAILED\n' if n == 'b' else ok_err),
+            lambda n: (_ for _ in ()).throw(subprocess.TimeoutExpired([n], 1)) if n == 'b' else subprocess.CompletedProcess([n], 0, '', ok_err),
+            lambda n: subprocess.CompletedProcess([n], 0, '', '' if n == 'b' else ok_err),
+        ):
+            self.assertNotEqual(run_parallel(['a', 'b'], bad, 2, io.StringIO(), io.StringIO()), 0)
 
 
-def run_parallel():
-    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+SLOW = ('four_of_five', 'post_reaches', 'post_retried')
+
+
+def _worker_count(total):
+    detected = os.cpu_count() or 1
+    try:
+        with open('/sys/fs/cgroup/cpu.max') as f:
+            quota, period = f.read().split()[:2]
+        if quota != 'max' and int(period) > 0:
+            detected = min(detected, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(4, detected, total))
+
+
+def discover_tests(module=None):
+    suite = unittest.defaultTestLoader.loadTestsFromModule(module or sys.modules[__name__])
     names = []
     def collect(item):
         if isinstance(item, unittest.TestSuite):
             for sub in item:
                 collect(sub)
         else:
-            names.append(item.id().removeprefix('__main__.'))
+            names.append(item.id().removeprefix(f'{item.__module__}.'))
     collect(suite)
-    slow = ('four_of_five', 'post_reaches', 'post_retried')
-    ordered = [n for n in names if any(k in n for k in slow)] + [n for n in names if not any(k in n for k in slow)]
-    workers = min(4, len(ordered))
-    buckets = [ordered[i::workers] for i in range(workers)]
+    return [n for n in names if any(k in n for k in SLOW)] + [n for n in names if not any(k in n for k in SLOW)]
+
+
+def run_parallel(names=None, runner=None, workers=None, out=None, err=None):
+    ordered = list(discover_tests() if names is None else names)
+    if not ordered:
+        return 1
+    count = _worker_count(len(ordered)) if workers is None else max(1, min(int(workers), len(ordered)))
     env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
-    def run_bucket(bucket):
-        return subprocess.run([sys.executable, '-I', __file__, '-v', *bucket], env=env, capture_output=True, text=True)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(run_bucket, buckets))
-    failed = 0
-    for proc in results:
-        if proc.stdout:
-            sys.stdout.write(proc.stdout)
-        if proc.stderr:
-            sys.stderr.write(proc.stderr)
-        if proc.returncode != 0:
-            failed = proc.returncode
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
+    run_one = runner or (lambda name: subprocess.run(
+        [sys.executable, '-I', __file__, '-v', name], env=env, capture_output=True, text=True, timeout=600))
+    failed, seen = 0, set()
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        futures = {pool.submit(run_one, name): name for name in ordered}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                proc = fut.result()
+            except Exception as exc:
+                stderr.write(f'{name}: worker failed: {exc}\n')
+                failed = failed or 1
+                continue
+            seen.add(name)
+            if proc.stdout:
+                stdout.write(proc.stdout)
+            if proc.stderr:
+                stderr.write(proc.stderr)
+            ok_output = bool(re.search(r'^Ran 1 test in ', proc.stderr, re.M)
+                             and re.search(r'^OK(?:\s|\Z)', proc.stderr, re.M))
+            if proc.returncode != 0 or not ok_output:
+                failed = proc.returncode or 1
+    if seen != set(ordered):
+        failed = failed or 1
     return failed
 
 
