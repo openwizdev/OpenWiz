@@ -278,4 +278,66 @@ git -C "$work" push fixture HEAD:refs/heads/bot-keep ||
   fail 'pre-push must accept openwiz[bot] commits with valid Built-by and Fixed-by trailers'
 [ "$(git -C "$remote" rev-parse refs/heads/bot-keep)" = "$good_bot" ] ||
   fail 'valid openwiz[bot] push did not update bot-keep'
+
+git -C "$work" reset --hard -q "$clean"
+bot_commit "$work" --no-verify --allow-empty -q -m '#5682: historical main bot commit without trailer'
+old_main_bot="$(git -C "$work" rev-parse HEAD)"
+git -C "$remote" fetch -q "$work" "$old_main_bot:refs/heads/main"
+git -C "$work" update-ref refs/remotes/fixture/main "$old_main_bot"
+
+git -C "$work" reset --hard -q "$clean"
+bot_commit "$work" --no-verify --allow-empty -q -m '#5682: historical side bot commit without trailer'
+old_side_bot="$(git -C "$work" rev-parse HEAD)"
+git -C "$remote" fetch -q "$work" "$old_side_bot:refs/heads/other-published"
+git -C "$work" update-ref refs/remotes/fixture/other-published "$old_side_bot"
+
+git -C "$work" reset --hard -q "$clean"
+bot_commit "$work" --allow-empty -q -m '#5682: older branch commit before main bot commit' -m 'Built-by: gemini-4-neon'
+old_branch_base="$(git -C "$work" rev-parse HEAD)"
+git -C "$work" push fixture "$old_branch_base:refs/heads/bot-old" ||
+  fail 'initial push of older branch with valid Built-by must pass'
+
+GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$work" merge --no-ff --no-edit -q refs/remotes/fixture/main ||
+  fail 'merging published main into older branch failed'
+merged_main_head="$(git -C "$work" rev-parse HEAD)"
+git -C "$work" push fixture "$merged_main_head:refs/heads/bot-old" ||
+  fail 'pre-push must exclude already-published main commits when pushing an existing branch after merging main'
+[ "$(git -C "$remote" rev-parse refs/heads/bot-old)" = "$merged_main_head" ] ||
+  fail 'push after merging published main did not update bot-old'
+
+GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$work" merge --no-ff --no-edit -q refs/remotes/fixture/other-published ||
+  fail 'merging another published remote branch failed'
+merged_side_head="$(git -C "$work" rev-parse HEAD)"
+git -C "$work" push fixture "$merged_side_head:refs/heads/bot-old" ||
+  fail 'pre-push must exclude commits already published on another destination branch'
+[ "$(git -C "$remote" rev-parse refs/heads/bot-old)" = "$merged_side_head" ] ||
+  fail 'push after merging another published branch did not update bot-old'
+
+bot_commit "$work" --no-verify --allow-empty -q -m '#5682: new trailerless bot commit after merge'
+new_bad_bot="$(git -C "$work" rev-parse HEAD)"
+if git -C "$work" push fixture HEAD:refs/heads/bot-old > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must still refuse a new trailerless openwiz[bot] commit added after merging published main'
+fi
+grep -q "commit $(printf '%s' "$new_bad_bot" | cut -c1-12) is missing a Built-by: or Fixed-by:" "$tmp/refusal" || {
+  cat "$tmp/refusal" >&2
+  fail 'expected refusal naming the new trailerless commit after merge'
+}
+[ "$(git -C "$remote" rev-parse refs/heads/bot-old)" = "$merged_side_head" ] ||
+  fail 'refused post-merge push still updated bot-old'
+
+git -C "$work" remote add other 'ssh://synthetic.invalid/other.git'
+git -C "$work" update-ref refs/remotes/other/leak "$new_bad_bot"
+if git -C "$work" push fixture HEAD:refs/heads/new-from-other > "$tmp/refusal" 2>&1; then
+  fail 'pre-push must not let an unrelated remote tracking ref hide an unpushed trailerless commit on a new branch'
+fi
+grep -q "commit $(printf '%s' "$new_bad_bot" | cut -c1-12) is missing a Built-by: or Fixed-by:" "$tmp/refusal" || {
+  cat "$tmp/refusal" >&2
+  fail 'expected refusal when only an unrelated remote holds the trailerless commit'
+}
+git -C "$work" remote remove other
+
 echo 'ok: pre-push enforces Built-by/Fixed-by model-family trailers on outgoing openwiz[bot] non-merge commits'
