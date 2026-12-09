@@ -910,7 +910,7 @@ pub fn run_scheduler(
             return 1;
         }
     };
-    let mut action = "refused";
+    let mut action = "refused".to_owned();
     let mut writes = Value::Array(Vec::new());
     let mut read_back = Value::Null;
     let outcome = if entry.read.id.as_deref() != Some(id) {

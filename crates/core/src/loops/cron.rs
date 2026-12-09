@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::loops::actions::Action;
 use crate::loops::actions::{Agent, HarnessRow, LoopInput, Refusal, Secrets, Trigger};
 use crate::loops::marker::marker;
 use crate::loops::starter::Starter;
@@ -13,23 +14,6 @@ const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
 pub enum Runner {
     Cron,
     Systemd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Create,
-    Update,
-    Unchanged,
-}
-
-impl Action {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Update => "update",
-            Self::Unchanged => "none",
-        }
-    }
 }
 
 pub fn service_name(id: &str) -> String {
