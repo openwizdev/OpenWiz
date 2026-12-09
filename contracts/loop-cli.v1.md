@@ -16,7 +16,10 @@ The loop file format is WizLoops', pinned byte for byte from
 - [`wizloops-cloudroom.v1.md`](wizloops-cloudroom.v1.md), the Cloudroom
   adapter rules;
 - [`fixtures/wizloops/`](fixtures/wizloops/), the format's fixtures, with
-  the [pin record](fixtures/wizloops/README.md).
+  the [pin record](fixtures/wizloops/README.md);
+- [`wizloops-github-actions.v1.md`](wizloops-github-actions.v1.md), the GitHub
+  Actions runner rules, with its fixtures in
+  [`fixtures/wizloops/github-actions/`](fixtures/wizloops/github-actions/).
 
 Where this contract and the pinned format or adapter rules differ, the pinned
 files hold. This contract adds only what WizLoops leaves to OpenWiz: the
@@ -82,13 +85,12 @@ A refused form exits 2 and reads nothing. With `--json` it prints one
 (`loop.validate`, `loop.export`, `loop.plan` or `loop.apply`) and whose
 `error.kind` is `usage`.
 
-### T3 plan context (`--context`, pinned for #3505)
+### T3 plan (`--runner t3 --context <file>`)
 
-**Implementation boundary.** Pinned ahead of LR2 (#3505, spec #3503); not
-shipped yet. Until #3505 enables `--runner t3` on `openwiz loop plan`,
-`openwiz loop plan` keeps its Cloudroom-only form above, `help --agent`
-omits `--runner` and `--context` from its catalogue (`contracts/cli.v1.md`),
-and nothing here changes Cloudroom behaviour.
+Shipped by LR2 (#3505, spec #3503), following the pinned T3 runner contract
+([`wizloops-runner.v1.md`](wizloops-runner.v1.md)) and rules
+([`wizloops-t3.v1.md`](wizloops-t3.v1.md)). Without `--runner`,
+`openwiz loop plan` keeps its Cloudroom form above unchanged.
 
 ```text
 openwiz loop plan <path>... --runner t3 --context <file> [--json]
@@ -130,6 +132,46 @@ openwiz loop plan <path>... --runner t3 --context <file> [--json]
   - Unknown top-level keys or invalid field types fail closed (exit 1,
     `read_failed`).
 
+### GitHub Actions runner (`--runner github-actions`, LR7 #3510)
+
+Follows the pinned [`wizloops-github-actions.v1.md`](wizloops-github-actions.v1.md)
+rules (`openwizdev/WizLoops` commit `16482007286b6bc34697fc380130d834f4731f79`).
+
+```text
+openwiz loop plan <path>... --runner github-actions --repo-dir <dir> [--starter <starter>] [--utc] [--harnesses <file>] [--json]
+openwiz loop apply <id> --runner github-actions --repo-dir <dir> [--from <path>] [--starter <starter>] [--utc] [--harnesses <file>] [--json]
+openwiz loop export --runner github-actions --repo-dir <dir> [--out <dir>] [--harnesses <file>] [--json]
+```
+
+- **Runner and checkout.** `--runner github-actions` requires `--repo-dir <dir>`
+  (the local repository checkout holding the loop files and
+  `.github/workflows/`). Omitting `--repo-dir`, combining `--runner github-actions`
+  with Cloudroom-only flags (`--project`, `--adopt`), or passing `--repo-dir`,
+  `--starter`, `--utc`, or `--harnesses` without `--runner github-actions` is a
+  usage error (exit 2, reads nothing).
+- **`--starter <starter>`** names `harness:<name>` explicitly (no default).
+  Omitting `--starter`, passing `t3`, or naming an unknown harness refuses the
+  file with `actions-starter` (exit 5).
+- **`--utc`** explicitly accepts running a non-UTC cron in UTC and records
+  `trigger.timezone: runs in UTC, not <zone>` in `differences`.
+- **`--harnesses <file>`** points to a JSON object mapping harness names to
+  `{"command": [...], "login": [...], "agent": {"provider", "model", "reasoning"}}`.
+  When omitted, OpenWiz reads `<repo-dir>/.openwiz/harnesses.json` if present
+  and otherwise uses an empty harness map (failing closed).
+- **Local writes only.** `apply` reads `.github/workflows/` before writing,
+  writes only `.github/workflows/wizloop-<id>.yml` atomically (never through a
+  symlink, never committing or pushing, never writing secret values, leaving
+  unrelated workflows byte-identical), and reads back to confirm unchanged bytes.
+- **Export.** Reads each marked workflow in `.github/workflows/`, verifies that
+  re-planning its `WIZLOOP_FILE` with its `WIZLOOP_STARTER` produces the exact
+  workflow bytes, and writes `<id>.md` (and its check script when present) under
+  `--out` without overwriting differing files (`export-exists`).
+- **JSON reports.** With `--json`, `plan`, `apply`, and `export` print
+  `openwiz.loop-github-actions-plan.v1` (`github_actions_plan_report`),
+  `openwiz.loop-github-actions-apply.v1` (`github_actions_apply_report`), and
+  `openwiz.loop-github-actions-export.v1` (`github_actions_export_report`) in
+  [`loop-cli.v1.schema.json`](loop-cli.v1.schema.json).
+
 ## Results
 
 Without `--json`, output is for people and may change. With `--json`, every
@@ -143,6 +185,7 @@ stdout. Each document has `schema`, `command` and `exit_code`, and the
 | `validate` | `openwiz.loop-validate.v1` (`validate_report`) | LC2 |
 | `export` | `openwiz.loop-export.v1` (`export_report`) | LC3 |
 | `plan` | `openwiz.loop-plan.v1` (`plan_report`) | LC4 |
+| `plan --runner t3` | `openwiz.loop-plan-t3.v1` (`t3_plan_report`) | LR2 |
 | `apply` | `openwiz.loop-apply.v1` (`apply_report`) | LC5 |
 
 A usage error, or a failure before any result exists (an unreadable path,
@@ -205,6 +248,18 @@ its thread's environment). Then `unmanaged` (`{"loop", "name"}` for each
 loop of the project with no marker and no binding) and `orphans`
 (`{"loop", "id"}` for each managed loop with no file). Plan reads only
 `loop list` and changes nothing.
+
+**`t3_plan_report`**: `runner` (`"t3"`), and `items`, one per loop file in
+the order read: `file`, `id`, `action` (`create`, `update`, `unchanged` or
+`refused`), `schedule_task` (the exact T3 `schedule_task` input object for
+`create` or `update`, or null), `unchanged` (the managed task's
+`scheduledTaskId` when unchanged, or null), `refusals` (format or T3
+refusals in `wizloops-t3.v1.md` table order) and `notes`. Then `unmanaged`
+(each unmarked task's `scheduledTaskId`) and `orphans` (`{"task", "id"}`
+for each managed T3 task with no file in the run). Exits `0` with no
+refusals, `5` when any file is refused, `1` when the context or a path
+cannot be read or output fails, and `2` on usage error. Reads local files
+only, calls neither T3 nor `room-cli`, and changes nothing.
 
 **`apply_report`**: `project`, `id`, `file`, `action` (as in plan),
 `loop`, `commands` (exactly the plan's commands for this id), `outcome`,

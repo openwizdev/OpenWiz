@@ -1358,6 +1358,16 @@ class ReleaseRunner(unittest.TestCase):
         for fast in (t.id() for t in ordered if ".ExportFindings." in t.id()):
             self.assertLess(positions[rehearsal], positions[fast])
 
+    def test_rehearsal_cases_are_split_for_parallel_execution(self):
+        tests = collect_tests()
+        ordered = prioritize_tests(tests)
+        positions = {t.id(): index for index, t in enumerate(ordered)}
+        rehearsal_tests = [t.id() for t in ordered if t.id().startswith("test_candidate.Rehearsal.test_2451_")]
+        self.assertGreaterEqual(len(rehearsal_tests), 6)
+        fast_min = min(positions[t.id()] for t in ordered if ".ExportFindings." in t.id())
+        for tid in rehearsal_tests:
+            self.assertLess(positions[tid], fast_min)
+
     def test_release_check_template_isolates_parallel_cases(self):
         first = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
         second = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")

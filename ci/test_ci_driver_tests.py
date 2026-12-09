@@ -58,6 +58,43 @@ class DriverTests(unittest.TestCase):
             result = self.run_on(files)
             self.assertEqual((result.returncode, result.stderr), (1, 'driver-tests: failed: no driver test found\n'))
 
+    def test_known_slow_suites_submit_first_while_output_stays_in_name_order(self):
+        with tempfile.TemporaryDirectory(prefix='openwiz-driver-order-') as temporary:
+            root = Path(temporary)
+            order = root / 'order.log'
+            recorder = (
+                'from pathlib import Path\n'
+                f'with Path({str(order)!r}).open("a") as f:\n'
+                '    f.write(Path(__file__).parent.name + "/" + Path(__file__).name + "\\n")\n'
+                'print("ran", Path(__file__).parent.name, Path(__file__).name, flush=True)\n'
+            )
+            for path in (
+                'adapters/aaa/driver', 'adapters/aaa/test_driver.py',
+                'adapters/boat/driver', 'adapters/boat/test_driver.py',
+                'adapters/local/driver', 'adapters/local/test_driver.py',
+                'adapters/local/test_harnesses.py',
+            ):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('' if path.endswith('/driver') else recorder)
+            result = subprocess.run(
+                [sys.executable, '-I', str(RUNNER), '--root', str(root), '--jobs', '1'],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(order.read_text().splitlines(), [
+                'local/test_driver.py',
+                'local/test_harnesses.py',
+                'boat/test_driver.py',
+                'aaa/test_driver.py',
+            ])
+            self.assertEqual([line for line in result.stdout.splitlines() if line.startswith('== ')], [
+                '== adapters/aaa/test_driver.py',
+                '== adapters/boat/test_driver.py',
+                '== adapters/local/test_driver.py',
+                '== adapters/local/test_harnesses.py',
+            ])
+
 
 if __name__ == '__main__':
     unittest.main()

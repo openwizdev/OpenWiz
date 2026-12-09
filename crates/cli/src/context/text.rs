@@ -1,4 +1,6 @@
-use super::report::{AgentState, Answer, Margin, Outcome, Report, Tokens};
+use super::report::{
+    AgentState, AgentUnknown, Answer, Loads, Margin, Outcome, Report, Tokens, TokensUnknown,
+};
 
 pub fn report(report: &Report) -> String {
     let margin = |m: &Margin| match m {
@@ -21,21 +23,47 @@ pub fn report(report: &Report) -> String {
     for entry in &report.agents {
         let name = entry.agent.display();
         match &entry.state {
-            AgentState::Unknown { .. } => out.push_str(&format!(
-                "{name}: unknown (this OpenWiz build does not read agent folders yet)\n"
-            )),
+            AgentState::Unknown { reason } => {
+                let why = match reason {
+                    AgentUnknown::NotRead => "this OpenWiz build does not read agent folders yet",
+                    AgentUnknown::Unreadable => "config folder is unreadable",
+                };
+                out.push_str(&format!("{name}: unknown ({why})\n"));
+            }
             AgentState::NotInstalled => out.push_str(&format!("{name}: not installed\n")),
             AgentState::Installed { items, totals, .. } => {
-                out.push_str(&format!(
-                    "{name}: about {} tokens at launch, plus {} unknown\n",
-                    totals.known_tokens, totals.unknown_items
-                ));
+                if totals.unknown_items > 0 {
+                    out.push_str(&format!(
+                        "{name}: about {} tokens at launch, plus {} unknown\n",
+                        totals.known_tokens, totals.unknown_items
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{name}: about {} tokens at launch\n",
+                        totals.known_tokens
+                    ));
+                }
                 for item in items {
                     let tokens = match item.tokens {
                         Tokens::Estimate { value } => format!("about {value} tokens"),
-                        Tokens::Unknown { .. } => "unknown".to_owned(),
+                        Tokens::Unknown { reason } => {
+                            let why = match reason {
+                                TokensUnknown::NotStarted => "not started",
+                                TokensUnknown::Unreadable => "unreadable",
+                                TokensUnknown::NotRead => "not read",
+                            };
+                            format!("unknown ({why})")
+                        }
                     };
-                    out.push_str(&format!("  {} · {tokens}\n", crate::clean(&item.name)));
+                    let suffix = if item.loads == Loads::OnDemand {
+                        " (on-demand)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!(
+                        "  {} · {tokens}{suffix}\n",
+                        crate::clean(&item.name)
+                    ));
                 }
             }
         }

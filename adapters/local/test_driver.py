@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -120,6 +121,23 @@ if os.environ.get('FAKE_RESUME_LOCK'):
     t.subprocess.Popen = check_resume_lock
 t.main()
 '''
+
+SLOW_FIRST_SAVE = '''import importlib.machinery, importlib.util, os, sys, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('local', importlib.machinery.SourceFileLoader('local', %r))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+saved = t.saved
+def slow(run, state=None):
+    if state is not None and state['workspace'] is None and not state['stopped']:
+        time.sleep(float(os.environ['SLOW_SAVE']))
+    return saved(run, state)
+t.saved = slow
+t.main()
+'''
+FULL = 'this host is full: start on the next host, or wait for a free place'
+BAD_CAP = {'error': 'OPENWIZ_LOCAL_MAX is not a whole number from 1 to 1000; nothing was started',
+           'next': 'set OPENWIZ_LOCAL_MAX to a whole number from 1 to 1000, or unset it for no cap, then start again'}
 
 
 def alive(pid):
@@ -1152,6 +1170,180 @@ class Local(unittest.TestCase):
         self.assertEqual((info['kind'], info['reset_at']), ('limit', now + 300.0))
         with self.assertRaises(drv.Broken):
             drv.check_row(dict(row, limit='.*'), 'custom')
+    def capped(self, cap, name=None):
+        env = dict(self.env, OPENWIZ_LOCAL_MAX=cap, OPENWIZ_LOCAL_SETTLE='0.3')
+        if name:
+            env['FAKE_HOLD'] = os.path.join(self.folder, name)
+            open(env['FAKE_HOLD'], 'w').close()
+        return env
+
+    def full(self, running, cap):
+        return 1, {'error': 'local is full: %d of %d agents are running' % (running, cap), 'next': FULL}
+
+    def records(self):
+        state, kept = self.env['OPENWIZ_LOCAL_STATE'], {}
+        for name in sorted(os.listdir(state)):
+            if name.endswith(('.json', '.new')):
+                with open(os.path.join(state, name), 'rb') as f:
+                    kept[name] = f.read()
+        return kept
+
+    def clones(self):
+        work = os.path.join(self.env['OPENWIZ_LOCAL_STATE'], 'work')
+        return sorted(os.listdir(work)) if os.path.isdir(work) else []
+
+    def test_at_the_cap_a_start_answers_full_and_a_free_place_takes_the_next(self):
+        uncapped = self.capped('2', 'hold-a')
+        del uncapped['OPENWIZ_LOCAL_MAX']
+        code, a = self.start(env=uncapped)
+        self.assertEqual(code, 0, a)
+        self.assertNotIn('driver.lock', os.listdir(self.env['OPENWIZ_LOCAL_STATE']))
+        code, b = self.start(env=self.capped('2', 'hold-b'))
+        self.assertEqual(code, 0, b)
+        self.until(lambda: len(self.logged()) == 2)
+        before, clones = self.records(), self.clones()
+        self.assertEqual(self.start(env=self.capped('2')), self.full(2, 2))
+        self.no_new_turn(2)
+        self.assertEqual((self.records(), self.clones()), (before, clones))
+        self.assertEqual(sorted(before), sorted(['approvals.json', a['run'] + '.json', b['run'] + '.json']))
+        os.remove(os.path.join(self.folder, 'hold-a'))
+        self.until(lambda: not alive(self.logged()[0][0]))
+        code, c = self.start(env=self.capped('2', 'hold-c'))
+        self.assertEqual(code, 0, c)
+        self.until(lambda: len(self.logged()) == 3)
+        self.assertEqual(self.driver('wake', a, self.capped('2', 'hold-a')), (0, dict(a, woke=True)))
+        self.until(lambda: [t[2] for t in self.logged()] == ['first', 'first', 'first', 'woken'])
+        self.assertEqual(self.start(env=self.capped('2')), self.full(3, 2))
+        for run, running in ((b, 2), (c, 1)):
+            self.assertEqual(self.driver('stop', run, self.capped('2')), (0, dict(run, stopped=True)))
+            if running == 2:
+                self.assertEqual(self.start(env=self.capped('2')), self.full(2, 2))
+        self.no_new_turn(4)
+        code, d = self.start(env=self.capped('2', 'hold-d'))
+        self.assertEqual(code, 0, d)
+        self.assertEqual(self.start(env=self.capped('2')), self.full(2, 2))
+        self.assertEqual(len(self.clones()), 4)
+
+    def slow(self):
+        path = os.path.join(self.folder, 'slow-first-save')
+        with open(path, 'w') as f:
+            f.write('#!%s\n' % sys.executable + SLOW_FIRST_SAVE % DRIVER)
+        os.chmod(path, 0o700)
+        return path
+
+    def test_two_starts_at_once_with_one_place_left_take_it_once(self):
+        code, first = self.start(env=self.capped('2', 'hold'))
+        self.assertEqual(code, 0, first)
+        answers, env, slow = [], dict(self.capped('2', 'hold'), SLOW_SAVE='1.5'), self.slow()
+        threads = [threading.Thread(target=lambda: answers.append(self.start(env=env, program=slow))) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(code for code, _ in answers), [0, 1], answers)
+        self.assertIn(self.full(2, 2), answers)
+        self.until(lambda: len(self.logged()) == 2)
+        self.no_new_turn(2)
+        self.assertEqual(len(self.clones()), 2)
+
+    def starting(self, program, env):
+        p = subprocess.Popen([program, 'start'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, env=env)
+        p.stdin.write(json.dumps({'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket',
+                                  'harness': 'claude', 'model': 'synthetic-1'}))
+        p.stdin.close()
+        return p
+
+    def lock_held(self):
+        lock = os.path.join(self.env['OPENWIZ_LOCAL_STATE'], 'driver.lock')
+        if not os.path.exists(lock):
+            return False
+        fd = os.open(lock, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def test_the_drivers_lock_is_free_again_while_a_start_watches_its_first_turn(self):
+        p = self.starting(DRIVER, dict(self.capped('1', 'hold'), OPENWIZ_LOCAL_SETTLE='6'))
+        self.until(lambda: len(self.logged()) == 1)
+        self.assertEqual((p.poll(), self.lock_held()), (None, False))
+        self.assertEqual(self.start(env=self.capped('1')), self.full(1, 1))
+        self.assertEqual(p.wait(), 0)
+
+    def test_a_start_killed_while_it_holds_the_drivers_lock_frees_the_place_and_saves_nothing(self):
+        p = self.starting(self.slow(), dict(self.capped('1'), SLOW_SAVE='60'))
+        self.until(self.lock_held)
+        p.kill()
+        p.wait()
+        self.assertEqual(sorted(self.records()), ['approvals.json'])
+        code, run = self.start(env=self.capped('1', 'hold'))
+        self.assertEqual(code, 0, run)
+        self.assertEqual(self.start(env=self.capped('1')), self.full(1, 1))
+        self.assertEqual(len(self.logged()), 1)
+
+    def test_a_bad_cap_refuses_a_start_before_anything_is_saved_and_never_a_wake_or_stop(self):
+        state = self.env['OPENWIZ_LOCAL_STATE']
+        for cap in ('0', '1001', '-1', '2.0', '02', '+2', ' 2', '2\n', 'two', '', '٢'):
+            with self.subTest(cap=cap):
+                self.assertEqual(self.start(env=self.capped(cap)), (1, BAD_CAP))
+                self.assertEqual(os.listdir(state), ['approvals.json'])
+        self.no_new_turn(0)
+        self.assertIn('refused a tool', self.start(env=self.capped('1'), repository='example/refuser')[1]['error'])
+        for cap in ('1', '1000'):
+            code, run = self.start(env=self.capped(cap, 'hold'))
+            self.assertEqual(code, 0, run)
+        self.assertEqual(self.start(env=self.capped('1')), self.full(2, 1))
+        self.assertEqual(self.driver('wake', run, self.capped('two')), (0, dict(run, woke=True)))
+        self.assertEqual(self.driver('stop', run, self.capped('two')), (0, dict(run, stopped=True)))
+        self.assertEqual(self.driver('version', env=self.capped('two'))[0], 0)
+
+    def test_a_run_record_the_count_cannot_read_refuses_the_start_and_a_retry_keeps_every_record(self):
+        state = self.env['OPENWIZ_LOCAL_STATE']
+        code, kept = self.start(env=self.capped('2', 'hold'))
+        self.assertEqual(code, 0, kept)
+        for name in ('run-0123456789ab.json.new', 'run-0123456789ab.json.bak', 'notes.json', 'run-short.json'):
+            with open(os.path.join(state, name), 'w') as f:
+                f.write('{"turns": [')
+        code, second = self.start(env=self.capped('3', 'hold'))
+        self.assertEqual(code, 0, second)
+        self.assertEqual(self.start(env=self.capped('2')), self.full(2, 2))
+        for case, body in (('cut short', '{"request": {}, "turns": ['), ('not a record', '[]'), ('no turns', '{"stopped": false}'),
+                           ('stopped is no yes or no', '{"stopped": "no", "turns": []}'),
+                           ('a turn of another shape', '{"stopped": false, "turns": [{"pid": "1"}]}')):
+            with self.subTest(case):
+                with open(os.path.join(state, 'run-0123456789ab.json'), 'w') as f:
+                    f.write(body)
+                before, clones = self.records(), self.clones()
+                code, err = self.start(env=self.capped('3'))
+                self.assertEqual((code, err['error']), (1, 'the driver cannot count the agents running here: it cannot tell '
+                                                     'from run-0123456789ab.json in its state folder whether that run '
+                                                     'is running; nothing was started'))
+                self.assertNotEqual(err['next'], FULL)
+                self.assertEqual((self.records(), self.clones()), (before, clones))
+        self.no_new_turn(2)
+        with open(os.path.join(state, 'run-0123456789ab.json'), 'w') as f:
+            json.dump({'stopped': False, 'turns': []}, f)
+        before = self.records()
+        code, third = self.start(env=self.capped('3', 'hold'))
+        self.assertEqual(code, 0, third)
+        after = self.records()
+        self.assertEqual({name: after[name] for name in before}, before)
+        self.assertEqual(sorted(set(after) - set(before)), [third['run'] + '.json'])
+        self.assertEqual(self.start(env=self.capped('3')), self.full(3, 3))
+        self.assertEqual(self.driver('wake', kept, self.capped('3')), (0, dict(kept, woke=True)))
+
+    def test_readme_has_the_cap_line_under_its_effort_table_and_says_what_counts_as_running(self):
+        lines = read(os.path.join(HERE, 'README.md')).splitlines()
+        end = [i for i, line in enumerate(lines) if line.startswith('Effort: ')][0] + 2
+        self.assertTrue(lines[end].startswith('| Harness | Effort '), lines[end])
+        while lines[end].startswith('|'):
+            end += 1
+        self.assertEqual(lines[end:end + 3], ['', 'Cap: `OPENWIZ_LOCAL_MAX` agents running at once (unset: no cap)', ''])
+        self.assertEqual(len([line for line in lines if line.startswith('- **Cap:** ')]), 1)
+
 
 def _iter_tests(suite):
     for item in suite:

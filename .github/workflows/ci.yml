@@ -59,6 +59,8 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.selection).lint }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      OPENWIZ_SERVICE_BUILD: "0000000000000000000000000000000000000000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,14 +69,19 @@ jobs:
         uses: ./.github/actions/docs-only/setup
         with:
           cache: cargo-lint
+          rust: 'true'
           rust-version: ${{ env.RUST_VERSION }}
-          node-version: ${{ env.NODE_VERSION }}
+          rust-components: 'rustfmt,clippy'
+          node: 'false'
+          wizskills: 'true'
       - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
         run: cargo fmt --check
       - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo build --workspace --locked
-      - run: cargo build --release --locked
+      - if: ${{ fromJSON(needs.plan.outputs.selection).cache_only }}
+        run: cargo test --workspace --exclude openwiz-tests --no-run --locked
+      - if: ${{ github.event_name != 'pull_request' }}
+        run: cargo build --release --locked
       - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
         run: cargo test --workspace --exclude openwiz-tests --locked -- --test-threads=8
       - name: Save the Cargo cache
@@ -93,6 +100,8 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.selection).rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      OPENWIZ_SERVICE_BUILD: "0000000000000000000000000000000000000000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,8 +110,12 @@ jobs:
         uses: ./.github/actions/docs-only/setup
         with:
           cache: cargo-rust
+          rust: 'true'
           rust-version: ${{ env.RUST_VERSION }}
+          rust-components: ''
+          node: 'true'
           node-version: ${{ env.NODE_VERSION }}
+          wizskills: 'true'
       # Tests run the workspace's debug binaries (tests/loops' target/debug/openwiz).
       - run: cargo build --workspace --bins --locked
       - if: ${{ !fromJSON(needs.plan.outputs.selection).cache_only }}
@@ -133,8 +146,12 @@ jobs:
         uses: ./.github/actions/docs-only/setup
         with:
           cache: cargo-release
+          rust: ${{ matrix.part == 2 }}
           rust-version: ${{ env.RUST_VERSION }}
+          rust-components: ''
+          node: ${{ matrix.part == 1 }}
           node-version: ${{ env.NODE_VERSION }}
+          wizskills: 'true'
       - name: The release proofs
         if: matrix.part == 1 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'release-proofs'))
         run: python3 tools/release/test.py
@@ -203,7 +220,7 @@ jobs:
       - name: The release package
         if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'release-package'))
         run: |
-          cargo build --locked --jobs 2 -p openwiz-cli --bins
+          cargo build --locked -p openwiz-cli --bins
           python3 -I tools/release/test_package.py
           python3 -I tools/release/test_product_identity.py
           python3 -I tools/release/test_glibc.py
@@ -235,7 +252,7 @@ jobs:
           python3 -I tools/memo/test_memo.py
       - name: Build the release cache
         if: ${{ fromJSON(needs.plan.outputs.selection).cache_only }}
-        run: cargo build --locked --jobs 2 -p openwiz-cli --bins
+        run: cargo build --locked -p openwiz-cli --bins
       - name: Save the Cargo cache
         if: github.event_name == 'push' && matrix.part == 2
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
