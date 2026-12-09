@@ -3,7 +3,6 @@ import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import functools
 import hashlib
-from html import escape
 import json
 import os
 import re

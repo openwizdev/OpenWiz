@@ -155,6 +155,7 @@ pub enum PlanError {
 }
 
 pub mod actions;
+pub mod binding;
 pub mod marker;
 mod planner;
 pub use planner::plan;

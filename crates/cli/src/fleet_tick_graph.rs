@@ -1106,7 +1106,11 @@ impl World {
                         .map(Comment::report)
                         .collect(),
                     starts: ps,
-                    records: records::pr_records(c, &retired_rechecks[&p.number]),
+                    records: {
+                        let mut r = records::pr_records(c, &retired_rechecks[&p.number]);
+                        r.review_refused = refused_reviewers(c);
+                        r
+                    },
                 })))
             }
             many => Some(PrInput::Several(many.iter().map(|p| p.number).collect())),
@@ -1150,10 +1154,13 @@ impl World {
             if detail.session.id.0 != thread.as_str() || !detail.session.problems.is_empty() {
                 return None;
             }
-            let family = match detail.session.provider {
-                Fact::Known(ref p) if p == "codex" => BuilderFamily::Gpt,
-                Fact::Known(ref p) if p == "claude-code" => BuilderFamily::Claude,
-                _ => return None,
+            let model = match &detail.model {
+                Fact::Known(m) => Some(m.as_str()),
+                Fact::Unknown(_) => None,
+            };
+            let family = match &detail.session.provider {
+                Fact::Known(p) => BuilderFamily::of(p, model)?,
+                Fact::Unknown(_) => return None,
             };
             let stopped =
                 matches!(detail.session.status, Fact::Known(ref s) if s == "idle" || s == "error");
@@ -1499,6 +1506,29 @@ fn claude_plan_limit(text: &str) -> bool {
                 .strip_prefix("You've hit your limit · resets ")
                 .is_some_and(|s| !s.is_empty())
     })
+}
+
+fn refused_reviewers(comments: &[Comment]) -> Vec<(Commit, BuilderFamily)> {
+    let mut out = Vec::new();
+    for line in records::lines(comments) {
+        let lower = line.trim().to_ascii_lowercase();
+        let Some(tail) = lower.strip_prefix("launch-fleet: review refused ") else {
+            continue;
+        };
+        let Some((sha, rest)) = tail.split_once(": ") else {
+            continue;
+        };
+        let Some(commit) = Commit::parse(sha) else {
+            continue;
+        };
+        let Some(token) = rest.strip_suffix(" usage limit") else {
+            continue;
+        };
+        if let Some(family) = BuilderFamily::from_refusal_token(token) {
+            out.push((commit, family));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
