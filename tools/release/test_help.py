@@ -41,6 +41,15 @@ HELP = [
     ('tools/wizskills/install.py', ['--help'], 'stdout', 0, 'Install the WizSkills release pinned'),
 ]
 
+ISOLATED_RELEASE_TESTS = (
+    'tools/release/test.py',
+    'tools/release/test_backfill.py',
+    'tools/release/test_entry.py',
+    'tools/release/test_export_review.py',
+    'tools/release/test_open.py',
+    'tools/release/test_review.py',
+)
+
 
 class Help(unittest.TestCase):
     def test_each_tool_prints_its_description(self):
@@ -51,6 +60,14 @@ class Help(unittest.TestCase):
                                      capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.returncode, code, run.stderr[-2000:])
                 self.assertIn(words, ' '.join(getattr(run, stream).split()))
+
+    def test_release_test_scripts_import_under_isolated_mode(self):
+        loader = 'import runpy, sys; runpy.run_path(sys.argv[1])'
+        for path in ISOLATED_RELEASE_TESTS:
+            with self.subTest(path=path):
+                run = subprocess.run([sys.executable, '-I', '-c', loader, str(ROOT / path)], cwd=ROOT,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
 
 
 if __name__ == '__main__':

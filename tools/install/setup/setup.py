@@ -17,10 +17,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store
 
-DESCRIPTION = "OpenWiz setup: prepare one project and check each connection independently (#1105).\n\n  setup.py prepare --repository OWNER/NAME --project PRJ --operator NAME \\\n      --service-issue N --answer-thread THR --harness H --model M --effort E\n      With --host NAME other than cloud, omit --project and --answer-thread.\n      Without --yes: records the proposed settings and prints their effects,\n      operation id and fingerprint; nothing else is saved. With\n      --yes --operation ID: saves exactly that preview's settings.\n  setup.py check\n      Reads CloudRoom through the installed openwiz CLI, the agents' own\n      GitHub login through gh, and OpenWiz's App through GitHub's App API, and\n      records one result code per component. Reads only: the App's\n      installation token is minted to prove access, then discarded. Beside\n      each code it prints one `next` line: the exact command to run, or the\n      person's step (#2143).\n\nResults go to owner-only `<state>/setup/state.json` (store.py). Output is JSON with fixed public codes: never a token, key,\nprovider body or URL with credentials. No personal-token fallback for the App.\nPython 3.9+, standard library and /usr/bin/openssl only.\n"
+DESCRIPTION = "OpenWiz setup: prepare one project and check each connection independently (#1105).\n\n  setup.py prepare --repository OWNER/NAME --project PRJ --operator NAME \\\n      --service-issue N --answer-thread THR --harness H --model M --effort E\n      With --host NAME other than cloud, omit --project and --answer-thread.\n      Without --yes: records the proposed settings and prints their effects,\n      operation id and fingerprint; nothing else is saved. With\n      --yes --operation ID: saves exactly that preview's settings.\n  setup.py check [--host NAME]\n      Reads CloudRoom through the installed openwiz CLI (skipped when the\n      chosen or saved host is not cloud), the agents' own GitHub login through\n      gh, and OpenWiz's App through GitHub's App API, and records one result\n      code per component. Reads only: the App's installation token is minted to\n      prove access, then discarded. Beside each code it prints one `next` line:\n      the exact command to run, or the person's step (#2143).\n\nResults go to owner-only `<state>/setup/state.json` (store.py). Output is JSON with fixed public codes: never a token, key,\nprovider body or URL with credentials. No personal-token fallback for the App.\nPython 3.9+, standard library and /usr/bin/openssl only.\n"
 
 HERE = Path(__file__).resolve().parent
 PROFILE = {'metadata': 'read', 'contents': 'write', 'issues': 'write',
@@ -602,8 +603,8 @@ DOWNLOAD_PAGE = 'https://www.cloudroom.dev/download'
 INSTALLATIONS = 'https://github.com/settings/installations'
 
 
-def next_steps(results, state, project, openwiz, identity=None):
-    host = (project or {}).get('host', 'cloud')
+def next_steps(results, state, project, openwiz, identity=None, host=None):
+    host = host if host is not None else (project or {}).get('host', 'cloud')
     where = ['--state-dir', shlex.quote(str(state))]
     app_tool = HERE.parent / 'github-app/setup.py'
     if not app_tool.is_file():
@@ -625,10 +626,12 @@ def next_steps(results, state, project, openwiz, identity=None):
         return tool(HERE / 'setup.py', 'prepare', *[word for key, value in values.items() for word in (
             '--' + key.replace('_', '-'), shlex.quote(value))])
 
-    prepare_first = (
-        f'{prepare("local")} (or {prepare("cloud")} for CloudRoom)'
-        if project is None else prepare()
-    )
+    if project is not None:
+        prepare_first = prepare()
+    elif host != 'cloud':
+        prepare_first = prepare(host)
+    else:
+        prepare_first = f'{prepare("local")} (or {prepare("cloud")} for CloudRoom)'
 
     repository = project['repository'] if project is not None else 'OWNER/NAME'
     again = tool(HERE / 'setup.py', 'check')
@@ -694,7 +697,7 @@ def next_steps(results, state, project, openwiz, identity=None):
         'app_verified': 'None: the App can act on the project.',
     }
     if host != 'cloud':
-        program = HARNESS_PROGRAMS.get(project['harness'], 'the chosen harness')
+        program = HARNESS_PROGRAMS.get((project or {}).get('harness'), 'the chosen harness')
         local_models = models[:-1] + f' --host {host}`'
         choose = prepare(harness='HARNESS', model='MODEL', effort='EFFORT')
         steps.update({
@@ -716,6 +719,13 @@ def next_steps(results, state, project, openwiz, identity=None):
 
 
 def check(args):
+    explicit_host = getattr(args, 'host', None)
+    if explicit_host is not None:
+        store.require(
+            isinstance(explicit_host, str) and len(explicit_host) <= 40
+            and store.HOST_NAME.fullmatch(explicit_host) is not None
+            and explicit_host != 'cloudroom',
+            'invalid host')
     setup = store.Store(args.state_dir)
     base = api_base(args.api_base)
     generation = setup.start_check()
@@ -728,7 +738,11 @@ def check(args):
             return check_one()
         except Exception:
             return failed
-    host = (project or {}).get('host', 'cloud')
+    saved_host = (project or {}).get('host', 'cloud')
+    if project is not None and explicit_host is not None:
+        store.require(explicit_host == saved_host,
+                      f'prepared project uses --host {saved_host}, not --host {explicit_host}')
+    host = explicit_host if explicit_host is not None else saved_host
     results = {'cloudroom': 'cloudroom_not_needed' if host != 'cloud' else
                guarded(lambda: check_cloudroom(openwiz, setup.state), 'cloudroom_unreadable'),
                'harness': guarded(lambda: check_harness(openwiz, project), 'harness_unreadable'),
@@ -752,7 +766,7 @@ def check(args):
             value['observations'][component] = {'code': code, 'revision': bound, 'at': now}
     setup.update(change)
     report = {'schema': 'openwiz.setup-check.v1', 'results': results,
-              'next': next_steps(results, setup.state, project, openwiz, before.get('identity'))}
+              'next': next_steps(results, setup.state, project, openwiz, before.get('identity'), host=host)}
     if host != 'cloud':
         report['host'] = host
     print(json.dumps(report, sort_keys=True))
@@ -820,6 +834,7 @@ def main():
     p.add_argument('--yes', action='store_true')
     p.add_argument('--operation')
     c = commands.choices['check']
+    c.add_argument('--host', help='where the agents run (default: saved project host, else cloud)')
     c.add_argument('--openwiz', help='installed openwiz CLI (default: this package\'s)')
     c.add_argument('--api-base', default=API, help='GitHub API; loopback HTTP for synthetic tests only')
     if sys.argv[1:2] == ['prepare']:

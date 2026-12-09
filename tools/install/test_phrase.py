@@ -22,6 +22,7 @@ SKILL_010 = f'https://github.com/openwizdev/WizSkills/blob/{SKILL_010_COMMIT}/sk
 SKILL_TEMPLATE = 'https://github.com/openwizdev/WizSkills/blob/<commit>/skills/install/SKILL.md'
 SKILL_TAG = re.compile(r'https://github\.com/openwizdev/WizSkills/blob/(v[0-9][^/\s)]*)/skills/install/SKILL\.md')
 SKILL_COMMIT = re.compile(r'https://github\.com/openwizdev/WizSkills/blob/([0-9a-f]{40})/skills/install/SKILL\.md')
+SKILL_ANY_REF = re.compile(r'https://github\.com/openwizdev/WizSkills/blob/([^\s)#]+?)/skills/install/SKILL\.md')
 OPEN_RANGE = re.compile(r'\bv?\d+\.\d+\.\d+\s+(?:or later|or newer|and later|onward)\b')
 NAMED_SKILL = re.compile(r'WizSkills (\d+\.\d+\.\d+)')
 MISSING_LOCK = 'lock has no `commit`, stop and say so'
@@ -388,6 +389,23 @@ class InstallPhrase(unittest.TestCase):
             text = (ROOT / name).read_text(encoding='utf-8')
             with self.subTest(name):
                 self.assertIn('AGENTS.md#install-openwiz', text)
+
+    def test_install_surfaces_never_link_mutable_wizskills_refs(self):
+        for name in SURFACES:
+            text = (ROOT / name).read_text(encoding='utf-8')
+            for ref in SKILL_ANY_REF.findall(text):
+                with self.subTest(surface=name, ref=ref):
+                    self.assertTrue(
+                        ref == '<commit>' or re.fullmatch(COMMIT_PATTERN, ref) is not None,
+                        f'{name} links mutable WizSkills ref {ref!r} instead of a pinned commit or <commit>',
+                    )
+        first_hour = (ROOT / 'docs/first-hour.md').read_text(encoding='utf-8')
+        self.assertIn(f'{SKILL_010}#6-first-fleet', first_hour)
+        self.assertIn(f'{SKILL_010}#without-cloudroom', first_hour)
+        self.assertIn('The current release is **OpenWiz 0.1.1**', first_hour)
+        self.assertNotIn('The current release is **OpenWiz 0.1.0**', first_hour)
+        self.assertNotIn('not\nreleased yet', first_hour)
+        self.assertNotIn('not released yet', first_hour)
 
     def test_install_help_names_the_phrase_and_keeps_the_commands(self):
         text = (ROOT / 'tools/install/install').read_text(encoding='utf-8')

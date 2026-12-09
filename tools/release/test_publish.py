@@ -202,6 +202,18 @@ class Publish(unittest.TestCase):
         self.data["files"][0]["sha256"] = hashlib.sha256(text.encode()).hexdigest()
         self.save()
 
+    def test_patch_without_grant_is_refused_by_wrapper_and_direct_publisher(self):
+        version = "0.1.3"
+        self.data["version"] = version
+        self.checked_changelog((self.repo / "CHANGELOG.md").read_text().replace(VERSION, version))
+        for entry in (CLI, CLI.with_name("publish.py")):
+            with self.subTest(entry=entry.name):
+                result = subprocess.run(
+                    ["python3", str(entry), "publish", version, "--repo", str(self.repo),
+                     "--report", str(self.report), "--approval", "publish " + version],
+                    env=dict(self.env, GH_PLANT="off"), capture_output=True, text=True)
+                self.refused(result, "patch grant required")
+
     def test_explicit_report_required_before_any_call(self):
         self.refused(self.publish(report=False), "passing report is required")
         self.assertEqual(self.calls(), [])

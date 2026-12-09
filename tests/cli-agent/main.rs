@@ -21,18 +21,25 @@ mod schema;
 #[path = "../support/place.rs"]
 mod place;
 
+mod context;
+mod context_loads;
 mod fake_loops;
 mod github_token;
 mod init;
+mod loop_actions;
 mod loop_apply;
 mod loop_export;
+mod loop_fire;
+mod loop_new;
 mod loop_plan;
+mod loop_t3;
 mod loop_validate;
 mod models;
 #[path = "../../contracts/fixtures/models/models_contract.rs"]
 mod models_contract;
 mod models_forms;
 mod models_local;
+mod models_settings;
 mod process;
 mod results;
 mod review;
@@ -42,6 +49,7 @@ mod settings;
 mod settings_set;
 mod settings_undo;
 mod ui;
+mod usage;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
@@ -146,14 +154,34 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         ("loop.on", "--json"),
         ("loop.validate", "--catalog --json --help"),
         ("loop.export", "--project --out --json --help"),
-        ("loop.plan", "--project --adopt --json --help"),
+        (
+            "loop.plan",
+            "--project --adopt --runner --context --json --help",
+        ),
         ("loop.apply", "--project --from --adopt --json --help"),
+        (
+            "loop.export.github-actions",
+            "--runner --repo-dir --out --harnesses --json --help",
+        ),
+        (
+            "loop.plan.github-actions",
+            "--runner --repo-dir --starter --utc --harnesses --json --help",
+        ),
+        (
+            "loop.apply.github-actions",
+            "--runner --repo-dir --from --starter --utc --harnesses --json --help",
+        ),
+        ("loop.fire", "--project --starter --json --help"),
         ("github.token", "--repository --read --help"),
         ("init", "--repository --state-dir --json"),
         (
             "init.apply",
             "--repository --state-dir --json --yes --operation",
         ),
+        ("context", "--json"),
+        ("context.apply", "--yes --json"),
+        ("context.undo", "--json"),
+        ("usage", "--json --record"),
     ];
     let commands = catalogue["commands"].as_array().unwrap();
     assert_eq!(commands.len(), matrix.len());
@@ -161,6 +189,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
     let names: std::collections::BTreeSet<_> =
         flags.iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names.len(), flags.len(), "unique flag definitions");
+    let mut used = std::collections::BTreeSet::new();
     for (command, (name, expected)) in commands.iter().zip(matrix) {
         assert_eq!(command["name"], name);
         let actual: Vec<_> = command["flags"]
@@ -176,6 +205,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         );
         for flag in &actual {
             assert!(names.contains(flag), "undefined flag {name}: {flag}");
+            used.insert(*flag);
         }
         for flag in command["required_flags"].as_array().unwrap() {
             assert!(
@@ -249,10 +279,17 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 // package-proof stage after CI provisions Python.
                 "init" => {}
                 "github" => drop(openwiz_cli::github_token::parse(&args[1..]).unwrap()),
+                "context" => drop(openwiz_cli::context::parse(&args[1..]).unwrap()),
+                "usage" => drop(openwiz_cli::usage_args::parse(&args[1..]).unwrap()),
                 other => panic!("unexpected shipped command {other}"),
             }
         }
     }
+    let unreferenced: Vec<_> = names.difference(&used).copied().collect();
+    assert!(
+        unreferenced.is_empty(),
+        "agent-catalogue.json defines flags used by no shipped command: {unreferenced:?}"
+    );
     let flag = |name| flags.iter().find(|f| f["name"] == name).unwrap();
     assert_eq!(flag("--limit")["default"], "100");
     assert_eq!(flag("--offset")["default"], "0");
@@ -353,8 +390,21 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
             "fleet.due" => "fleet due --github-only",
             // These three parsers are private; their flags are checked through
             // real processes below, using only trap sources or absent config.
-            "fleets" | "models" | "models.show" | "models.list" | "models.set" | "loop.off"
-            | "loop.on" | "loop.validate" | "loop.export" | "loop.plan" | "loop.apply" => continue,
+            "fleets"
+            | "models"
+            | "models.show"
+            | "models.list"
+            | "models.set"
+            | "loop.off"
+            | "loop.on"
+            | "loop.validate"
+            | "loop.export"
+            | "loop.plan"
+            | "loop.apply"
+            | "loop.export.github-actions"
+            | "loop.plan.github-actions"
+            | "loop.apply.github-actions"
+            | "loop.fire" => continue,
             "settings.set" => {
                 for flag in command["flags"].as_array().unwrap() {
                     let mut args =
@@ -392,6 +442,34 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 continue;
             }
             "init" | "init.apply" => continue,
+            "context" | "context.apply" | "context.undo" => {
+                let mut base: Vec<String> = command["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .skip(1)
+                    .map(|a| a.as_str().unwrap().to_owned())
+                    .collect();
+                if base.len() == 1 {
+                    base.push(format!(
+                        "{}-0123456789abcdef",
+                        if name == "context.undo" {
+                            "undo"
+                        } else {
+                            "ctx"
+                        }
+                    ));
+                }
+                for flag in command["flags"].as_array().unwrap() {
+                    let mut args = base.clone();
+                    args.push(flag.as_str().unwrap().to_owned());
+                    assert!(
+                        openwiz_cli::context::parse(&args).is_ok(),
+                        "advertised flag rejected: {args:?}"
+                    );
+                }
+                continue;
+            }
             "github.token" => {
                 for flag in command["flags"].as_array().unwrap() {
                     let mut args = vec!["token", "--repository", "synthetic-owner/work"];
@@ -399,6 +477,16 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                     let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
                     assert!(
                         openwiz_cli::github_token::parse(&args).is_ok(),
+                        "advertised flag rejected: {args:?}"
+                    );
+                }
+                continue;
+            }
+            "usage" => {
+                for flag in command["flags"].as_array().unwrap() {
+                    let args = vec![flag.as_str().unwrap().to_owned()];
+                    assert!(
+                        openwiz_cli::usage_args::parse(&args).is_ok(),
                         "advertised flag rejected: {args:?}"
                     );
                 }
@@ -570,9 +658,17 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "loop.export",
             "loop.plan",
             "loop.apply",
+            "loop.export.github-actions",
+            "loop.plan.github-actions",
+            "loop.apply.github-actions",
+            "loop.fire",
             "github.token",
             "init",
-            "init.apply"
+            "init.apply",
+            "context",
+            "context.apply",
+            "context.undo",
+            "usage"
         ]
     );
     assert!(

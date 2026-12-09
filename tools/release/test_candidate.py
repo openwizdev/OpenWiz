@@ -1531,9 +1531,50 @@ class Candidate(World):
         self.assertEqual(self.record()['publication']['status'], 'complete')
         self.assertEqual(self.git(self.remote, 'tag', '-l', '--format=%(contents:subject)', 'v0.1.0'), 'OpenWiz 0.1.0')
 
+    def patch_grant(self, **binding):
+        record = self.record()
+        body = {'version': record['candidate']['release_version'], 'run': record['candidate_sha256'],
+                'head': record['candidate']['source']['commit'], 'heads': [{'pr': 17, 'head': 'c' * 40}],
+                'merge': True, 'tag': True, 'ci': True, 'approval': True, 'clean_machine': True, 'changelog': True}
+        body.update(binding)
+        pointer = self.comment(9360, f"Private record: Jake, 2026-01-05\nRelease patch grant: {canonical(body)}\n",
+                               self.now)
+        path = self.root / 'grant.json'
+        path.write_text(json.dumps(dict(body, pointer=pointer)))
+        return path
+
+    def test_patch_publication_refuses_an_unreadable_grant_before_writing(self):
+        self.ready_public('0.1.1')
+        self.blocked(self.publish(FAIL_ACTION='tag'), 'patch_grant_missing')
+        saved = (self.state / 'record.json').read_bytes()
+        args = ('--state', self.state, '--repo', self.repo,
+                '--artifacts', self.root / 'artifacts', '--literals', self.literals)
+        for wrong in ({'head': 'd' * 40}, {'run': 'e' * 64}):
+            with self.subTest(wrong=wrong):
+                self.blocked(self.cli('publish', *args, '--grant', self.patch_grant(**wrong)),
+                             'patch_grant_invalid')
+                self.assertEqual((self.state / 'record.json').read_bytes(), saved)
+        grant = self.patch_grant()
+        route = f'repos/{PRIVATE}/issues/comments/9360'
+        decision = self.world.pop(route)
+        self.world_path.write_text(json.dumps(self.world))
+        self.blocked(self.cli('publish', *args, '--grant', grant),
+                     'patch_grant_invalid')
+        self.world[route] = decision
+        self.world_path.write_text(json.dumps(self.world))
+        self.assertEqual((self.state / 'record.json').read_bytes(), saved)
+        self.assertFalse((self.state / 'attempt.json').exists())
+        self.assertEqual(self.writes(), [])
+        code, out = self.cli('evaluate', *args, '--grant', grant)
+        self.assertEqual((code, out['status']), (0, 'ready'), out)
+        self.assertEqual(self.record()['candidate'], json.loads(saved)['candidate'])
+        self.assertEqual(self.writes(), [])
+
     def test_2278_publishing_0_1_1_creates_and_reads_back_openwiz_0_1_1(self):
         self.ready_public('0.1.1')
-        code, out = self.publish()
+        grant = self.patch_grant()
+        code, out = self.cli('publish', '--state', self.state, '--repo', self.repo,
+                             '--artifacts', self.root / 'artifacts', '--literals', self.literals, '--grant', grant)
         self.assertEqual((code, out['status']), (0, 'published'), out)
         created = next(c['args'] for c in self.calls() if c['action'] == 'release')
         self.assertEqual(created[created.index('--title') + 1], 'OpenWiz 0.1.1')
@@ -2442,7 +2483,7 @@ def re_headings(text):
 
 
 class Rehearsal(World):
-    def test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish(self):
+    def _rehearsal_env(self):
         self.ready()
         checks = f'repos/{PUBLIC}/commits/{self.head}/check-runs?per_page=100'
         listing = f'repos/{PUBLIC}/actions/runs/605/artifacts?per_page=100'
@@ -2458,6 +2499,7 @@ class Rehearsal(World):
                 shutil.copytree(source, target, symlinks=True)
             elif source.exists():
                 shutil.copy2(source, target)
+
         for name in ('state', 'clone', 'public.git', 'releases', 'calls.jsonl'):
             frozen.mkdir(exist_ok=True)
             copy(self.root / name, frozen / name)
@@ -2475,60 +2517,14 @@ class Rehearsal(World):
         def relist(**changes):
             rows = self.world[listing][0]['artifacts']
             rows[-1] = {k: v for k, v in dict(rows[-1], **changes).items() if v is not None}
+
         failed = dict(self.rehearsal(LINUX), status='fail',
                       steps=[{'name': s, 'status': 'pass'} for s in REHEARSAL_STEPS[:-1]]
                       + [{'name': REHEARSAL_STEPS[-1], 'status': 'fail'}])
-        for name, plant, reason in (
-                ('no Packages run at the commit, its rehearsal check green', lambda: self.world.update(
-                    {f'repos/{PUBLIC}/actions/workflows/packages.yml/runs?head_sha={self.head}&per_page=100':
-                     [{'workflow_runs': []}]}), 'rehearsal_untrusted'),
-                ('a run from another workflow path',
-                 lambda: self.rehearse(run={'path': '.github/workflows/other.yml'}), 'rehearsal_untrusted'),
-                ('a rehearsal check run from another app',
-                 lambda: only(dict(runs[2], app={'slug': 'synthetic-app'})), 'rehearsal_untrusted'),
-                ('a red rehearsal check run, its Packages run green', lambda: only(dict(runs[2], conclusion='failure')),
-                 'rehearsal_failed'),
-                ('a green rehearsal check run from another check suite',
-                 lambda: only(dict(runs[2], check_suite={'id': 509})), 'rehearsal_failed'),
-                ('a missing rehearsal check run', lambda: only(), 'rehearsal_missing'),
-                ('a missing target receipt', lambda: self.rehearse(receipts(**{LINUX: None})), 'rehearsal_missing'),
-                ('an expired target receipt', lambda: relist(expired=True), 'rehearsal_missing'),
-                ('a fail receipt', lambda: self.rehearse(receipts(**{LINUX: failed})), 'rehearsal_failed'),
-                ('a receipt for other bytes',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, archive_sha256='f' * 64)})),
-                 'rehearsal_stale'),
-                ('a receipt for another commit',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, source='e' * 40)})),
-                 'rehearsal_stale'),
-                ('a receipt for another version',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='0.0.98')})),
-                 'rehearsal_stale'),
-                ('a receipt whose version is not 0.minor.patch',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='broken')})),
-                 'rehearsal_unreadable'),
-                ('a receipt whose version is 1.0.0',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='1.0.0')})),
-                 'rehearsal_unreadable'),
-                ('a receipt for another target',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal('x86_64-apple-darwin')})),
-                 'rehearsal_unreadable'),
-                ('a zip that is not its listed digest', lambda: relist(digest='sha256:' + 'd' * 64),
-                 'rehearsal_unreadable'),
-                ('a listing without a digest', lambda: relist(digest=None), 'rehearsal_unreadable'),
-                ('a pass without its six steps',
-                 lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, steps=[])})), 'rehearsal_unreadable'),
-                ('a receipt that is not JSON', lambda: self.rehearse(receipts(**{LINUX: b'synthetic'})),
-                 'rehearsal_unreadable'),
-                ('a receipt of small, deeply nested JSON',
-                 lambda: self.rehearse(receipts(**{LINUX: b'[' * 30000 + b']' * 30000})), 'rehearsal_unreadable'),
-                ('an encrypted receipt member', lambda: self.rehearse(receipts(**{LINUX: bent_zip(flag=1)})),
-                 'rehearsal_unreadable'),
-                ('a receipt member in an unknown compression',
-                 lambda: self.rehearse(receipts(**{LINUX: bent_zip(method=99)})), 'rehearsal_unreadable'),
-                ('a receipt member of broken deflate data',
-                 lambda: self.rehearse(receipts(**{LINUX: bent_zip(deflate=0xff)})), 'rehearsal_unreadable'),
-                ('an unreadable artifact listing', lambda: self.world.update(_fail=[listing]),
-                 'rehearsal_unreadable')):
+        return good, runs, listing, thaw, only, receipts, relist, failed
+
+    def _assert_rehearsal_blocks(self, good, thaw, cases):
+        for name, plant, reason in cases:
             with self.subTest(case=name):
                 seen = []
                 for run in (self.evaluate, self.publish):
@@ -2542,6 +2538,20 @@ class Rehearsal(World):
                         code, out = None, {'reasons': str(error).strip().splitlines()[-1:]}
                     seen.append((code, out.get('reasons'), self.writes()))
                 self.assertEqual(seen, [(1, [reason], [])] * 2)
+
+    def test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish(self):
+        good, runs, _, thaw, only, _, _, _ = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('no Packages run at the commit, its rehearsal check green', lambda: self.world.update(
+                {f'repos/{PUBLIC}/actions/workflows/packages.yml/runs?head_sha={self.head}&per_page=100':
+                 [{'workflow_runs': []}]}), 'rehearsal_untrusted'),
+            ('a run from another workflow path',
+             lambda: self.rehearse(run={'path': '.github/workflows/other.yml'}), 'rehearsal_untrusted'),
+            ('a rehearsal check run from another app',
+             lambda: only(dict(runs[2], app={'slug': 'synthetic-app'})), 'rehearsal_untrusted'),
+            ('a red rehearsal check run, its Packages run green', lambda: only(dict(runs[2], conclusion='failure')),
+             'rehearsal_failed'),
+        ))
         thaw()
         self.world = good
         self.save()
@@ -2549,6 +2559,72 @@ class Rehearsal(World):
         self.assertEqual(self.publish()[1]['status'], 'published')
         kept = json.loads((self.state / 'evidence/rehearsal.json').read_text())
         self.assertEqual(([r['target'] for r in kept['receipts']], kept['workflow_run']['id']), (list(TARGETS), 605))
+
+    def test_2451_missing_expired_or_failed_rehearsal_blocks(self):
+        good, runs, _, thaw, only, receipts, relist, failed = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('a green rehearsal check run from another check suite',
+             lambda: only(dict(runs[2], check_suite={'id': 509})), 'rehearsal_failed'),
+            ('a missing rehearsal check run', lambda: only(), 'rehearsal_missing'),
+            ('a missing target receipt', lambda: self.rehearse(receipts(**{LINUX: None})), 'rehearsal_missing'),
+            ('an expired target receipt', lambda: relist(expired=True), 'rehearsal_missing'),
+            ('a fail receipt', lambda: self.rehearse(receipts(**{LINUX: failed})), 'rehearsal_failed'),
+        ))
+
+    def test_2451_stale_rehearsal_receipt_blocks(self):
+        good, _, _, thaw, _, receipts, _, _ = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('a receipt for other bytes',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, archive_sha256='f' * 64)})),
+             'rehearsal_stale'),
+            ('a receipt for another commit',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, source='e' * 40)})),
+             'rehearsal_stale'),
+            ('a receipt for another version',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='0.0.98')})),
+             'rehearsal_stale'),
+        ))
+
+    def test_2451_invalid_rehearsal_version_target_or_digest_blocks(self):
+        good, _, _, thaw, _, receipts, relist, _ = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('a receipt whose version is not 0.minor.patch',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='broken')})),
+             'rehearsal_unreadable'),
+            ('a receipt whose version is 1.0.0',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, version='1.0.0')})),
+             'rehearsal_unreadable'),
+            ('a receipt for another target',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal('x86_64-apple-darwin')})),
+             'rehearsal_unreadable'),
+            ('a zip that is not its listed digest', lambda: relist(digest='sha256:' + 'd' * 64),
+             'rehearsal_unreadable'),
+            ('a listing without a digest', lambda: relist(digest=None), 'rehearsal_unreadable'),
+        ))
+
+    def test_2451_malformed_rehearsal_steps_or_json_blocks(self):
+        good, _, _, thaw, _, receipts, _, _ = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('a pass without its six steps',
+             lambda: self.rehearse(receipts(**{LINUX: self.rehearsal(LINUX, steps=[])})), 'rehearsal_unreadable'),
+            ('a receipt that is not JSON', lambda: self.rehearse(receipts(**{LINUX: b'synthetic'})),
+             'rehearsal_unreadable'),
+            ('a receipt of small, deeply nested JSON',
+             lambda: self.rehearse(receipts(**{LINUX: b'[' * 30000 + b']' * 30000})), 'rehearsal_unreadable'),
+        ))
+
+    def test_2451_corrupt_rehearsal_zip_or_unreadable_listing_blocks(self):
+        good, _, listing, thaw, _, receipts, _, _ = self._rehearsal_env()
+        self._assert_rehearsal_blocks(good, thaw, (
+            ('an encrypted receipt member', lambda: self.rehearse(receipts(**{LINUX: bent_zip(flag=1)})),
+             'rehearsal_unreadable'),
+            ('a receipt member in an unknown compression',
+             lambda: self.rehearse(receipts(**{LINUX: bent_zip(method=99)})), 'rehearsal_unreadable'),
+            ('a receipt member of broken deflate data',
+             lambda: self.rehearse(receipts(**{LINUX: bent_zip(deflate=0xff)})), 'rehearsal_unreadable'),
+            ('an unreadable artifact listing', lambda: self.world.update(_fail=[listing]),
+             'rehearsal_unreadable'),
+        ))
 
 
 class ArchivePrivacy(unittest.TestCase):

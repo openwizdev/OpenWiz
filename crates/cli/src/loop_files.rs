@@ -7,15 +7,22 @@ use crate::response;
 mod loop_apply;
 #[path = "loop_export.rs"]
 mod loop_export;
+#[path = "loop_new.rs"]
+mod loop_new;
 #[path = "loop_plan.rs"]
 mod loop_plan;
 #[path = "loop_validate.rs"]
 mod loop_validate;
 
-pub const USAGE: &str = "  openwiz loop validate <path>... [--catalog] [--json]
+pub const USAGE: &str = "  openwiz loop new <description> [--id <id>] [--name <name>] [--out <path>] [--timezone <zone>] [--cron <expr>] [--project <project>] [--runner github-actions --repo-dir <dir> [--starter <starter>] [--utc] [--harnesses <file>]] [--yes] [--json]
+  openwiz loop validate <path>... [--catalog] [--json]
   openwiz loop export --project <project> [--out <dir>] [--json]
+  openwiz loop export --runner github-actions --repo-dir <dir> [--out <dir>] [--harnesses <file>] [--json]
   openwiz loop plan <path>... --project <project> [--adopt <id>=<loop>]... [--json]
+  openwiz loop plan <path>... --runner t3 --context <file> [--json]
+  openwiz loop plan <path>... --runner github-actions --repo-dir <dir> [--starter <starter>] [--utc] [--harnesses <file>] [--json]
   openwiz loop apply <id> --project <project> [--from <path>] [--adopt <id>=<loop>] [--json]
+  openwiz loop apply <id> --runner github-actions --repo-dir <dir> [--from <path>] [--starter <starter>] [--utc] [--harnesses <file>] [--json]
 ";
 pub const HELP: &str = "loop validate/export/plan/apply
   Loop files in the WizLoops format, with Cloudroom as the adapter
@@ -101,16 +108,34 @@ impl Command {
 
     pub fn runners(self) -> &'static [Runner] {
         match self {
-            Self::Validate | Self::Export | Self::Plan | Self::Apply => &[],
+            Self::Validate => &[],
+            Self::Export | Self::Apply => &[Runner::GithubActions],
+            Self::Plan => &[Runner::T3, Runner::GithubActions],
         }
     }
 
     fn options(self) -> &'static [&'static str] {
         match self {
             Self::Validate => &["--catalog"],
-            Self::Export => &["--project", "--out"],
-            Self::Plan => &["--project", "--adopt"],
-            Self::Apply => &["--project", "--from", "--adopt"],
+            Self::Export => &["--project", "--out", "--repo-dir", "--harnesses"],
+            Self::Plan => &[
+                "--project",
+                "--adopt",
+                "--context",
+                "--repo-dir",
+                "--starter",
+                "--utc",
+                "--harnesses",
+            ],
+            Self::Apply => &[
+                "--project",
+                "--from",
+                "--adopt",
+                "--repo-dir",
+                "--starter",
+                "--utc",
+                "--harnesses",
+            ],
         }
     }
 }
@@ -121,9 +146,14 @@ pub struct Args {
     pub operands: Vec<String>,
     pub catalog: bool,
     pub project: Option<String>,
+    pub context: Option<String>,
     pub out: Option<String>,
     pub file: Option<String>,
     pub adopt: Vec<(String, String)>,
+    pub repo_dir: Option<String>,
+    pub starter: Option<String>,
+    pub utc: bool,
+    pub harnesses: Option<String>,
     pub json: bool,
 }
 
@@ -135,7 +165,7 @@ pub enum Parsed {
 }
 
 pub fn handles(word: Option<&str>) -> bool {
-    word.and_then(Command::from_word).is_some()
+    word == Some("new") || word.and_then(Command::from_word).is_some()
 }
 
 fn json_selected(args: &[OsString]) -> bool {
@@ -197,9 +227,14 @@ pub fn parse_with(
         operands: Vec::new(),
         catalog: false,
         project: None,
+        context: None,
         out: None,
         file: None,
         adopt: Vec::new(),
+        repo_dir: None,
+        starter: None,
+        utc: false,
+        harnesses: None,
         json,
     };
     let mut seen_json = false;
@@ -229,14 +264,24 @@ pub fn parse_with(
             }
             continue;
         }
+        if token == "--utc" {
+            if std::mem::replace(&mut parsed.utc, true) {
+                return Err("--utc appears more than once".into());
+            }
+            continue;
+        }
         let value = *options
             .next()
             .filter(|v| !v.is_empty() && !v.starts_with('-') && !v.chars().any(char::is_control))
             .ok_or_else(|| format!("{token} needs a value"))?;
         let slot = match token {
             "--project" => &mut parsed.project,
+            "--context" => &mut parsed.context,
             "--out" => &mut parsed.out,
             "--from" => &mut parsed.file,
+            "--repo-dir" => &mut parsed.repo_dir,
+            "--starter" => &mut parsed.starter,
+            "--harnesses" => &mut parsed.harnesses,
             _ => {
                 let (id, target) = value
                     .split_once('=')
@@ -265,6 +310,42 @@ pub fn parse_with(
         return Err(format!("wrong operands for loop {word}"));
     }
     let cloudroom = matches!(runner, None | Some(Runner::Cloudroom));
+    if command == Command::Plan && runner == Some(Runner::T3) {
+        if parsed.project.is_some() {
+            return Err("loop plan --runner t3 does not take --project".into());
+        }
+        if !parsed.adopt.is_empty() {
+            return Err("loop plan --runner t3 does not take --adopt".into());
+        }
+        if parsed.context.is_none() {
+            return Err("loop plan --runner t3 needs --context <file>".into());
+        }
+    } else if parsed.context.is_some() {
+        return Err(format!("loop {word} has no option --context"));
+    }
+    let ga = runner == Some(Runner::GithubActions);
+    if !ga
+        && (parsed.repo_dir.is_some()
+            || parsed.starter.is_some()
+            || parsed.utc
+            || parsed.harnesses.is_some())
+    {
+        return Err(format!(
+            "loop {word} accepts --repo-dir, --starter, --utc and --harnesses only with --runner github-actions"
+        ));
+    }
+    if ga {
+        if parsed.project.is_some() || !parsed.adopt.is_empty() {
+            return Err(format!(
+                "loop {word} --runner github-actions cannot use --project or --adopt"
+            ));
+        }
+        if parsed.repo_dir.is_none() {
+            return Err(format!(
+                "loop {word} --runner github-actions needs --repo-dir <dir>"
+            ));
+        }
+    }
     if command != Command::Validate && cloudroom && parsed.project.is_none() {
         return Err(format!("loop {word} needs --project <project>"));
     }
@@ -275,6 +356,9 @@ pub fn parse_with(
 }
 
 pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    if args.first().and_then(|a| a.to_str()) == Some("new") {
+        return loop_new::run(&args[1..], stdout, stderr);
+    }
     let name = args
         .first()
         .and_then(|a| a.to_str())
@@ -293,6 +377,18 @@ pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) ->
                     .write_all(response::help(json, text).as_bytes())
                     .is_err(),
             )
+        }
+        Ok(Parsed::Runner(Runner::T3, args)) if args.command == Command::Plan => {
+            loop_plan::run_t3(&args, stdout, stderr)
+        }
+        Ok(Parsed::Runner(Runner::GithubActions, args)) if args.command == Command::Export => {
+            loop_export::run_github_actions(&args, stdout, stderr)
+        }
+        Ok(Parsed::Runner(Runner::GithubActions, args)) if args.command == Command::Plan => {
+            loop_plan::run_github_actions(&args, stdout, stderr)
+        }
+        Ok(Parsed::Runner(Runner::GithubActions, args)) if args.command == Command::Apply => {
+            loop_apply::run_github_actions(&args, stdout, stderr)
         }
         Ok(Parsed::Runner(runner, _)) => usage_error(
             args,
@@ -370,9 +466,14 @@ mod tests {
                     operands: vec!["a.md".into(), "b".into(), "-dash.md".into()],
                     catalog: true,
                     project: None,
+                    context: None,
                     out: None,
                     file: None,
                     adopt: vec![],
+                    repo_dir: None,
+                    starter: None,
+                    utc: false,
+                    harnesses: None,
                     json: false,
                 },
             ),
@@ -390,9 +491,14 @@ mod tests {
                     operands: vec![],
                     catalog: false,
                     project: project.clone(),
+                    context: None,
                     out: Some("exported".into()),
                     file: None,
                     adopt: vec![],
+                    repo_dir: None,
+                    starter: None,
+                    utc: false,
+                    harnesses: None,
                     json: true,
                 },
             ),
@@ -414,12 +520,17 @@ mod tests {
                     operands: vec!["a.md".into(), "--json".into()],
                     catalog: false,
                     project: project.clone(),
+                    context: None,
                     out: None,
                     file: None,
                     adopt: vec![
                         ("a".into(), "loop_syn_1".into()),
                         ("b".into(), "loop_syn_2".into()),
                     ],
+                    repo_dir: None,
+                    starter: None,
+                    utc: false,
+                    harnesses: None,
                     json: false,
                 },
             ),
@@ -439,9 +550,14 @@ mod tests {
                     operands: vec!["a".into()],
                     catalog: false,
                     project: project.clone(),
+                    context: None,
                     out: None,
                     file: Some("x/a.md".into()),
                     adopt: vec![("a".into(), "loop_syn_1".into())],
+                    repo_dir: None,
+                    starter: None,
+                    utc: false,
+                    harnesses: None,
                     json: false,
                 },
             ),
@@ -452,9 +568,14 @@ mod tests {
                     operands: vec!["a=b".into()],
                     catalog: false,
                     project,
+                    context: None,
                     out: None,
                     file: None,
                     adopt: vec![],
+                    repo_dir: None,
+                    starter: None,
+                    utc: false,
+                    harnesses: None,
                     json: true,
                 },
             ),
@@ -587,10 +708,16 @@ mod tests {
     }
 
     #[test]
-    fn no_command_enables_a_runner_yet() {
+    fn only_t3_and_github_actions_are_enabled_on_their_commands() {
+        assert!(Command::Validate.runners().is_empty());
+        for command in [Command::Export, Command::Apply] {
+            assert_eq!(command.runners(), &[Runner::GithubActions]);
+        }
+        assert_eq!(
+            Command::Plan.runners(),
+            &[Runner::T3, Runner::GithubActions]
+        );
         for word in ["validate", "export", "plan", "apply"] {
-            let command = Command::from_word(word).unwrap();
-            assert!(command.runners().is_empty(), "{word}");
             for (name, _) in NAMES {
                 let (code, out, err) =
                     run_args(&[word, "a", "--project", "prj_syn_0001", "--runner", name]);
@@ -616,14 +743,32 @@ mod tests {
             Ok(other) => panic!("{other:?}"),
             Err(why) => Err(why),
         };
-        let (runner, args) = selected(&["plan", "a.md", "--runner", "t3", "--json"]).unwrap();
+        let (runner, args) = selected(&[
+            "plan",
+            "a.md",
+            "--runner",
+            "t3",
+            "--context",
+            "ctx.json",
+            "--json",
+        ])
+        .unwrap();
         assert_eq!(runner, Runner::T3);
         assert_eq!(
             (args.operands, args.project, args.json),
             (vec!["a.md".into()], None, true)
         );
-        let (runner, _) = selected(&["plan", "a.md", "--runner", "github-actions"]).unwrap();
+        let (runner, args) = selected(&[
+            "plan",
+            "a.md",
+            "--runner",
+            "github-actions",
+            "--repo-dir",
+            "repo",
+        ])
+        .unwrap();
         assert_eq!(runner, Runner::GithubActions);
+        assert_eq!(args.repo_dir.as_deref(), Some("repo"));
         let (runner, _) = selected(&["apply", "a", "--runner", "systemd"]).unwrap();
         assert_eq!(runner, Runner::Systemd);
         let (runner, args) =

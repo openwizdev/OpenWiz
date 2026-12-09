@@ -17,7 +17,7 @@ openwiz --help
 
 If OpenWiz is useful to you, starring this repository helps other developers find it.
 
-**Status:** OpenWiz 0.1.0 ("OpenWiz 0.01") is the current release: the [release](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.0) installs on macOS (Apple silicon or Intel) and on Linux on x86_64 (glibc 2.34 or later), with no CloudRoom. CloudRoom offers no Intel Mac build today, so on an Intel Mac your agents run on this computer or on boat.dev. OpenWiz 0.1.1 ("OpenWiz 0.02") is coming next and is not released yet. OpenWiz builds itself, in public, in this repo.
+**Status:** OpenWiz 0.1.1 ("OpenWiz 0.02") is the current release, published 2026-12-01: the [release](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.1) installs on macOS (Apple silicon or Intel) and on Linux on x86_64 or ARM64 (aarch64) with glibc 2.34 or later, with no CloudRoom. CloudRoom offers no Intel Mac build and no ARM64 Linux build today, so on an Intel Mac or ARM64 Linux your agents run on this computer or on boat.dev. On ARM64 Linux, install from the [0.1.1 install guide](https://github.com/openwizdev/OpenWiz/blob/v0.1.1/docs/install.md#what-the-agent-does) for now, because the install skill your agent follows still turns ARM Linux away. The previous release is OpenWiz 0.1.0 ("OpenWiz 0.01"). OpenWiz builds itself, in public, in this repo.
 
 ## Quick start
 
@@ -29,13 +29,13 @@ Stuck installing? Free 15-min setup help: https://openwiz.dev/help/
 
 That phrase is the whole install instruction. The agent follows [Install OpenWiz](AGENTS.md#install-openwiz): it reads GitHub's Latest release and that release's install skill, then runs the install. Any release other than 0.1.0 is cloned only when the whole value of `<tag>` matches `v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)`, using `git clone --depth 1 --branch "$tag" -- https://github.com/openwizdev/OpenWiz "$openwiz"`, and follows the `commit` in that clone's `wizskills.lock`. You need Python 3.9 or later, `git`, and the GitHub CLI (`gh`). It asks where your agents run: **this computer**, with the Claude Code or Codex you're signed in to; **boat.dev**; or **[CloudRoom](https://cloudroom.dev)**. CloudRoom is optional: the install never needs it, and its install and sign-in run only if you pick it. It checks your computer, installs the verified prebuilt release (no Rust or Node), puts OpenWiz's skills into your agents, and checks each connection. Nothing starts until you approve a plan. OpenWiz is free. Your model and host charges are your own.
 
-### OpenWiz 0.1.0
-
-OpenWiz 0.1.0 ("OpenWiz 0.01") is the current release. Its commands are the [install guide's 0.1.0 steps](docs/install.md#openwiz-010). In 0.1.0 the automatic fleet runs in CloudRoom; without CloudRoom you plan, start each builder by hand on this computer or on boat.dev, and review its pull request yourself.
-
 ### OpenWiz 0.1.1
 
-OpenWiz 0.1.1 ("OpenWiz 0.02") is coming; it has no release date yet. In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: on this computer it starts in your session, and on boat.dev (or on this computer, if you opt in) a local heartbeat, a scheduled job on this computer shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) already describes its steps.
+OpenWiz 0.1.1 ("OpenWiz 0.02") is the current release ([v0.1.1](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.1), published 2026-12-01). In 0.1.1 the automatic fleet also runs on this computer or on boat.dev: on this computer it starts in your session, and on boat.dev (or on this computer, if you opt in) a local heartbeat, a scheduled job on this computer shown first and installed on your yes, checks GitHub every ten minutes and starts or wakes the fleet only when work is due. The [install guide](docs/install.md) describes its steps.
+
+### OpenWiz 0.1.0
+
+OpenWiz 0.1.0 ("OpenWiz 0.01") is the previous release. Its commands are the [install guide's 0.1.0 steps](docs/install.md#openwiz-010). In 0.1.0 the automatic fleet runs in CloudRoom; without CloudRoom you plan, start each builder by hand on this computer or on boat.dev, and review its pull request yourself.
 
 ## How it works
 

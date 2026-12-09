@@ -8,7 +8,7 @@ pub(crate) mod no_checks;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
@@ -195,18 +195,22 @@ fn stage(test: &str, base: &str, extra: Vec<Value>) -> PathBuf {
     path
 }
 
+fn invoke(dir: &Path, path: &str, args: &[&str]) -> Output {
+    Command::new(openwiz_release())
+        .arg("fleets")
+        .args(args)
+        .env("PATH", path)
+        .env("OPENWIZ_FIXTURE_PROGRAM", dir.join("room-cli"))
+        .current_dir(dir)
+        .output()
+        .expect("run openwiz")
+}
+
 fn run(test: &str, base: &str, extra: Vec<Value>, args: &[&str]) -> Ran {
     let scenario = stage(test, base, extra);
     let (dir, path) = fakes_on_path(&format!("a4-{test}"));
     fs::write(dir.join("fake-gh.scenario"), scenario.to_str().unwrap()).unwrap();
-    let out = Command::new(openwiz_release())
-        .arg("fleets")
-        .args(args)
-        .env("PATH", &path)
-        .env("OPENWIZ_FIXTURE_PROGRAM", dir.join("room-cli"))
-        .current_dir(&dir)
-        .output()
-        .expect("run openwiz");
+    let out = invoke(&dir, &path, args);
     let gh: Vec<Vec<String>> = fs::read_to_string(dir.join("gh-invocations.log"))
         .unwrap_or_default()
         .lines()
@@ -329,6 +333,50 @@ fn the_complete_scenario_prints_the_contracts_first_example() {
     let (doc, ran) = complete("example-one");
     assert_eq!(doc, example_one(&doc["freshness"]["snapshot_at"]));
     assert_eq!(ran.left, FAKE_GH_FILES, "room-cli was called");
+}
+
+#[test]
+fn every_read_id_is_its_place_in_the_reads() {
+    let (doc, _) = complete("read-order");
+    let ids: Vec<&str> = doc["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.is_empty());
+    assert_eq!(
+        ids,
+        (1..=ids.len()).map(|n| format!("r{n}")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn retry_after_a_failed_read_preserves_existing_data() {
+    let failure = stage("retry-failure", "checks-fail", vec![]);
+    let healthy = stage("retry-healthy", "complete", vec![]);
+    let (dir, path) = fakes_on_path("a4-read-retry");
+    let selector = dir.join("fake-gh.scenario");
+    let existing = dir.join("existing.json");
+    let contents = br#"{"saved":"synthetic"}"#;
+    fs::write(&existing, contents).unwrap();
+
+    fs::write(&selector, failure.to_str().unwrap()).unwrap();
+    let first = invoke(&dir, &path, &["--json"]);
+    assert!(first.status.success());
+    assert!(first.stderr.is_empty());
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first["coverage"], json!({"state": "partial"}));
+    assert_eq!(ticket(&first, 903)["state"], json!({"unread": ["r13"]}));
+    assert_eq!(fs::read(&existing).unwrap(), contents);
+
+    fs::write(&selector, healthy.to_str().unwrap()).unwrap();
+    let retry = invoke(&dir, &path, &["--json"]);
+    assert!(retry.status.success());
+    assert!(retry.stderr.is_empty());
+    let retry: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(retry, example_one(&retry["freshness"]["snapshot_at"]));
+    assert_eq!(fs::read(existing).unwrap(), contents);
 }
 
 #[test]

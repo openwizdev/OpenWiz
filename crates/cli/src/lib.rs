@@ -1,4 +1,5 @@
 pub mod agent_help;
+pub mod context;
 pub mod fleet;
 pub mod fleets;
 pub mod ghost;
@@ -12,6 +13,7 @@ pub mod persona;
 pub mod response;
 mod settings;
 pub mod state;
+pub mod usage;
 pub mod usage_args;
 pub mod usage_history;
 
@@ -277,6 +279,9 @@ pub fn run(
 ) -> i32 {
     if args.first().is_some_and(|a| a == "settings") {
         return settings::run(&args[1..], stdout, stderr);
+    }
+    if args.first().is_some_and(|a| a == "usage") {
+        return usage::run(&args[1..], stdout, stderr);
     }
     if args.first().is_some_and(|a| a == "github") {
         return github_token::run(&args[1..], github_token::Context::system(), stdout, stderr);

@@ -36,6 +36,7 @@ refused before its key goes anywhere. --factory is the explicit, separate
 setting for the factory's public multi-account App and its named installations.
 """
 
+sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "setup"), str(HERE.parent / "install" / "setup")]
 import app

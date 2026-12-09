@@ -657,6 +657,159 @@ Source: synthetic
         answer = self.checked()
         self.assertEqual(answer['results']['harness'], 'harness_unreadable')
 
+    def test_check_with_host_before_prepare_never_mentions_cloudroom(self):
+        for host in ('local', 'boat'):
+            with self.subTest(host=host):
+                self.setUp()
+                done = self.invoke('check', '--host', host)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                answer = json.loads(done.stdout)
+                self.assertEqual(answer['schema'], 'openwiz.setup-check.v1')
+                self.assertEqual(answer.get('host'), host)
+                self.assertEqual(answer['results'], {
+                    'cloudroom': 'cloudroom_not_needed',
+                    'harness': 'harness_unselected',
+                    'personal_github': 'identity_unselected',
+                    'project': 'project_unprepared',
+                    'github_app': 'app_missing',
+                })
+                self.assertEqual(
+                    answer['next']['cloudroom'],
+                    f'None: your agents run on {host}, not CloudRoom, so CloudRoom is not needed.')
+                for component in ('harness', 'personal_github', 'project'):
+                    self.assertIn(f'--host {host}', answer['next'][component])
+                for component, line in answer['next'].items():
+                    if component == 'cloudroom':
+                        continue
+                    self.assertNotRegex(line, r'CloudRoom|cloudroom|room-cli|--answer-thread|--project ')
+
+    def test_check_rejects_invalid_or_mismatched_host(self):
+        for bad in ('cloudroom', 'BAD HOST', 'a' * 41, '-local'):
+            with self.subTest(bad=bad):
+                done = self.invoke('check', f'--host={bad}')
+                self.assertEqual(done.returncode, 5, done.stderr)
+                self.assertEqual(done.stdout, b'')
+        self.prepare_check()
+        self.program('claude', '')
+        same = self.invoke('check', *self.runtime_args, '--openwiz', str(self.openwiz), '--host', 'local')
+        self.assertEqual(same.returncode, 0, same.stderr)
+        for wrong in ('cloud', 'boat'):
+            with self.subTest(wrong=wrong):
+                done = self.invoke('check', *self.runtime_args, '--openwiz', str(self.openwiz), '--host', wrong)
+                self.assertEqual(done.returncode, 5, done.stderr)
+                self.assertEqual(done.stdout, b'')
+
+
+class PackagedStatePath(unittest.TestCase):
+    def test_packaged_store_resolves_its_own_state_root_when_env_is_unset(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            state = base / 'root/state'
+            commit = 'b' * 40
+            setup_dir = state / 'service/builds' / commit / 'runtime/setup'
+            setup_dir.mkdir(parents=True, mode=0o700)
+            (state / 'service/builds' / commit / 'install-manifest.json').write_text('{}\n')
+            (state / 'service/builds' / commit / 'runtime/openwiz-build.txt').write_text(
+                f'openwiz.package.v1\n0.2.0\n{commit}\nsynthetic\n')
+            packaged_store = setup_dir / 'store.py'
+            packaged_store.write_bytes((HERE / 'store.py').read_bytes())
+            home = base / 'empty-home'
+            home.mkdir(mode=0o700)
+            code = ('import importlib.util, sys; '
+                    'spec = importlib.util.spec_from_file_location("pkg_store", sys.argv[1]); '
+                    'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); '
+                    'print(mod.state_path(None))')
+            run = subprocess.run(
+                [sys.executable, '-I', '-B', '-c', code, str(packaged_store)],
+                env={'HOME': str(home), 'PATH': os.environ.get('PATH', '')},
+                capture_output=True, text=True, check=True)
+            self.assertEqual(Path(run.stdout.strip()), state)
+            override = base / 'override-state'
+            run_override = subprocess.run(
+                [sys.executable, '-I', '-B', '-c', code, str(packaged_store)],
+                env={'HOME': str(home), 'OPENWIZ_STATE_DIR': str(override),
+                     'PATH': os.environ.get('PATH', '')},
+                capture_output=True, text=True, check=True)
+            self.assertEqual(Path(run_override.stdout.strip()), override)
+
+    def test_packaged_store_rejects_missing_or_symlinked_markers_and_repo_state(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            commit = 'c' * 40
+            state = base / 'root/state'
+            setup_dir = state / 'service/builds' / commit / 'runtime/setup'
+            setup_dir.mkdir(parents=True, mode=0o700)
+            manifest = state / 'service/builds' / commit / 'install-manifest.json'
+            stamp = state / 'service/builds' / commit / 'runtime/openwiz-build.txt'
+            manifest.write_text('{}\n')
+            stamp.write_text(f'openwiz.package.v1\n0.2.0\n{commit}\nsynthetic\n')
+            script = setup_dir / 'store.py'
+            script.write_text('pass\n')
+            self.assertEqual(setup.store.packaged_state_dir(script), state)
+
+            outside = base / 'outside.json'
+            outside.write_text('{}\n')
+            manifest.unlink()
+            manifest.symlink_to(outside)
+            self.assertIsNone(setup.store.packaged_state_dir(script))
+            manifest.unlink()
+            manifest.write_text('{}\n')
+
+            stamp.unlink()
+            self.assertIsNone(setup.store.packaged_state_dir(script))
+
+            (base / 'repo/.git').mkdir(parents=True, mode=0o700)
+            repo_setup = base / 'repo/state/service/builds' / commit / 'runtime/setup'
+            repo_setup.mkdir(parents=True, mode=0o700)
+            (base / 'repo/state/service/builds' / commit / 'install-manifest.json').write_text('{}\n')
+            (base / 'repo/state/service/builds' / commit / 'runtime/openwiz-build.txt').write_text('openwiz.package.v1\n')
+            repo_script = repo_setup / 'store.py'
+            repo_script.write_text('pass\n')
+            self.assertIsNone(setup.store.packaged_state_dir(repo_script))
+
+
+class PackagedRuntimeNoBytecode(unittest.TestCase):
+    def test_packaged_runtime_scripts_do_not_write_bytecode(self):
+        repo_root = HERE.parent.parent.parent
+        copies = (
+            ('tools/install/install.py', 'install.py'),
+            ('tools/install/setup/setup.py', 'setup/setup.py'),
+            ('tools/install/setup/store.py', 'setup/store.py'),
+            ('tools/install/setup/github_login.py', 'setup/github_login.py'),
+            ('tools/install/cloudroom/cloudroom.py', 'cloudroom/cloudroom.py'),
+            ('tools/github-app/setup.py', 'github-app/setup.py'),
+            ('tools/github-app/app.py', 'github-app/app.py'),
+        )
+        invocations = (
+            ('setup/setup.py', ['check', '--state-dir', '{state}']),
+            ('setup/github_login.py', ['--help']),
+            ('cloudroom/cloudroom.py', ['--help']),
+            ('github-app/setup.py', ['--help']),
+            ('install.py', ['--help']),
+        )
+        for rel_script, raw_args in invocations:
+            with self.subTest(script=rel_script):
+                with tempfile.TemporaryDirectory() as raw:
+                    base = Path(raw).resolve()
+                    runtime = base / 'runtime'
+                    state = base / 'state'
+                    home = base / 'home'
+                    home.mkdir(mode=0o700)
+                    for src_rel, dst_rel in copies:
+                        dst = runtime / dst_rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes((repo_root / src_rel).read_bytes())
+                    args = [a.format(state=state) for a in raw_args]
+                    env = {'HOME': str(home), 'PATH': '/usr/bin:/bin'}
+                    run = subprocess.run(
+                        [sys.executable, '-I', str(runtime / rel_script), *args],
+                        env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+                    caches = sorted(p.relative_to(runtime).as_posix() for p in runtime.rglob('__pycache__'))
+                    pycs = sorted(p.relative_to(runtime).as_posix() for p in runtime.rglob('*.pyc'))
+                    self.assertEqual(caches, [], f'{rel_script} created bytecode directories: {caches}')
+                    self.assertEqual(pycs, [], f'{rel_script} created bytecode files: {pycs}')
+
 
 if __name__ == '__main__':
     unittest.main()

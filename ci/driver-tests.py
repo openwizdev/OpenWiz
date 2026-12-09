@@ -7,6 +7,17 @@ import subprocess
 import sys
 
 DEFAULT_MAX_JOBS = 8
+PRIORITY_TESTS = (
+    'adapters/local/test_driver.py',
+    'adapters/local/test_harnesses.py',
+    'adapters/boat/test_driver.py',
+    'adapters/codex/test_driver.py',
+)
+PRIORITY_RANK = {label: index for index, label in enumerate(PRIORITY_TESTS)}
+
+
+def submit_order(tests):
+    return sorted(tests, key=lambda item: (PRIORITY_RANK.get(item[0], len(PRIORITY_RANK)), item[0]))
 
 
 def default_jobs():
@@ -73,7 +84,7 @@ def main():
     if tests:
         workers = min(args.jobs, len(tests))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {label: pool.submit(run_test, test, root) for label, test in tests}
+            futures = {label: pool.submit(run_test, test, root) for label, test in submit_order(tests)}
             for kind, label, _ in entries:
                 if kind == 'missing':
                     failed.append(label)
