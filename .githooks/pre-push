@@ -29,17 +29,48 @@ MODEL_FAMILY = re.compile(
 )
 
 
-def is_private_closedwiz(url):
+def canonical_destination(url):
     if not url:
-        return False
+        return None
     if '://' in url:
         parsed = urlsplit(url)
         host, path = parsed.hostname, parsed.path
     else:
         match = re.fullmatch(r'(?:[^/@:]+@)?([^/:]+):(.+)', url)
         host, path = match.groups() if match else (None, '')
-    path = path.strip('/').removesuffix('.git').lower()
-    return bool(host and host.lower() == 'github.com' and path == 'jparker2006/closedwiz')
+    if host and host.lower() == 'github.com':
+        return ('github.com', path.strip('/').removesuffix('.git').lower())
+    return ('raw', url.rstrip('/'))
+
+
+def is_private_closedwiz(url):
+    return canonical_destination(url) == ('github.com', 'jparker2006/closedwiz')
+
+
+def destination_remotes(repo, url):
+    target = canonical_destination(url)
+    if not target:
+        return []
+    listed = subprocess.run(
+        ['git', '-C', repo, 'remote'],
+        capture_output=True, text=True, timeout=30,
+    )
+    if listed.returncode != 0:
+        return None
+    matched = []
+    for name in listed.stdout.splitlines():
+        name = name.strip()
+        if not name:
+            continue
+        urls = subprocess.run(
+            ['git', '-C', repo, 'remote', 'get-url', '--push', '--all', name],
+            capture_output=True, text=True, timeout=30,
+        )
+        if urls.returncode != 0:
+            continue
+        if any(canonical_destination(u.strip()) == target for u in urls.stdout.splitlines() if u.strip()):
+            matched.append(name)
+    return matched
 
 
 def is_openwiz_bot(name, email):
@@ -68,14 +99,37 @@ url, repo, head, base = sys.argv[1:5]
 if is_private_closedwiz(url):
     sys.exit(0)
 
-range_args = [head, '--not', '--remotes']
+range_args = [head]
 if base.strip('0'):
     has_base = subprocess.run(
         ['git', '-C', repo, 'cat-file', '-e', f'{base}^{{commit}}'],
         capture_output=True,
     )
     if has_base.returncode == 0:
-        range_args = [f'{base}..{head}']
+        range_args.append(f'^{base}')
+
+try:
+    remotes = destination_remotes(repo, url)
+except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
+    sys.stderr.write(f'pre-push: could not inspect destination remotes ({exc}): push stopped\n')
+    sys.exit(1)
+if remotes is None:
+    sys.stderr.write('pre-push: could not inspect destination remotes: push stopped\n')
+    sys.exit(1)
+if remotes:
+    range_args.append('--not')
+    for remote_name in remotes:
+        if any(ch in remote_name for ch in '*?['):
+            refs = subprocess.run(
+                ['git', '-C', repo, 'for-each-ref', '--format=%(refname)', f'refs/remotes/{remote_name}'],
+                capture_output=True, text=True, timeout=30,
+            )
+            if refs.returncode != 0:
+                sys.stderr.write('pre-push: could not inspect destination remote refs: push stopped\n')
+                sys.exit(1)
+            range_args.extend(r for r in refs.stdout.splitlines() if r)
+        else:
+            range_args.append(f'--remotes={remote_name}')
 
 try:
     res = subprocess.run(
