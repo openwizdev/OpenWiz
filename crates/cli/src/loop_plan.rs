@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 
-use super::{Args, Runner, escape_untrusted as esc};
+use super::{Args, Runner, escape_untrusted as esc, loop_apply};
 
 pub fn run(args: &Args, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let fail =
@@ -1139,84 +1139,8 @@ fn t3_text(report: &Value) -> String {
     out
 }
 
-pub(super) const SCHEDULER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-pub(super) struct Ran {
-    pub ok: bool,
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-pub(super) fn run_scheduler_program(
-    program: &str,
-    args: &[&str],
-    input: Option<&str>,
-) -> Result<Ran, String> {
-    use std::io::Read;
-    use std::process::{Command as Process, Stdio};
-    let shown = format!("{program} {}", args.join(" "));
-    let mut child = Process::new(program)
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{shown}: {e}"))?;
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("{shown}: {e}"))?;
-    }
-    let pipe = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let out = pipe(
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    );
-    let err = pipe(
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    );
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("{shown}: {e}"))? {
-            Some(status) => break status,
-            None if started.elapsed() > SCHEDULER_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{shown}: timed out"));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    };
-    let text =
-        |h: std::thread::JoinHandle<Vec<u8>>| String::from_utf8(h.join().unwrap_or_default());
-    Ok(Ran {
-        ok: status.success(),
-        code: status.code(),
-        stdout: text(out).map_err(|_| format!("{shown}: output is not UTF-8"))?,
-        stderr: text(err).unwrap_or_default(),
-    })
-}
-
 pub(super) fn read_crontab() -> Result<String, String> {
-    let ran = run_scheduler_program("crontab", &["-l"], None)?;
+    let ran = loop_apply::run_scheduler_call(loop_apply::SchedulerCall::CrontabList)?;
     if ran.ok {
         return Ok(ran.stdout);
     }

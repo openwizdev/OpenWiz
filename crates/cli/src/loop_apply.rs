@@ -828,9 +828,104 @@ fn write_unit(dir: &Path, name: &str, bytes: &str) -> std::io::Result<()> {
     done
 }
 
-fn systemd_enabled(timer: &str) -> bool {
-    loop_plan::run_scheduler_program("systemctl", &["--user", "is-enabled", timer], None)
-        .is_ok_and(|r| r.ok && r.stdout.trim() == "enabled")
+#[derive(Clone, Copy)]
+pub(super) enum SchedulerCall<'a> {
+    CrontabList,
+    CrontabInstall(&'a str),
+    SystemdReload,
+    SystemdEnable(&'a str),
+}
+
+pub(super) struct Ran {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+const SCHEDULER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn scheduler_argv(call: SchedulerCall<'_>) -> Option<(&'static str, Vec<String>)> {
+    let fixed = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    match call {
+        SchedulerCall::CrontabList => Some(("crontab", fixed(&["-l"]))),
+        SchedulerCall::CrontabInstall(_) => Some(("crontab", fixed(&["-"]))),
+        SchedulerCall::SystemdReload => Some(("systemctl", fixed(&["--user", "daemon-reload"]))),
+        SchedulerCall::SystemdEnable(id) if openwiz_core::loops::marker::is_id(id) => {
+            let mut argv = fixed(&["--user", "enable", "--now"]);
+            argv.push(cron::timer_name(id));
+            Some(("systemctl", argv))
+        }
+        SchedulerCall::SystemdEnable(_) => None,
+    }
+}
+
+pub(super) fn run_scheduler_call(call: SchedulerCall<'_>) -> Result<Ran, String> {
+    use std::io::Read;
+    let (program, argv) = scheduler_argv(call).ok_or("scheduler call refused")?;
+    let input = match call {
+        SchedulerCall::CrontabInstall(text) => Some(text),
+        _ => None,
+    };
+    let shown = format!("{program} {}", argv.join(" "));
+    let stdin = if input.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    };
+    let mut child = std::process::Command::new(program)
+        .args(&argv)
+        .stdin(stdin)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("{shown}: {e}"))?;
+    }
+    let pipe = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{shown}: {e}"))? {
+            Some(status) => break status,
+            None if started.elapsed() > SCHEDULER_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{shown}: timed out"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let text =
+        |h: std::thread::JoinHandle<Vec<u8>>| String::from_utf8(h.join().unwrap_or_default());
+    Ok(Ran {
+        ok: status.success(),
+        code: status.code(),
+        stdout: text(out).map_err(|_| format!("{shown}: output is not UTF-8"))?,
+        stderr: text(err).unwrap_or_default(),
+    })
 }
 
 fn apply_scheduler(
@@ -844,10 +939,11 @@ fn apply_scheduler(
             "scheduler read failed before changes could be confirmed",
         )
     };
+    let changed = plan.action != cron::Action::Unchanged;
     if runner == Runner::Cron {
         let after = plan.crontab_after.as_deref().unwrap_or_default();
-        if plan.action != cron::Action::Unchanged {
-            let ran = loop_plan::run_scheduler_program("crontab", &["-"], Some(after))
+        if changed {
+            let ran = run_scheduler_call(SchedulerCall::CrontabInstall(after))
                 .map_err(|_| unconfirmed())?;
             if !ran.ok {
                 return Err(unconfirmed());
@@ -856,29 +952,25 @@ fn apply_scheduler(
         return Ok(loop_plan::read_crontab().map_err(|_| unconfirmed())? == after);
     }
     let dir = loop_plan::unit_dir().map_err(|_| unconfirmed())?;
-    let timer = cron::timer_name(&plan.id);
-    if plan.action == cron::Action::Unchanged && systemd_enabled(&timer) {
-        return Ok(true);
+    if changed {
+        for (name, bytes) in &plan.writes {
+            write_unit(&dir, name, bytes).map_err(|_| unconfirmed())?;
+        }
     }
-    for (name, bytes) in &plan.writes {
-        write_unit(&dir, name, bytes).map_err(|_| unconfirmed())?;
-    }
-    for step in [
-        &["--user", "daemon-reload"][..],
-        &["--user", "enable", "--now", &timer],
+    for call in [
+        SchedulerCall::SystemdReload,
+        SchedulerCall::SystemdEnable(&plan.id),
     ] {
-        let ran =
-            loop_plan::run_scheduler_program("systemctl", step, None).map_err(|_| unconfirmed())?;
+        let ran = run_scheduler_call(call).map_err(|_| unconfirmed())?;
         if !ran.ok {
             return Err(unconfirmed());
         }
     }
     let units = loop_plan::read_units(&dir).map_err(|_| unconfirmed())?;
-    let files_match = plan
+    Ok(plan
         .writes
         .iter()
-        .all(|(name, bytes)| units.get(name).cloned().flatten().as_deref() == Some(bytes));
-    Ok(files_match && systemd_enabled(&timer))
+        .all(|(name, bytes)| units.get(name).cloned().flatten().as_deref() == Some(bytes)))
 }
 
 pub fn run_scheduler(

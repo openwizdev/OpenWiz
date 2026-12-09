@@ -208,10 +208,13 @@ openwiz loop apply <id> --runner cron|systemd --project <dir> --from <path> --st
   daemon-reload` and `systemctl --user enable --now wizloop-<id>.timer`. A
   duplicate marker, or a `wizloop-<id>` unit without this loop's marker, refuses
   with `cron-marker`. Every other crontab line and unit file stays byte-identical.
-  A matching job or pair is not rewritten. Apply reads the crontab or units, and
-  `systemctl --user is-enabled`, back before it reports `created`, `updated` or
-  `unchanged` (exit 0); an unconfirmed read-back is `failed` (exit 5). Each
-  scheduler program call has a 30-second limit.
+  A matching job or pair is not rewritten. Apply reads the crontab or the unit
+  pair back before it reports `created`, `updated` or `unchanged` (exit 0); an
+  unconfirmed read-back is `failed` (exit 5). For systemd, every apply runs
+  `daemon-reload` and `enable --now`, also for a matching pair, so a retry after
+  a failed call enables the timer without rewriting the pair. Apply starts only
+  `crontab -l`, `crontab -` and those two `systemctl --user` forms, each with a
+  30-second limit.
 - **One-shot timers.** An `in` timer keeps the deadline already in its owned
   timer while the binding's loop hash still matches, so a retry never moves it.
 - **JSON reports.** With `--json`, `plan` prints `openwiz.loop-cron-plan.v1`
