@@ -17,7 +17,7 @@ GH = "https://github.com/example-owner/example-repo"
 MILESTONES = ("api --paginate repos/{owner}/{repo}/milestones?state=all&per_page=100"
               " --jq .[] | {number, title, description, html_url}")
 HEADS = "api --paginate repos/{owner}/{repo}/git/matching-refs/heads/release- --jq .[].ref"
-TAGS = "api --paginate repos/jparker2006/OpenWiz/git/matching-refs/tags/v --jq .[].ref"
+TAGS = "api --paginate repos/openwizdev/OpenWiz/git/matching-refs/tags/v --jq .[].ref"
 
 
 def issues(milestone):
@@ -161,7 +161,7 @@ class RepositorySettings(Case):
         r = self.run_roadmap(None, "--public-repo", "synthetic-owner/public-repo",
                              env={"FAKE_GH_PUBLIC": "synthetic-owner/public-repo"})
         self.assertEqual((r.code, r.err), (0, ""))
-        self.assertEqual(r.calls, [TAGS.replace("jparker2006/OpenWiz", "synthetic-owner/public-repo")
+        self.assertEqual(r.calls, [TAGS.replace("openwizdev/OpenWiz", "synthetic-owner/public-repo")
                                    if c == TAGS else c for c in CALLS])
         self.assertEqual(self.read(self.public), PUBLIC)
 
@@ -169,6 +169,9 @@ class RepositorySettings(Case):
         r = self.run_roadmap()
         self.assertEqual((r.code, r.err), (0, ""))
         self.assertIn(TAGS, r.calls)
+        help_out = subprocess.run([sys.executable, "-I", str(SCRIPT), "--help"],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertIn("default openwizdev/OpenWiz", help_out)
 
     def test_a_bad_public_repo_is_refused_before_any_read(self):
         for bad in ("synthetic-owner", "a/b/c", "{owner}/{repo}", "synthetic owner/repo",
@@ -503,7 +506,7 @@ class FailsClosed(Case):
         for planted, path in (
             ("milestones?state", "repos/{owner}/{repo}/milestones?state=all&per_page=100"),
             ("heads/release-", "repos/{owner}/{repo}/git/matching-refs/heads/release-"),
-            ("tags/v", "repos/jparker2006/OpenWiz/git/matching-refs/tags/v"),
+            ("tags/v", "repos/openwizdev/OpenWiz/git/matching-refs/tags/v"),
             ("issues?milestone=4&", "repos/{owner}/{repo}/issues?milestone=4&state=all&per_page=100"),
             ("issues/31 ", "repos/{owner}/{repo}/issues/31"),
         ):
