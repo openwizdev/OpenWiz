@@ -125,6 +125,7 @@ git -C "$work" reset --hard -q "$clean"
 if bot_commit "$work" --allow-empty -m '#5682: trailerless bot commit' > "$tmp/refusal" 2>&1; then
   fail 'openwiz[bot] non-merge commit without Built-by trailer must stop the commit'
 fi
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal from commit-msg'; }
 [ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
   fail 'refused trailerless openwiz[bot] commit still moved HEAD'
 
@@ -133,6 +134,7 @@ if bot_commit "$work" --allow-empty \
     -m 'Body paragraph without trailer block.' > "$tmp/refusal" 2>&1; then
   fail 'openwiz[bot] commit with Built-by only outside trailer block must stop the commit'
 fi
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal for body-only Built-by'; }
 [ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
   fail 'refused body-only Built-by commit still moved HEAD'
 
@@ -141,6 +143,7 @@ if WIZ_BUILT_BY='gemini-4-neon' bot_commit "$work" --allow-empty \
     -m 'Built-by: unknown-bot' > "$tmp/refusal" 2>&1; then
   fail 'openwiz[bot] commit with unrecognized Built-by family must stop the commit'
 fi
+grep -q 'names no recognized model family' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected unrecognized-family refusal from commit-msg'; }
 [ "$(git -C "$work" rev-parse HEAD)" = "$clean" ] ||
   fail 'refused unrecognized Built-by commit still moved HEAD'
 
@@ -148,6 +151,7 @@ if WIZ_BUILT_BY='unknown-bot' bot_commit "$work" --allow-empty \
     -m '#5682: unrecognized env model' > "$tmp/refusal" 2>&1; then
   fail 'unrecognized WIZ_BUILT_BY must not satisfy commit-msg'
 fi
+grep -q 'WIZ_BUILT_BY names no recognized model family' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected WIZ_BUILT_BY refusal from commit-msg'; }
 if git -C "$work" config --local --get openwiz.builtBy >/dev/null 2>&1; then
   fail 'unrecognized WIZ_BUILT_BY must not be persisted to openwiz.builtBy'
 fi
@@ -157,6 +161,7 @@ if WIZ_BUILT_BY="$bad_multiline" bot_commit "$work" --allow-empty \
     -m '#5682: multiline env model' > "$tmp/refusal" 2>&1; then
   fail 'multiline WIZ_BUILT_BY must be refused'
 fi
+grep -q 'WIZ_BUILT_BY names no recognized model family' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected multiline WIZ_BUILT_BY refusal'; }
 if git -C "$work" config --local --get openwiz.builtBy >/dev/null 2>&1; then
   fail 'multiline WIZ_BUILT_BY must not be persisted to openwiz.builtBy'
 fi
@@ -231,42 +236,46 @@ git -C "$spoof_bot" remote add origin 'https://synthetic.invalid/user@github.com
 if bot_commit "$spoof_bot" --allow-empty -m 'Spoofed origin bot commit' > "$tmp/refusal" 2>&1; then
   fail 'spoofed ClosedWiz origin must not bypass commit-msg'
 fi
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal on spoofed origin'; }
 echo 'ok: commit-msg persists openwiz.builtBy across fresh shells and enforces openwiz[bot] trailers'
 
-git -C "$work" push fixture "$bot_merge_head:refs/heads/keep" ||
+git -C "$work" push fixture "$bot_merge_head:refs/heads/bot-keep" ||
   fail 'pre-push must accept openwiz[bot] merge commit over valid parents'
 
 git -C "$work" reset --hard -q "$bot_merge_head"
 bot_commit "$work" --no-verify --allow-empty -q -m '#5682: bypassed trailerless bot commit'
-bad_bot="$(git -C "$work" rev-parse HEAD)"
-if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+if git -C "$work" push fixture HEAD:refs/heads/bot-keep > "$tmp/refusal" 2>&1; then
   fail 'pre-push must refuse outgoing openwiz[bot] non-merge commit without Built-by trailer'
 fi
-[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$bot_merge_head" ] ||
-  fail 'refused trailerless openwiz[bot] push still updated keep'
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal from pre-push'; }
+[ "$(git -C "$remote" rev-parse refs/heads/bot-keep)" = "$bot_merge_head" ] ||
+  fail 'refused trailerless openwiz[bot] push still updated bot-keep'
 
 bot_commit "$work" --allow-empty -q -m '#5682: valid head over bad ancestor' -m 'Built-by: gemini-4-neon'
-if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+if git -C "$work" push fixture HEAD:refs/heads/bot-keep > "$tmp/refusal" 2>&1; then
   fail 'pre-push must refuse earlier unpushed trailerless openwiz[bot] commit under valid head'
 fi
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal on ancestor commit'; }
 if git -C "$work" push fixture HEAD:refs/heads/new-bot-branch > "$tmp/refusal" 2>&1; then
   fail 'pre-push must refuse new branch carrying trailerless openwiz[bot] commit'
 fi
-[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$bot_merge_head" ] ||
-  fail 'refused ancestor openwiz[bot] push still updated keep'
+grep -q 'missing a Built-by: or Fixed-by:' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected missing-trailer refusal on new branch'; }
+[ "$(git -C "$remote" rev-parse refs/heads/bot-keep)" = "$bot_merge_head" ] ||
+  fail 'refused ancestor openwiz[bot] push still updated bot-keep'
 
 git -C "$work" reset --hard -q "$bot_merge_head"
 bot_commit "$work" --no-verify --allow-empty -q -m '#5682: bad family' -m 'Built-by: unknown-bot'
-if git -C "$work" push fixture HEAD:refs/heads/keep > "$tmp/refusal" 2>&1; then
+if git -C "$work" push fixture HEAD:refs/heads/bot-keep > "$tmp/refusal" 2>&1; then
   fail 'pre-push must refuse openwiz[bot] commit with unrecognized Built-by family'
 fi
+grep -q 'names no recognized model family' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected unrecognized-family refusal from pre-push'; }
 
 git -C "$work" reset --hard -q "$bot_merge_head"
 bot_commit "$work" --allow-empty -q -m '#5682: valid built-by push' -m 'Built-by: gemini-4-neon'
 bot_commit "$work" --allow-empty -q -m '#5682: valid fixed-by push' -m 'Fixed-by: OpenAI Codex sol-medium'
 good_bot="$(git -C "$work" rev-parse HEAD)"
-git -C "$work" push fixture HEAD:refs/heads/keep ||
+git -C "$work" push fixture HEAD:refs/heads/bot-keep ||
   fail 'pre-push must accept openwiz[bot] commits with valid Built-by and Fixed-by trailers'
-[ "$(git -C "$remote" rev-parse refs/heads/keep)" = "$good_bot" ] ||
-  fail 'valid openwiz[bot] push did not update keep'
+[ "$(git -C "$remote" rev-parse refs/heads/bot-keep)" = "$good_bot" ] ||
+  fail 'valid openwiz[bot] push did not update bot-keep'
 echo 'ok: pre-push enforces Built-by/Fixed-by model-family trailers on outgoing openwiz[bot] non-merge commits'
