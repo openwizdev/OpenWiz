@@ -170,11 +170,18 @@ def preflight(host, which, disk):
 def check_fresh_private(folder):
     folder = Path(folder)
     installer.require(folder.is_absolute(), 'the download folder must be an absolute path')
+    installer.require('..' not in folder.parts and '.' not in folder.parts,
+                      'the download folder must be an absolute plain path')
     if os.path.lexists(folder):
-        installer.require(not folder.is_symlink() and folder.is_dir() and not any(folder.iterdir()),
+        installer.require(not folder.is_symlink() and folder.is_dir(),
                           'the download folder must be new or empty')
+        installer.path_guard(folder)
         installer.private(folder)
+        installer.require(stat.S_IMODE(folder.lstat().st_mode) == 0o700,
+                          'path must be private, owned and have the expected type')
+        installer.require(not any(folder.iterdir()), 'the download folder must be new or empty')
     else:
+        installer.path_guard(folder)
         installer.require(folder.parent.is_dir(), 'the download folder parent must exist')
     return folder
 
