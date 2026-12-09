@@ -210,33 +210,6 @@ class Install(Bundles):
         self.run_install(b)
         self.assertEqual(os.readlink(self.root / 'current'), str(self.root / 'state/service/builds' / ('2' * 40)))
 
-    def test_sync_files_false_skips_fsync_only_when_staging(self):
-        spec = importlib.util.spec_from_file_location('installer_sync', HERE / 'install.py')
-        installer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(installer)
-        b = self.bundle(source='3' * 40, version='0.1.3')
-        calls = []
-        real_fsync = installer.os.fsync
-
-        def recording(fd):
-            calls.append(fd)
-            return real_fsync(fd)
-
-        installer.os.fsync = recording
-        try:
-            stage_root = self.base / 'stage-nosync'
-            res = installer.install(b[0], b[1], sha(b[0].read_bytes()), stage_root, TARGETS[2],
-                                    stage_only=True, sync_files=False)
-            self.assertFalse(res['activated'])
-            self.assertEqual(calls, [])
-            live_root = self.base / 'live-durability'
-            live = installer.install(b[0], b[1], sha(b[0].read_bytes()), live_root, TARGETS[2],
-                                     stage_only=False, sync_files=False)
-            self.assertTrue(live['activated'])
-            self.assertGreater(len(calls), 0)
-        finally:
-            installer.os.fsync = real_fsync
-
 
 SKILLS = {'runtime/skills/grill/SKILL.md': b'---\nname: grill\n---\nSynthetic grill.\n',
           'runtime/skills/setup/SKILL.md': b'---\nname: setup\n---\nSynthetic setup.\n',

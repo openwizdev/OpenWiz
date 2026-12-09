@@ -2958,5 +2958,116 @@ class EarlyPublish(World):
         self.assertEqual([c for c in self.calls() if c['action'] == 'release'], [])
 
 
+class StagingSync(World):
+    def _single_bundle(self, version=VERSION):
+        folder = self.artifacts(version=version, folder=self.root / f'artifacts-{version}')
+        target = LINUX
+        manifest = folder / f'openwiz-{version}-{target}.manifest.json'
+        archive = folder / f'openwiz-{version}-{target}.tar.gz'
+        return manifest, archive, sha(manifest.read_bytes()), target
+
+    def test_sync_files_false_skips_fsync_only_when_staging(self):
+        manifest, archive, checksum, target = self._single_bundle()
+        probe = (
+            'import json, os, pathlib, sys; '
+            'sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); '
+            'import install as installer, candidate; '
+            'calls = []; real = os.fsync; '
+            'os.fsync = lambda fd: (calls.append(fd), real(fd))[1]; '
+            'm, a, c, t, root = sys.argv[3:8]; '
+            'keep = pathlib.Path(root) / "keep"; keep.mkdir(); '
+            'staged = candidate.stage(pathlib.Path(m), pathlib.Path(a), c, t, keep=keep); '
+            'stage_calls = len(calls); '
+            'live_root = pathlib.Path(root) / "live"; '
+            'live = installer.install(m, a, c, live_root, t, stage_only=False, sync_files=False); '
+            'print(json.dumps({"stage_calls": stage_calls, "staged_exists": staged.is_dir(), '
+            '"live_calls": len(calls) - stage_calls, "activated": live["activated"], '
+            '"current": os.readlink(live_root / "current")}))'
+        )
+        out = subprocess.check_output(
+            [sys.executable, '-I', '-c', probe, str(ROOT / 'tools/install'), str(HERE),
+             str(manifest), str(archive), checksum, target, str(self.root)],
+            text=True,
+        )
+        data = json.loads(out)
+        self.assertEqual(data['stage_calls'], 0)
+        self.assertTrue(data['staged_exists'])
+        self.assertGreater(data['live_calls'], 0)
+        self.assertTrue(data['activated'])
+        self.assertTrue(data['current'].endswith(self.head))
+
+    def test_staging_and_live_failure_paths_keep_existing_data_for_safe_retry(self):
+        manifest_a, archive_a, checksum_a, target = self._single_bundle(version='0.0.98')
+        (self.repo / 'README.md').write_text('Synthetic second build.\n')
+        self.git(self.repo, 'add', 'README.md')
+        self.git(self.repo, 'commit', '-m', 'Synthetic second build')
+        self.head = self.git(self.repo, 'rev-parse', 'HEAD')
+        manifest_b, archive_b, checksum_b, _ = self._single_bundle(version='0.0.99')
+
+        probe = (
+            'import json, os, pathlib, sys; '
+            'sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); '
+            'import install as installer, candidate; '
+            'ma, aa, ca, mb, ab, cb, t, root = sys.argv[3:11]; '
+            'root = pathlib.Path(root); live_root = root / "live"; '
+            'first = installer.install(ma, aa, ca, live_root, t, stage_only=False); '
+            'orig_link = os.readlink(live_root / "current"); '
+            'orig_manifest = (pathlib.Path(orig_link) / "install-manifest.json").read_bytes(); '
+            'orig_assets = {a["path"]: (pathlib.Path(orig_link) / a["path"]).read_bytes() '
+            'for a in json.loads(orig_manifest)["assets"]}; '
+            'bad_archive = root / "corrupt.tar.gz"; bad_archive.write_bytes(b"truncated"); '
+            'read_failed = False\n'
+            'try:\n'
+            '    installer.install(mb, bad_archive, cb, live_root, t, stage_only=False, sync_files=False)\n'
+            'except installer.Refused:\n'
+            '    read_failed = True\n'
+            'real_fsync = os.fsync\n'
+            'def fail_fsync(fd):\n'
+            '    raise OSError("simulated partial write")\n'
+            'os.fsync = fail_fsync\n'
+            'write_failed = False\n'
+            'try:\n'
+            '    installer.install(mb, ab, cb, live_root, t, stage_only=False, sync_files=False)\n'
+            'except OSError:\n'
+            '    write_failed = True\n'
+            'finally:\n'
+            '    os.fsync = real_fsync\n'
+            'builds_dir = live_root / "state/service/builds"\n'
+            'leftover_stage = [p.name for p in builds_dir.iterdir() if p.name.startswith(".stage-")]\n'
+            'preserved = (os.readlink(live_root / "current") == orig_link '
+            'and (pathlib.Path(orig_link) / "install-manifest.json").read_bytes() == orig_manifest '
+            'and all((pathlib.Path(orig_link) / p).read_bytes() == b for p, b in orig_assets.items()))\n'
+            'retry = installer.install(mb, ab, cb, live_root, t, stage_only=False, sync_files=False)\n'
+            'keep = root / "stage-keep"; keep.mkdir()\n'
+            'stage_blocked = False\n'
+            'try:\n'
+            '    candidate.stage(pathlib.Path(mb), bad_archive, cb, t, keep=keep)\n'
+            'except candidate.Blocked as exc:\n'
+            '    stage_blocked = exc.reasons == ["artifact_archive"]\n'
+            'leftover_keep = list(keep.iterdir())\n'
+            'stage_retry = candidate.stage(pathlib.Path(mb), pathlib.Path(ab), cb, t, keep=keep)\n'
+            'print(json.dumps({"read_failed": read_failed, "write_failed": write_failed, '
+            '"leftover_stage": leftover_stage, "preserved": preserved, '
+            '"retry_current": os.readlink(live_root / "current"), "retry_build": retry["build"], '
+            '"stage_blocked": stage_blocked, "leftover_keep": len(leftover_keep), '
+            '"stage_retry_exists": stage_retry.is_dir()}))'
+        )
+        out = subprocess.check_output(
+            [sys.executable, '-I', '-c', probe, str(ROOT / 'tools/install'), str(HERE),
+             str(manifest_a), str(archive_a), checksum_a, str(manifest_b), str(archive_b), checksum_b,
+             target, str(self.root)],
+            text=True,
+        )
+        data = json.loads(out)
+        self.assertTrue(data['read_failed'])
+        self.assertTrue(data['write_failed'])
+        self.assertEqual(data['leftover_stage'], [])
+        self.assertTrue(data['preserved'])
+        self.assertEqual(data['retry_current'], data['retry_build'])
+        self.assertTrue(data['stage_blocked'])
+        self.assertEqual(data['leftover_keep'], 0)
+        self.assertTrue(data['stage_retry_exists'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
