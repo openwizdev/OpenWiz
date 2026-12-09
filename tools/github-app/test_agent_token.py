@@ -2684,6 +2684,35 @@ class ActionsRoute(unittest.TestCase):
             self.assertNotIn(TOKEN.encode(), raw)
 
 
+class KeygenReuse(unittest.TestCase):
+    def test_actions_failure_cases_skip_live_genpkey_while_sealed_runs_real_genpkey(self):
+        real_run = subprocess.run
+        genpkey_calls = []
+
+        def spy(args, *a, **kw):
+            if isinstance(args, (list, tuple)) and "genpkey" in args:
+                genpkey_calls.append(args)
+            return real_run(args, *a, **kw)
+
+        case = ActionsRoute("test_actions_failures_fall_back_with_right_reason")
+        case.setUp()
+        try:
+            with mock.patch.object(case.helper.subprocess, "run", side_effect=spy):
+                case.test_actions_failures_fall_back_with_right_reason()
+        finally:
+            case.doCleanups()
+        self.assertEqual(genpkey_calls, [])
+        self.assertTrue(getattr(Helper, "use_cached_key", False))
+        self.assertFalse(getattr(Sealed, "use_cached_key", True))
+
+        sealed = Sealed("test_the_private_key_is_only_ever_in_memory_and_a_pipe")
+        sealed.setUp()
+        try:
+            sealed.test_the_private_key_is_only_ever_in_memory_and_a_pipe()
+        finally:
+            sealed.doCleanups()
+
+
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
     SUPPORT.self_signed_tls("github.com")

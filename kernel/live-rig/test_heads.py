@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -566,6 +567,58 @@ class Heads(unittest.TestCase):
             'Cursor': {'id': 'DW4L', 'ticket': 1995, 'pr': 2021, 'listing': 'cursor-cloud-agents'},
             'Factory': {'id': 'DW6L', 'ticket': 1999, 'pr': 2022, 'listing': 'factory'},
             'Pane': {'id': 'DW7L', 'ticket': 2001, 'pr': 2029, 'listing': 'pane'}})
+
+
+class ParallelRunner(unittest.TestCase):
+    def test_dynamic_runner_covers_every_test_once_and_fails_closed(self):
+        discover = globals().get('discover_tests')
+        self.assertIsNotNone(discover)
+        planned = discover()
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = []
+
+        def walk(item):
+            if isinstance(item, unittest.TestSuite):
+                for sub in item:
+                    walk(sub)
+            else:
+                expected.append(item.id().removeprefix(f'{item.__module__}.'))
+
+        walk(suite)
+        self.assertEqual(len(planned), len(set(planned)))
+        self.assertEqual(set(planned), set(expected))
+        seen = []
+
+        def ok_runner(name):
+            seen.append(name)
+            return subprocess.CompletedProcess([name], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
+
+        self.assertEqual(run_parallel(names=['a', 'b', 'c'], runner=ok_runner, workers=2,
+                                      out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(set(seen), {'a', 'b', 'c'})
+
+        def fail_runner(name):
+            code = 1 if name == 'b' else 0
+            stderr = 'Ran 1 test in 0.001s\n\nFAILED\n' if code else 'Ran 1 test in 0.001s\n\nOK\n'
+            return subprocess.CompletedProcess([name], code, '', stderr)
+
+        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=fail_runner, workers=2,
+                                         out=io.StringIO(), err=io.StringIO()), 0)
+
+        def abort_runner(name):
+            if name == 'b':
+                raise subprocess.TimeoutExpired([name], 1)
+            return subprocess.CompletedProcess([name], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
+
+        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=abort_runner, workers=2,
+                                         out=io.StringIO(), err=io.StringIO()), 0)
+
+        def silent_drop_runner(name):
+            stderr = '' if name == 'b' else 'Ran 1 test in 0.001s\n\nOK\n'
+            return subprocess.CompletedProcess([name], 0, '', stderr)
+
+        self.assertNotEqual(run_parallel(names=['a', 'b'], runner=silent_drop_runner, workers=2,
+                                         out=io.StringIO(), err=io.StringIO()), 0)
 
 
 def run_parallel():

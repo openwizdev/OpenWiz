@@ -117,5 +117,64 @@ class Rehearse(unittest.TestCase):
         self.assertIn("boat is on the stranger's PATH", err.getvalue())
 
 
+class ParallelRunner(unittest.TestCase):
+    def test_parallel_runner_covers_every_test_and_break_once_and_fails_closed(self):
+        discover = globals().get('discover_tasks')
+        runner_fn = globals().get('run_parallel')
+        self.assertIsNotNone(discover)
+        self.assertIsNotNone(runner_fn)
+        planned = discover()
+        self.assertEqual(len(planned), len(set(planned)))
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = []
+
+        def walk(item):
+            if isinstance(item, unittest.TestSuite):
+                for sub in item:
+                    walk(sub)
+            else:
+                tid = item.id().removeprefix(f'{item.__module__}.')
+                if tid == 'Rehearse.test_each_planted_break_fails_its_named_step':
+                    expected.extend((tid, planted) for planted in BREAKS)
+                else:
+                    expected.append((tid, None))
+
+        walk(suite)
+        self.assertEqual(set(planned), set(expected))
+        seen = []
+
+        def ok_runner(task):
+            seen.append(task)
+            return subprocess.CompletedProcess([task[0]], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
+
+        sample = [('a', None), ('b', 'x'), ('b', 'y')]
+        self.assertEqual(runner_fn(tasks=sample, runner=ok_runner, workers=2,
+                                   out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(set(seen), set(sample))
+
+        def fail_runner(task):
+            code = 1 if task == ('b', 'x') else 0
+            stderr = 'Ran 1 test in 0.001s\n\nFAILED\n' if code else 'Ran 1 test in 0.001s\n\nOK\n'
+            return subprocess.CompletedProcess([task[0]], code, '', stderr)
+
+        self.assertNotEqual(runner_fn(tasks=sample, runner=fail_runner, workers=2,
+                                      out=io.StringIO(), err=io.StringIO()), 0)
+
+        def abort_runner(task):
+            if task == ('b', 'x'):
+                raise subprocess.TimeoutExpired([task[0]], 1)
+            return subprocess.CompletedProcess([task[0]], 0, '', 'Ran 1 test in 0.001s\n\nOK\n')
+
+        self.assertNotEqual(runner_fn(tasks=sample, runner=abort_runner, workers=2,
+                                      out=io.StringIO(), err=io.StringIO()), 0)
+
+        def silent_drop_runner(task):
+            stderr = '' if task == ('b', 'x') else 'Ran 1 test in 0.001s\n\nOK\n'
+            return subprocess.CompletedProcess([task[0]], 0, '', stderr)
+
+        self.assertNotEqual(runner_fn(tasks=sample, runner=silent_drop_runner, workers=2,
+                                      out=io.StringIO(), err=io.StringIO()), 0)
+
+
 if __name__ == '__main__':
     unittest.main()
