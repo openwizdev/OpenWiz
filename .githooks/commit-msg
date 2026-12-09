@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+msg_file="${1:-}"
+say() { printf 'commit-msg: %s\n' "$*" >&2; }
+
+if [ -z "$msg_file" ] || [ ! -r "$msg_file" ]; then
+  say "missing commit message file: commit stopped"
+  exit 1
+fi
+
+origin_url="$(git remote get-url origin 2>/dev/null || true)"
+if [ -n "$origin_url" ]; then
+  if python3 -I - "$origin_url" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+url = sys.argv[1]
+if '://' in url:
+    parsed = urlsplit(url)
+    host, path = parsed.hostname, parsed.path
+else:
+    match = re.fullmatch(r'(?:[^/@:]+@)?([^/:]+):(.+)', url)
+    host, path = match.groups() if match else (None, '')
+path = path.strip('/').removesuffix('.git').lower()
+sys.exit(0 if host and host.lower() == 'github.com' and path == 'jparker2006/closedwiz' else 1)
+PY
+  then
+    exit 0
+  fi
+fi
+
+privacy_check="$(cd "$(dirname "$0")/.." && pwd -P)/tools/privacy-check/check.py"
+if [ ! -r "$privacy_check" ]; then
+  say "privacy checker unavailable: commit stopped"
+  exit 1
+fi
+
+if [ -n "${OPENWIZ_PRIVACY_LITERALS:-}" ]; then
+  set -- --literals "$OPENWIZ_PRIVACY_LITERALS" --require-literals --body-file "$msg_file"
+else
+  set -- --body-file "$msg_file"
+fi
+
+if ! output="$(python3 -I "$privacy_check" "$@" 2>&1)"; then
+  printf '%s\n' "$output" >&2
+  say "privacy check refused commit message: remove non-noreply emails (such as vendor Co-Authored-By trailers) or private text"
+  exit 1
+fi
