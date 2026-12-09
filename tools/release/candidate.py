@@ -1357,7 +1357,7 @@ def pin_reasons(body, work, own=None, client=None):
         return ['pins_kit_schema_missing']
     if schema_kind != 'ok':
         return ['pins_kit_schema_missing']
-    http = client if client is not None else fetcher.Client()
+    http = client if client is not None else fetcher.Client(None)
     for package, publisher, evidence in parsed:
         driver = package['driver']
         try:
