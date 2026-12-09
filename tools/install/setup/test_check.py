@@ -488,6 +488,17 @@ class HostSetup(HostFixtureCase):
                 self.assertTrue(done.stderr.decode().endswith(
                     f'error: the following arguments are required: {missing}\n'), done.stderr)
 
+    def test_prepare_help_marks_cloudroom_ids_optional(self):
+        for argv in (('--help',), ('-h',), ('--host', 'cloud', '--help')):
+            with self.subTest(argv=argv):
+                done = self.invoke('prepare', *argv)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                out = ' '.join(done.stdout.decode().split())
+                self.assertIn('[--project PROJECT]', out)
+                self.assertIn('[--answer-thread ANSWER_THREAD]', out)
+                self.assertIn('CloudRoom project id (required only when --host is cloud)', out)
+                self.assertIn('CloudRoom answer thread id (required only when --host is cloud)', out)
+
 
 class HostCheck(HostFixtureCase):
     def program(self, name, code):

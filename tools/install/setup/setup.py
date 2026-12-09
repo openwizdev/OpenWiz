@@ -823,10 +823,11 @@ def main():
         command.add_argument('--runtime', help='installed runtime directory (default: this packaged runtime)')
     p = commands.choices['prepare']
     p.add_argument('--repository', required=True)
-    cloud_only = [p.add_argument('--project')]
+    cloud_only = [p.add_argument('--project', help='CloudRoom project id (required only when --host is cloud)')]
     p.add_argument('--operator', required=True)
     p.add_argument('--service-issue', type=int, required=True)
-    cloud_only.append(p.add_argument('--answer-thread'))
+    cloud_only.append(p.add_argument('--answer-thread',
+                                     help='CloudRoom answer thread id (required only when --host is cloud)'))
     p.add_argument('--host', default='cloud', help='where the agents run (default: cloud)')
     p.add_argument('--harness', required=True)
     p.add_argument('--model', required=True)
@@ -838,10 +839,13 @@ def main():
     c.add_argument('--openwiz', help='installed openwiz CLI (default: this package\'s)')
     c.add_argument('--api-base', default=API, help='GitHub API; loopback HTTP for synthetic tests only')
     if sys.argv[1:2] == ['prepare']:
+        rest = sys.argv[2:]
+        before_end = rest[:rest.index('--')] if '--' in rest else rest
+        help_requested = any(arg in ('-h', '--help') for arg in before_end)
         host = argparse.ArgumentParser(add_help=False, exit_on_error=False)
         host.add_argument('--host', default='cloud')
         try:
-            cloud = host.parse_known_args(sys.argv[2:])[0].host == 'cloud'
+            cloud = not help_requested and host.parse_known_args(rest)[0].host == 'cloud'
         except argparse.ArgumentError:
             cloud = False
         for action in cloud_only:
