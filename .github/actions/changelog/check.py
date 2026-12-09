@@ -68,7 +68,12 @@ def product(filename):
     if filename in nonproduct_files or filename.startswith(nonproduct_roots):
         return False
     parts = filename.split("/")
-    if parts[0] in ("adapters", "kernel"):
+    if parts[0] == "adapters":
+        if len(parts) >= 4 and parts[2] == "fixtures":
+            return True
+        if re.fullmatch(r"(?:test_.+|.+_test)\.py", parts[-1]):
+            return False
+    elif parts[0] == "kernel":
         if re.fullmatch(r"(?:test_.+|.+_test)\.py", parts[-1]):
             return False
         if len(parts) >= 4 and parts[2] == "fixtures":
