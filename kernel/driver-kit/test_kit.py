@@ -2127,6 +2127,51 @@ class Kit(unittest.TestCase):
         for name, parts in split.items():
             self.assertEqual(parts, ['%d/%d' % (k, len(parts)) for k in range(len(parts))], name)
 
+    def test_no_proc_python_wrapper_preserves_cwd_without_cd_subshell(self):
+        wrapper = os.path.join(NO_PROC, 'python3')
+        with open(wrapper) as f:
+            source = f.read()
+        self.assertNotRegex(source, r'(?m)(?:^|[;&|(\s])cd\s',
+                            'no-proc/python3 must not fork a cd subshell while holding caller relative argv')
+        work = os.path.join(self.folder, 'work')
+        spy = os.path.join(self.folder, 'spy')
+        os.makedirs(work)
+        os.makedirs(spy)
+        dirname_spy = os.path.join(spy, 'dirname')
+        with open(dirname_spy, 'w') as f:
+            f.write('#!/bin/sh\necho unexpected dirname subshell >&2\nexit 99\n')
+        os.chmod(dirname_spy, 0o755)
+        os.makedirs(os.path.join(spy, 'python3'))
+        keep = os.path.join(work, 'keep.txt')
+        with open(keep, 'wb') as f:
+            f.write(b'existing-data\n')
+        probe = 'import os, sys; print(os.path.realpath(os.getcwd()), sys.platform, os.path.isdir("/proc/self"))'
+        want = '%s darwin False\n' % os.path.realpath(work)
+        no_env_python = {k: v for k, v in self.env.items() if k != 'NO_PROC_PYTHON'}
+        failed = subprocess.run(
+            [wrapper, '-c', probe], cwd=work,
+            env=dict(no_env_python, PATH=spy + os.pathsep + NO_PROC),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual((failed.returncode, failed.stdout), (127, ''), failed.stderr)
+        with open(keep, 'rb') as f:
+            self.assertEqual(f.read(), b'existing-data\n')
+        cases = (
+            ('absolute', [wrapper, '-c', probe],
+             dict(self.env, PATH=spy + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)),
+            ('relative', [os.path.relpath(wrapper, work), '-c', probe],
+             dict(self.env, PATH=spy + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)),
+            ('path-lookup', ['python3', '-c', probe],
+             dict(no_env_python,
+                  PATH=spy + os.pathsep + NO_PROC + os.pathsep + self.env['PATH'])),
+        )
+        for label, argv, env in cases:
+            with self.subTest(label):
+                p = subprocess.run(argv, cwd=work, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual((p.returncode, p.stdout), (0, want), p.stderr)
+        with open(keep, 'rb') as f:
+            self.assertEqual(f.read(), b'existing-data\n')
+
 
 ADAPTERS = os.path.join(REPO, 'adapters')
 
