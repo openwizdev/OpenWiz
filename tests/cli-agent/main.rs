@@ -30,6 +30,7 @@ mod loop_actions;
 mod loop_apply;
 mod loop_cron;
 mod loop_export;
+mod loop_fire;
 mod loop_new;
 mod loop_plan;
 mod loop_t3;
@@ -179,6 +180,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             "loop.apply.cron",
             "--runner --project --from --starter --json --help",
         ),
+        ("loop.fire", "--project --starter --json --help"),
         ("github.token", "--repository --read --help"),
         ("init", "--repository --state-dir --json"),
         (
@@ -412,7 +414,8 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
             | "loop.plan.github-actions"
             | "loop.apply.github-actions"
             | "loop.plan.cron"
-            | "loop.apply.cron" => continue,
+            | "loop.apply.cron"
+            | "loop.fire" => continue,
             "settings.set" => {
                 for flag in command["flags"].as_array().unwrap() {
                     let mut args =
@@ -671,6 +674,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "loop.apply.github-actions",
             "loop.plan.cron",
             "loop.apply.cron",
+            "loop.fire",
             "github.token",
             "init",
             "init.apply",

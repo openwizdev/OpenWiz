@@ -8,6 +8,9 @@
       "$ref": "#/$defs/not_built"
     },
     {
+      "$ref": "#/$defs/fire_report"
+    },
+    {
       "$ref": "#/$defs/validate_report"
     },
     {
@@ -1417,6 +1420,84 @@
           "items": {
             "$ref": "#/$defs/refusal"
           }
+        }
+      }
+    },
+    "fire_report": {
+      "type": "object",
+      "required": [
+        "schema",
+        "command",
+        "exit_code",
+        "id",
+        "outcome",
+        "agents_started",
+        "refusal"
+      ],
+      "additionalProperties": false,
+      "description": "openwiz loop fire (LR11 #3804): one run of a cron or systemd loop. quiet and ok exit 0; refused and failed exit 5; unreadable exits 1. refusal is null exactly when the run succeeded.",
+      "properties": {
+        "schema": {
+          "const": "openwiz.loop-fire.v1"
+        },
+        "command": {
+          "const": "fire"
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1,
+            5
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "enum": [
+            "quiet",
+            "ok",
+            "refused",
+            "failed",
+            "unreadable"
+          ]
+        },
+        "agents_started": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "refusal": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "code",
+                "field",
+                "message"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "field": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
         }
       }
     }
