@@ -2111,21 +2111,36 @@ class Kit(unittest.TestCase):
         with open(dirname_spy, 'w') as f:
             f.write('#!/bin/sh\necho unexpected dirname subshell >&2\nexit 99\n')
         os.chmod(dirname_spy, 0o755)
+        os.makedirs(os.path.join(spy, 'python3'))
+        keep = os.path.join(work, 'keep.txt')
+        with open(keep, 'wb') as f:
+            f.write(b'existing-data\n')
         probe = 'import os, sys; print(os.path.realpath(os.getcwd()), sys.platform, os.path.isdir("/proc/self"))'
         want = '%s darwin False\n' % os.path.realpath(work)
+        no_env_python = {k: v for k, v in self.env.items() if k != 'NO_PROC_PYTHON'}
+        failed = subprocess.run(
+            [wrapper, '-c', probe], cwd=work,
+            env=dict(no_env_python, PATH=spy + os.pathsep + NO_PROC),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual((failed.returncode, failed.stdout), (127, ''), failed.stderr)
+        with open(keep, 'rb') as f:
+            self.assertEqual(f.read(), b'existing-data\n')
         cases = (
             ('absolute', [wrapper, '-c', probe],
              dict(self.env, PATH=spy + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)),
             ('relative', [os.path.relpath(wrapper, work), '-c', probe],
              dict(self.env, PATH=spy + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)),
             ('path-lookup', ['python3', '-c', probe],
-             dict({k: v for k, v in self.env.items() if k != 'NO_PROC_PYTHON'},
+             dict(no_env_python,
                   PATH=spy + os.pathsep + NO_PROC + os.pathsep + self.env['PATH'])),
         )
         for label, argv, env in cases:
             with self.subTest(label):
                 p = subprocess.run(argv, cwd=work, env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual((p.returncode, p.stdout), (0, want), p.stderr)
+        with open(keep, 'rb') as f:
+            self.assertEqual(f.read(), b'existing-data\n')
 
 
 if __name__ == '__main__':

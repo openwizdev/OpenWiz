@@ -5,15 +5,17 @@ case "$0" in
 esac
 real=$NO_PROC_PYTHON
 if [ -z "$real" ]; then
+    set -f
     IFS=:
     for d in $PATH; do
         [ -n "$d" ] || d=.
-        [ -x "$d/python3" ] || continue
+        [ -f "$d/python3" ] && [ -x "$d/python3" ] || continue
         [ "$d/python3" -ef "$0" ] && continue
         real=$d/python3
         break
     done
     unset IFS
+    set +f
 fi
 [ -n "$real" ] || exit 127
 exec "$real" -I "$here/no_proc.py" "$@"
