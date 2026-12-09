@@ -1933,4 +1933,14 @@ fn b2_gemini_and_grok_builders_use_independent_fallback_reviewers_and_respect_us
         v["actions"][0]["facts"]["reason"],
         "review waits: no other-family reviewer"
     );
+
+    let modelless_fb = rules_text.replace(
+        "--provider antigravity --model gemini-4-neon --reasoning-level high",
+        "--provider antigravity --reasoning-level high",
+    );
+    assert_ne!(modelless_fb, rules_text);
+    assert_eq!(
+        Rules::parse(&modelless_fb, &flags()).err(),
+        Some("models table refused: a row without --model")
+    );
 }
