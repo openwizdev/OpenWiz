@@ -1,8 +1,7 @@
 use super::{Sandbox, fixture_cli};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::{fs, os::unix::process::ExitStatusExt};
 
 const REMOVED: &str = "openwiz: the terminal app was removed in OpenWiz 0.0.16; \
                        nothing was opened (see openwiz --help)\n";
@@ -10,10 +9,11 @@ const REMOVED: &str = "openwiz: the terminal app was removed in OpenWiz 0.0.16; 
 fn install(sandbox: &Sandbox) -> PathBuf {
     let dir = sandbox.0.join("install");
     super::dirs::private_dir(&dir).unwrap();
-    fs::copy(fixture_cli(), dir.join("openwiz")).unwrap();
-    let sibling = dir.join("openwiz-terminal");
-    fs::write(&sibling, "#!/bin/sh\n: > \"${0%/*}/ran\"\n").unwrap();
-    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
+    super::place::place(fixture_cli(), &dir.join("openwiz"));
+    super::place::place_script(
+        &dir.join("openwiz-terminal"),
+        "#!/bin/sh\n: > \"${0%/*}/ran\"\n",
+    );
     dir
 }
 
