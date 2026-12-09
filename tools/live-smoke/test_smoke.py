@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import re
@@ -933,6 +934,51 @@ class Teardown(FixtureCase):
                 change(self.kit['steps'])
                 self.assertEqual(self.report(self.invoke(), 2)['reason'], 'invalid_kit')
                 self.assertEqual(self.call_list(), [])
+
+
+class ParallelRunner(unittest.TestCase):
+    def test_parallel_runner_executes_and_fails_closed(self):
+        runner = globals().get('run_parallel')
+        self.assertIsNotNone(runner, 'run_parallel must be defined')
+
+        class Passing(unittest.TestCase):
+            def test_one(self):
+                self.assertEqual(1 + 1, 2)
+
+            def test_two(self):
+                self.assertTrue(True)
+
+        class Broken(unittest.TestCase):
+            def test_subtest_fail(self):
+                with self.subTest('planted'):
+                    self.fail('planted subtest failure')
+
+            def test_boom(self):
+                raise RuntimeError('planted boom')
+
+        class Crashing(unittest.TestCase):
+            def test_exit(self):
+                os._exit(2)
+
+        ok_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Passing), workers=2, stream=ok_buf), 0)
+        self.assertIn('Ran 2 tests in', ok_buf.getvalue())
+        self.assertTrue(ok_buf.getvalue().rstrip().endswith('OK'))
+
+        serial_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Passing), workers=1, stream=serial_buf), 0)
+        self.assertIn('Ran 2 tests in', serial_buf.getvalue())
+
+        bad_buf = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Broken), workers=2, stream=bad_buf), 1)
+        self.assertIn('planted subtest failure', bad_buf.getvalue())
+        self.assertIn('planted boom', bad_buf.getvalue())
+        self.assertIn('FAILED (', bad_buf.getvalue())
+
+        if sys.platform == 'linux':
+            crash_buf = io.StringIO()
+            self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Crashing), workers=2, stream=crash_buf), 1)
+            self.assertIn('FAILED (', crash_buf.getvalue())
 
 
 def runpy_path(name):
