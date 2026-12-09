@@ -26,6 +26,7 @@ PRIORITY_TESTS = (
 )
 PRIORITY_RANK = {label: index for index, label in enumerate(PRIORITY_TESTS)}
 FORBIDDEN_HOOKS = frozenset({'setUpClass', 'tearDownClass', 'setUpModule', 'tearDownModule', 'load_tests'})
+DYNAMIC_CALLS = frozenset({'setattr', 'exec', 'eval', 'globals', 'locals', 'vars'})
 SAFE_MAIN_KWARGS = frozenset({'verbosity', 'buffer', 'failfast', 'catchbreak', 'warnings', 'tb_locals'})
 UNITTEST_OK = re.compile(
     r'^Ran (\d+) tests? in [0-9.]+s\n\nOK'
@@ -55,22 +56,18 @@ def positive_int(value):
 def is_testcase_base(base, unittest_aliases, testcase_names):
     if isinstance(base, ast.Name):
         return base.id in testcase_names
-    if isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name):
-        return base.value.id in unittest_aliases and base.attr == 'TestCase'
-    return False
+    return isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name) and base.value.id in unittest_aliases and base.attr == 'TestCase'
 
 
 def is_main_guard(node):
-    if not isinstance(node, ast.If) or node.orelse:
+    if not isinstance(node, ast.If) or node.orelse or not isinstance(node.test, ast.Compare):
         return False
     test = node.test
-    if not (isinstance(test, ast.Compare) and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1):
+    if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:
         return False
     sides = (test.left, test.comparators[0])
-    has_name = any(isinstance(side, ast.Name) and side.id == '__name__' for side in sides)
-    has_main = any(isinstance(side, ast.Constant) and side.value == '__main__' for side in sides)
-    return has_name and has_main
+    return (any(isinstance(s, ast.Name) and s.id == '__name__' for s in sides)
+            and any(isinstance(s, ast.Constant) and s.value == '__main__' for s in sides))
 
 
 def is_unittest_main_call(stmt, unittest_aliases, main_names):
@@ -86,10 +83,35 @@ def is_unittest_main_call(stmt, unittest_aliases, main_names):
 
 
 def is_safe_pre_main(stmt):
-    if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
-        return False
-    fn = stmt.value.func
+    fn = stmt.value.func if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) else None
     return isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == 'os' and fn.attr == 'chmod'
+
+
+def assigned_names(target):
+    if isinstance(target, ast.Name):
+        return (target.id,)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        parts = [assigned_names(elt) for elt in target.elts]
+        return None if any(p is None for p in parts) else tuple(n for p in parts for n in p)
+    return None
+
+
+def is_safe_class_assign(item):
+    for target in (item.targets if isinstance(item, ast.Assign) else [item.target]):
+        names = assigned_names(target)
+        if names is None or any(n.startswith('test') or n in FORBIDDEN_HOOKS for n in names):
+            return False
+    return not any(isinstance(s, ast.NamedExpr) and (s.target.id.startswith('test') or s.target.id in FORBIDDEN_HOOKS) for s in ast.walk(item))
+
+
+def has_nested_module_class(node):
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(child, ast.ClassDef) and not isinstance(node, ast.Module):
+                return True
+        elif has_nested_module_class(child):
+            return True
+    return False
 
 
 def discover_unittest_cases(test_path):
@@ -102,42 +124,31 @@ def discover_unittest_cases(test_path):
     unittest_aliases, testcase_names, main_names = set(), set(), set()
     for node in tree.body:
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == 'unittest':
-                    unittest_aliases.add(alias.asname or alias.name)
+            unittest_aliases.update(a.asname or a.name for a in node.names if a.name == 'unittest')
         elif isinstance(node, ast.ImportFrom) and node.module == 'unittest' and node.level == 0:
-            for alias in node.names:
-                if alias.name == 'TestCase':
-                    testcase_names.add(alias.asname or alias.name)
-                elif alias.name == 'main':
-                    main_names.add(alias.asname or alias.name)
+            testcase_names.update(a.asname or a.name for a in node.names if a.name == 'TestCase')
+            main_names.update(a.asname or a.name for a in node.names if a.name == 'main')
     guard_body = tree.body[-1].body
-    if not guard_body or not is_unittest_main_call(guard_body[-1], unittest_aliases, main_names):
-        return None
-    if not all(is_safe_pre_main(stmt) for stmt in guard_body[:-1]):
+    if (not guard_body or not is_unittest_main_call(guard_body[-1], unittest_aliases, main_names)
+            or not all(is_safe_pre_main(stmt) for stmt in guard_body[:-1]) or has_nested_module_class(tree)):
         return None
     top_classes = {node for node in tree.body if isinstance(node, ast.ClassDef)}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in FORBIDDEN_HOOKS:
             return None
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'setattr':
+        if isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names):
             return None
-        if isinstance(node, ast.ClassDef) and node not in top_classes:
-            if any(is_testcase_base(b, unittest_aliases, testcase_names) for b in node.bases):
-                return None
-    cases = []
-    seen_classes = set()
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in DYNAMIC_CALLS:
+            return None
+        if isinstance(node, ast.ClassDef) and node not in top_classes and any(is_testcase_base(b, unittest_aliases, testcase_names) for b in node.bases):
+            return None
+    cases, seen_classes = [], set()
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
-        direct_tc = len(node.bases) == 1 and is_testcase_base(node.bases[0], unittest_aliases, testcase_names)
-        any_tc_base = any(is_testcase_base(b, unittest_aliases, testcase_names) for b in node.bases)
-        has_test = any(
-            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test')
-            for item in ast.walk(node)
-        )
+        direct_tc = len(node.bases) == 1 and not node.keywords and is_testcase_base(node.bases[0], unittest_aliases, testcase_names)
         if not direct_tc:
-            if any_tc_base or has_test:
+            if node.bases or node.keywords or any(isinstance(i, (ast.FunctionDef, ast.AsyncFunctionDef)) and i.name.startswith('test') for i in ast.walk(node)):
                 return None
             continue
         if node.decorator_list or node.name in seen_classes:
@@ -145,20 +156,27 @@ def discover_unittest_cases(test_path):
         seen_classes.add(node.name)
         seen_methods = set()
         for item in node.body:
-            if isinstance(item, ast.ClassDef):
-                return None
-            if isinstance(item, ast.AsyncFunctionDef) and item.name.startswith('test'):
-                return None
             if isinstance(item, ast.FunctionDef) and item.name.startswith('test'):
                 if item.name in seen_methods:
                     return None
                 seen_methods.add(item.name)
                 cases.append(f'{node.name}.{item.name}')
-            elif any(
-                isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith('test')
-                for sub in ast.walk(item)
-            ):
+            elif isinstance(item, ast.FunctionDef):
+                if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name.startswith('test') for s in ast.walk(item)):
+                    return None
+            elif isinstance(item, ast.Pass) or (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and isinstance(item.value.value, str)):
+                continue
+            elif not (isinstance(item, (ast.Assign, ast.AnnAssign)) and is_safe_class_assign(item)):
                 return None
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any((ns := assigned_names(t)) and any(n in FORBIDDEN_HOOKS for n in ns) for t in targets):
+                return None
+            if stmt.value and any(isinstance(s, ast.Name) and s.id in seen_classes for s in ast.walk(stmt.value)):
+                return None
+    if any(isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and isinstance(n.value, ast.Name) and n.value.id in seen_classes for n in ast.walk(tree)):
+        return None
     return cases if len(cases) >= 2 else None
 
 
