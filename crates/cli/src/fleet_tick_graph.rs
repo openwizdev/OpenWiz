@@ -1184,23 +1184,12 @@ impl World {
             };
             let plan_limit = family == BuilderFamily::Claude
                 && stopped
-                && gate.restart_could_follow()
-                && room
-                    .session_output(&SessionId(thread.as_str().into()), deadline)
-                    .ok()
-                    .filter(|o| o.problems.is_empty())
-                    .is_some_and(|o| {
-                        let texts: Vec<&str> = [&o.output, &o.error]
-                            .into_iter()
-                            .filter_map(|f| match f {
-                                Fact::Known(Some(text)) => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect();
-                        limit_stop(&texts, &gate, |texts| {
-                            super::typesafe::plan_limit(texts, deadline)
-                        })
-                    });
+                && limit_stop(
+                    room.session_output(&SessionId(thread.as_str().into()), deadline)
+                        .ok(),
+                    &gate,
+                    |texts| super::typesafe::plan_limit(texts, deadline),
+                );
             Some(BuilderSource {
                 thread: thread.clone(),
                 branch: branch.clone(),
@@ -1536,15 +1525,40 @@ struct RestartGate<'a> {
 
 impl RestartGate<'_> {
     fn restart_could_follow(&self) -> bool {
-        self.open
-            && !(self.held_label || !self.holds.is_empty())
-            && !self.archived
-            && !self.fallback_due
+        self.approval.is_some_and(|approval| {
+            self.open
+                && !self.held_label
+                && !self.holds.iter().any(|h| h.comment >= approval)
+                && !self.archived
+                && !self.fallback_due
+                && self.pr_keeps_branch
+                && self.other_family_fallback
+        })
     }
 }
 
-fn limit_stop(texts: &[&str], gate: &RestartGate, jev: impl FnOnce(&[&str]) -> bool) -> bool {
-    gate.restart_could_follow() && jev(texts)
+fn limit_stop(
+    read: Option<openwiz_core::source::OutputRecord>,
+    gate: &RestartGate,
+    jev: impl FnOnce(&[&str]) -> bool,
+) -> bool {
+    let Some(read) = read.filter(|o| o.problems.is_empty()) else {
+        return false;
+    };
+    let texts: Vec<&str> = [&read.output, &read.error]
+        .into_iter()
+        .filter_map(|f| match f {
+            Fact::Known(Some(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if gate.restart_could_follow() {
+        jev(&texts)
+    } else {
+        texts
+            .iter()
+            .any(|text| super::typesafe::exact_plan_limit(text))
+    }
 }
 
 #[cfg(test)]
@@ -1596,10 +1610,25 @@ mod restart_gate_tests {
         }
     }
 
-    fn decide(text: &str, gate: &RestartGate) -> (bool, usize) {
+    fn complete(output: &str, error: Option<&str>) -> openwiz_core::source::OutputRecord {
+        openwiz_core::source::OutputRecord {
+            output: Fact::Known(Some(output.into())),
+            error: Fact::Known(error.map(Into::into)),
+            problems: vec![],
+        }
+    }
+
+    fn decide_read(
+        read: Option<openwiz_core::source::OutputRecord>,
+        gate: &RestartGate,
+    ) -> (bool, usize) {
         let calls = Cell::new(0);
-        let limited = limit_stop(&[text], gate, |texts| plan_limit_with(texts, &Yes(&calls)));
+        let limited = limit_stop(read, gate, |texts| plan_limit_with(texts, &Yes(&calls)));
         (limited, calls.get())
+    }
+
+    fn decide(text: &str, gate: &RestartGate) -> (bool, usize) {
+        decide_read(Some(complete(text, None)), gate)
     }
 
     #[test]
@@ -1624,6 +1653,32 @@ mod restart_gate_tests {
         }
         let later = [hold(4999), hold(5001)];
         assert_eq!(decide(PARAPHRASE, &gate(&later)), (false, 0));
+    }
+
+    #[test]
+    fn a_failed_or_partial_session_read_decides_nothing_and_a_complete_retry_decides() {
+        let partial = |text: &str| openwiz_core::source::OutputRecord {
+            problems: vec![openwiz_core::envelope::Gap {
+                kind: openwiz_core::envelope::GapKind::CommandFailed,
+                subject: None,
+                detail: "synthetic partial read".into(),
+            }],
+            ..complete(text, None)
+        };
+        for gate in [gate(&[]), gate(&[hold(5000)])] {
+            assert_eq!(decide_read(None, &gate), (false, 0));
+            assert_eq!(decide_read(Some(partial(EXACT)), &gate), (false, 0));
+            assert_eq!(decide_read(Some(partial(PARAPHRASE)), &gate), (false, 0));
+            assert_eq!(decide(EXACT, &gate), (true, 0));
+        }
+        assert_eq!(decide(PARAPHRASE, &gate(&[])), (true, 1));
+    }
+
+    #[test]
+    fn an_exact_line_in_the_error_field_keeps_ordinary_output_local() {
+        let read = || Some(complete("build failed: exit 1", Some(EXACT)));
+        assert_eq!(decide_read(read(), &gate(&[])), (true, 0));
+        assert_eq!(decide_read(read(), &gate(&[hold(5000)])), (true, 0));
     }
 
     fn ineligible(active: &[Hold]) -> Vec<(&'static str, RestartGate<'_>)> {
