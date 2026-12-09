@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_install as fixture
+from install import INSTALL_HELP
 
 HERE = Path(__file__).resolve().parent
 PREFIX = 'https://github.com/openwizdev/OpenWiz/releases/download/v0.0.99/'
@@ -188,7 +190,7 @@ class Pull(unittest.TestCase):
                 self.assertEqual(f.installed(), before)
                 self.assertFalse(build.exists())
                 self.assertFalse(marker.exists())
-                self.assertEqual(result, (1, '', INTEGRITY_REFUSAL + '\n'))
+                self.assertEqual(result, (1, '', INTEGRITY_REFUSAL + '\n' + INSTALL_HELP + '\n'))
 
         code, stdout, stderr = run(raw, archive, sums)
         self.assertEqual((code, stderr), (0, ''))
@@ -318,17 +320,26 @@ class Pull(unittest.TestCase):
         self.assertEqual((code, value.get('source'), value.get('version')), (0, '2' * 40, '0.0.99'), value)
 
     def test_cli_refusal_ends_with_the_shared_help_line(self):
-        spec = importlib.util.spec_from_file_location('install', Path(__file__).with_name('install.py'))
-        installer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(installer)
-        result = subprocess.run([sys.executable, '-I', str(HERE / 'pull.py'), 'stage', fixture.TARGETS[2],
-                                 '0.0.99', '1' * 40, '0' * 64, '/nonexistent-openwiz-root',
-                                 '/nonexistent-openwiz-state'], capture_output=True, text=True)
+        def stage(root, state):
+            return subprocess.run([sys.executable, '-I', str(HERE / 'pull.py'), 'stage', fixture.TARGETS[2],
+                                   '0.0.99', '1' * 40, '0' * 64, root, state], capture_output=True, text=True)
+
+        result = stage('/nonexistent-openwiz-root', '/nonexistent-openwiz-state')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.splitlines(), [
+        self.assertEqual((result.stdout, result.stderr.splitlines()), ('', [
             'package pull: refused; last-good build retained',
-            installer.INSTALL_HELP,
-        ])
+            INSTALL_HELP,
+        ]))
+        with tempfile.TemporaryDirectory() as shared:
+            os.chmod(shared, 0o755)
+            named = stage(shared, shared)
+            self.assertEqual(os.listdir(shared), [])
+        self.assertEqual(named.returncode, 1)
+        self.assertEqual((named.stdout, named.stderr.splitlines()), ('', [
+            'package pull: refused: path must be private, owned and have the expected type; '
+            'last-good build retained',
+            INSTALL_HELP,
+        ]))
 
     def _early_fixture(self, cfg):
         spec = importlib.util.spec_from_file_location('pull', Path(__file__).with_name('pull.py'))
