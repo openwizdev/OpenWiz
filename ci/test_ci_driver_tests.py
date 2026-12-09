@@ -193,19 +193,142 @@ class DriverTests(unittest.TestCase):
                     'if __name__ == "__main__":\n'
                     '    unittest.main()\n'
                 ),
+                'inherited_no_own_tests': header + (
+                    'class Base(unittest.TestCase):\n'
+                    '    mode = "plain"\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): self.assertIn(self.mode, ("plain", "variant"))\n'
+                    'class Variant(Base):\n'
+                    '    mode = "variant"\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'imported_base': header + (
+                    'sys.path.insert(0, str(Path(__file__).parent))\n'
+                    'from shared_base import SharedBase\n'
+                    'class Local(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'class Variant(SharedBase):\n'
+                    '    mode = "variant"\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'bound_test_attr': header + (
+                    'def helper(self): pass\n'
+                    'class C(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    '    test_c = helper\n'
+                    '    test_d: object = helper\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'class_attr_assign': header + (
+                    'def helper(self): pass\n'
+                    'class C(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'C.test_extra = helper\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'class_alias': header + (
+                    'class C(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'Alias = C\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'conditional_subclass': header + (
+                    'class Base(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'if True:\n'
+                    '    class Variant(Base):\n'
+                    '        mode = "variant"\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'metaclass_kw': header + (
+                    'class C(unittest.TestCase, metaclass=type):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
+                'star_import': header + (
+                    'sys.path.insert(0, str(Path(__file__).parent))\n'
+                    'from shared_base import *\n'
+                    'class Local(unittest.TestCase):\n'
+                    '    def test_a(self): pass\n'
+                    '    def test_b(self): pass\n'
+                    'if __name__ == "__main__":\n'
+                    '    unittest.main()\n'
+                ),
             }
             for name, body in cases.items():
                 (root / 'adapters' / name).mkdir(parents=True)
                 (root / 'adapters' / name / 'driver').write_text('')
                 (root / 'adapters' / name / 'test_driver.py').write_text(body)
+            for name in ('imported_base', 'star_import'):
+                (root / 'adapters' / name / 'shared_base.py').write_text(
+                    'import unittest\n'
+                    'class SharedBase(unittest.TestCase):\n'
+                    '    def test_shared(self): pass\n'
+                )
             result = subprocess.run(
                 [sys.executable, '-I', str(RUNNER), '--root', str(root), '--jobs', '4'],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(sorted(calls.read_text().splitlines()), [
-                'cls_setup:[]', 'custom_argv:[]', 'inherited:[]',
+                'bound_test_attr:[]', 'class_alias:[]', 'class_attr_assign:[]',
+                'cls_setup:[]', 'conditional_subclass:[]', 'custom_argv:[]',
+                'imported_base:[]', 'inherited:[]', 'inherited_no_own_tests:[]',
+                'metaclass_kw:[]', 'star_import:[]',
             ])
+
+    def test_inherited_variant_and_bound_test_failures_are_not_dropped(self):
+        failing_cases = {
+            'variant': (
+                'import unittest\n'
+                'class Base(unittest.TestCase):\n'
+                '    mode = "plain"\n'
+                '    def test_a(self): self.assertTrue(True)\n'
+                '    def test_b(self): self.assertEqual(self.mode, "plain")\n'
+                'class Variant(Base):\n'
+                '    mode = "variant"\n'
+                'if __name__ == "__main__":\n'
+                '    unittest.main()\n'
+            ),
+            'bound_assign': (
+                'import unittest\n'
+                'def fail_bound(self): self.fail("bound boom")\n'
+                'class C(unittest.TestCase):\n'
+                '    def test_a(self): self.assertTrue(True)\n'
+                '    def test_b(self): self.assertTrue(True)\n'
+                '    test_c = fail_bound\n'
+                'if __name__ == "__main__":\n'
+                '    unittest.main()\n'
+            ),
+            'attr_assign': (
+                'import unittest\n'
+                'def fail_attr(self): self.fail("attr boom")\n'
+                'class C(unittest.TestCase):\n'
+                '    def test_a(self): self.assertTrue(True)\n'
+                '    def test_b(self): self.assertTrue(True)\n'
+                'C.test_extra = fail_attr\n'
+                'if __name__ == "__main__":\n'
+                '    unittest.main()\n'
+            ),
+        }
+        for name, body in failing_cases.items():
+            with self.subTest(name=name):
+                result = self.run_on({f'adapters/{name}/driver': '', f'adapters/{name}/test_driver.py': body})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'driver-tests: failed: adapters/{name}/test_driver.py', result.stderr)
 
 
 if __name__ == '__main__':
