@@ -1241,6 +1241,62 @@ class ParallelRunner(unittest.TestCase):
                 self.assertEqual(run_journey_parallel(['A.test_a', 'B.test_b'], runner=bad, jobs=2, stream=out), 1)
                 self.assertIn(needle, out.getvalue())
 
+    def test_fake_gh_dispatches_in_process_without_execv(self):
+        j = Journey(self)
+        j.repos.write_text(github([demo_repository()]))
+        if not any(ch.isspace() for ch in sys.executable):
+            first_line = (j.dir / 'bin/gh').read_text().splitlines()[0]
+            self.assertTrue(first_line.startswith('#!' + sys.executable), first_line)
+        fake_gh = module('onboard_fake_gh_under_test', FAKE_GH)
+        env = j.env()
+        cases = (
+            ('fleet', ['repo', 'view', '--json', 'nameWithOwner'], 0, REPO),
+            ('install', ['api', 'user', '--jq', '.login'], 0, 'synthetic-owner'),
+            ('init', ['api', '--include', '-X', 'GET', 'repos/' + REPO], 0, '"full_name"'),
+        )
+        for name, argv, expected_rc, needle in cases:
+            with self.subTest(dispatch=name):
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch('os.execv', side_effect=AssertionError('must not execv')), \
+                        mock.patch('subprocess.run', side_effect=AssertionError('must not spawn subprocess')), \
+                        mock.patch('sys.stdout', buf):
+                    rc = fake_gh.main(argv)
+                self.assertEqual(rc, expected_rc)
+                self.assertIn(needle, buf.getvalue())
+
+    def test_parallel_runner_shares_prelaunch_template_and_prioritizes_launch(self):
+        self.assertTrue(hasattr(sys.modules[__name__], 'prioritize_journey_plan'))
+        self.assertTrue(hasattr(sys.modules[__name__], 'build_journey_templates'))
+        ordered = prioritize_journey_plan(['DemoToInit.test_a', 'Launch.test_b', 'SetupCarry.test_c'])
+        self.assertEqual(ordered[0], 'Launch.test_b')
+        self.assertEqual(sorted(ordered), ['DemoToInit.test_a', 'Launch.test_b', 'SetupCarry.test_c'])
+        with build_journey_templates() as template_env:
+            with mock.patch.dict(os.environ, template_env, clear=False), \
+                    mock.patch.object(Journey, 'git', side_effect=AssertionError('must use base template')), \
+                    mock.patch.object(Journey, 'helper', side_effect=AssertionError('must use prelaunch template')):
+                cloned = Journey(self)
+                cloned.replay(until='launch')
+            self.assertEqual(cloned.spec, 900)
+            self.assertEqual(len(cloned.tickets), 5)
+            self.assertIsNotNone(cloned.approval)
+            self.assertEqual(
+                json.loads(cloned.state.read_text())['setup']['setup_state'],
+                str(cloned.setup_dir),
+            )
+            self.assertIn(str(cloned.origin), (cloned.dir / '.git/config').read_text())
+            self.assertTrue((cloned.setup_dir / 'setup/state.json').is_file())
+            self.assertEqual(cloned.tool(PREVIEW).returncode, 12)
+            with mock.patch.dict(os.environ, {**template_env, 'GIT_DIR': str(cloned.dir / '.git')}, clear=False):
+                calls = []
+                orig_git = Journey.git
+                def spy_git(inst, *args):
+                    calls.append(args)
+                    return orig_git(inst, *args)
+                with mock.patch.object(Journey, 'git', spy_git):
+                    Journey(self)
+                self.assertGreater(len(calls), 0)
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 1 and os.environ.get('JOURNEY_SERIAL') != '1':
