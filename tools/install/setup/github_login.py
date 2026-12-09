@@ -162,17 +162,19 @@ def result(code, login, repository=None, **extra):
     return value
 
 
-def sign_in(args):
-    saved = store.Store(args.state_dir)
-    repository = selected_repository(saved, args.repository)
+def gh_prerequisite():
     program = shutil.which('gh')
     if program is None:
-        return result('login_gh_missing', None)
+        return None, result(
+            'login_gh_missing',
+            None,
+            next='Install the GitHub CLI from https://cli.github.com, then run `gh auth login`.',
+        )
     token_vars = [name for name in TOKEN_VARIABLES if os.environ.get(name)]
     if token_vars:
         names = ', '.join(token_vars)
         noun = 'variables' if len(token_vars) > 1 else 'variable'
-        return result(
+        return None, result(
             'login_token_environment',
             None,
             next=(
@@ -180,6 +182,15 @@ def sign_in(args):
                 f'Run `gh auth login`, then run OpenWiz with {names} unset.'
             ),
         )
+    return program, None
+
+
+def sign_in(args):
+    saved = store.Store(args.state_dir)
+    repository = selected_repository(saved, args.repository)
+    program, blocked = gh_prerequisite()
+    if blocked is not None:
+        return blocked
     failure, login = setup.account()
     if failure is None:
         return result('login_reused', login, repository)
@@ -278,9 +289,9 @@ def skip_app(args):
 def status(args):
     saved = store.Store(args.state_dir)
     repository = selected_repository(saved, args.repository)
-    program = shutil.which('gh')
-    if program is None:
-        return result('identity_signed_out', None)
+    _, blocked = gh_prerequisite()
+    if blocked is not None:
+        return blocked
     failure, login = setup.account()
     return result(failure or 'login_signed_in', login, repository if failure is None else None)
 

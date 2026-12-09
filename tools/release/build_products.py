@@ -31,6 +31,8 @@ RUNTIME_NAMES = (
     ('tools/install/cloudroom/cloudroom.py', 'runtime/cloudroom/cloudroom.py'),
     ('tools/install/setup/init.py', 'runtime/setup/init.py'),
     ('tools/install/setup/github_login.py', 'runtime/setup/github_login.py'),
+    ('tools/install/drivers/fetch.py', 'runtime/drivers/fetch.py'),
+    ('tools/install/drivers/pins.json', 'runtime/pins.json'),
 )
 INSTALLER_RUNNABLE_FOLDER = re.compile(r'[a-z0-9-]+')
 HARNESS_FOLDER = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
@@ -158,6 +160,15 @@ def collect(root, binaries, output, version, source, target, program_receipt):
                 and not any(p.is_symlink() for p in (tool, *list(tool.parents)[:3])),
                 'unsafe or missing GitHub sign-in helper')
         files[names['tools/install/setup/github_login.py']] = tool
+    for rel, label in (('tools/install/drivers/fetch.py', 'driver fetcher'),
+                       ('tools/install/drivers/pins.json', 'driver pin file')):
+        if git(root, 'ls-tree', '-z', '--name-only', '--end-of-options', source,
+               '--', rel) == (rel + '\0').encode('utf-8'):
+            tool = root / rel
+            require(tool.is_file() and tool.stat().st_nlink == 1
+                    and not any(p.is_symlink() for p in (tool, *list(tool.parents)[:3])),
+                    f'unsafe or missing {label}')
+            files[names[rel]] = tool
     tracked = set(git(root, 'ls-tree', '-r', '-z', '--name-only', '--end-of-options', source,
                       '--', 'adapters', 'kernel').decode('utf-8').split('\0'))
     selected = drivers(root, source)

@@ -159,7 +159,7 @@ fn over_cap_writes_keep_waiting_and_are_never_early_malformed() {
         "Synthetic prompt",
     )
     .unwrap();
-    for (name, invocation) in [
+    let cases = [
         (
             "tell",
             Invocation::ThreadTell {
@@ -186,23 +186,34 @@ fn over_cap_writes_keep_waiting_and_are_never_early_malformed() {
         ("archive", Invocation::ThreadArchive(id.clone())),
         ("resume", Invocation::LoopResume(id.clone())),
         ("pause", Invocation::LoopPause(id)),
-    ] {
-        let fixture = OversizedProcess::new(name);
-        let result = run(
-            &fixture.program,
-            &invocation,
-            Instant::now() + Duration::from_secs(5),
-        );
-        assert!(
-            matches!(result, Err(SourceError::TimedOut { .. })),
-            "{name}: keep the previous timeout outcome, got {result:?}"
-        );
-        fixture.assert_reaped();
-        assert!(
-            fixture.dir.join("held").is_file(),
-            "{name}: writer must reach held state"
-        );
-    }
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|(name, invocation)| {
+                scope.spawn(move || {
+                    let fixture = OversizedProcess::new(name);
+                    let result = run(
+                        &fixture.program,
+                        invocation,
+                        Instant::now() + Duration::from_secs(2),
+                    );
+                    assert!(
+                        matches!(result, Err(SourceError::TimedOut { .. })),
+                        "{name}: keep the previous timeout outcome, got {result:?}"
+                    );
+                    fixture.assert_reaped();
+                    assert!(
+                        fixture.dir.join("held").is_file(),
+                        "{name}: writer must reach held state"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
 }
 
 #[test]

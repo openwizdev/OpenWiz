@@ -542,6 +542,13 @@ const USAGE_DRIVER_RUNNER: &str = "../crates/cli/src/usage.rs";
 
 const JEV_ASKER: &str = "../crates/cli/src/typesafe.rs";
 
+/// LR11 (#3804), approved by Jake 2026-11-30: `openwiz loop fire` starts only
+/// the loop's check by its absolute shebang and then the bound starter (`t3`
+/// or the local harness row's headless command), through one `launch` with a
+/// cleared environment holding PATH, HOME and the granted names only.
+/// Private record: https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
+const LOOP_FIRE: &str = "../crates/cli/src/loop_fire.rs";
+
 #[test]
 fn allowlist_source_contracts_preserve_original_cases() {
     let cases: [(&str, fn()); 15] = [
@@ -681,6 +688,8 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     };
     let loop_repository = canonical_loop(LOOP_REPOSITORY);
     let mut checked_loops = [false; 1];
+    let loop_fire = canonical_loop(LOOP_FIRE);
+    let mut fired = false;
     for (path, text) in product_sources() {
         let starts_process = text.contains("process::Command")
             || text.contains("Command::new")
@@ -721,6 +730,15 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
                 "{MODELS_ACL_LISTER}"
             );
             models_listed = true;
+            continue;
+        }
+        if canonical == loop_fire {
+            assert_eq!(
+                loop_fire_problems(&text),
+                Vec::<String>::new(),
+                "{LOOP_FIRE}"
+            );
+            fired = true;
             continue;
         }
         if canonical == usage_runner {
@@ -801,6 +819,7 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     assert!(models_listed, "{MODELS_ACL_LISTER} was not checked");
     assert!(usage_ran, "{USAGE_DRIVER_RUNNER} was not checked");
     assert!(jev_asked, "{JEV_ASKER} was not checked");
+    assert!(fired, "{LOOP_FIRE} was not checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
 
@@ -2383,6 +2402,151 @@ fn jv1_jev_asker_exception_rejects_planted_widening() {
     ] {
         assert!(
             !jev_asker_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
+            "missed {extra}"
+        );
+    }
+}
+
+const LOOP_FIRE_LAUNCH_SIGNATURE: &str = r#"fn launch(
+    program: &str,
+    args: &[String],
+    env: &[(String, OsString)],
+    cwd: &Path,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> std::io::Result<Ran> "#;
+
+const LOOP_FIRE_LAUNCH: &str = r#"fn launch(
+    program: &str,
+    args: &[String],
+    env: &[(String, OsString)],
+    cwd: &Path,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> std::io::Result<Ran> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir(cwd)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), input) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || pipe.write_all(&bytes));
+    }
+    let (send, received) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(OUTPUT_LIMIT).read_to_end(&mut buf);
+            let _ = send.send(buf);
+        });
+    }
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let left = deadline.saturating_duration_since(Instant::now());
+            return Ok(match received.recv_timeout(left) {
+                Ok(out) => Ran::Exited(status.code(), out),
+                Err(_) => Ran::TimedOut,
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Ran::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}"#;
+
+const LOOP_FIRE_BASE_ENV: &str = r#"fn base_env(names: &[String]) -> Vec<(String, OsString)> {
+    ["PATH", "HOME"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(names.iter().cloned())
+        .filter_map(|name| std::env::var_os(&name).map(|value| (name, value)))
+        .collect()
+}"#;
+
+fn loop_fire_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 1),
+            ("std::process::Command::new(program)", 1),
+            ("process::{", 0),
+            (".arg(", 0),
+            (".args(", 1),
+            (".env_clear(", 1),
+            (".env(", 0),
+            (".envs(", 1),
+            (".current_dir(", 1),
+            (".spawn(", 1),
+            (".output(", 0),
+            (".status(", 0),
+            (".exec(", 0),
+            ("launch(", 3),
+            ("base_env(", 3),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        LOOP_FIRE_LAUNCH_SIGNATURE,
+        LOOP_FIRE_LAUNCH,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn base_env(names: &[String]) -> Vec<(String, OsString)> ",
+        LOOP_FIRE_BASE_ENV,
+    );
+    problems
+}
+
+#[test]
+fn lr11_loop_fire_exception_rejects_planted_widening() {
+    let code = l3_compact(include_str!("../../crates/cli/src/loop_fire.rs"));
+    assert_eq!(loop_fire_problems(&code), Vec::<String>::new());
+    for (from, to) in [
+        (
+            "std::process::Command::new(program)",
+            "std::process::Command::new(\"/bin/sh\")",
+        ),
+        (".env_clear()", ""),
+        (".env_clear()", ".env_clear().env(\"SYN\", \"x\")"),
+        (".args(args)", ".args(args).arg(\"-c\")"),
+        (".stderr(Stdio::null())", ".stderr(Stdio::inherit())"),
+        (".spawn()?", ".output()?"),
+        ("[\"PATH\", \"HOME\"]", "[\"PATH\", \"HOME\", \"GH_TOKEN\"]"),
+        ("let _ = child.kill();", ""),
+    ] {
+        let planted = l3_plant(&code, from, to);
+        assert!(
+            !loop_fire_problems(&planted).is_empty(),
+            "missed {from} -> {to}"
+        );
+    }
+    for extra in [
+        r#"fn extra() { std::process::Command::new("/bin/sh").spawn(); }"#,
+        r#"use std::process::Command as C; fn extra() { C::new("/bin/sh").spawn(); }"#,
+        r#"use std::process::{Command as C}; fn extra() { C::new("/bin/sh"); }"#,
+        r#"fn extra() { let _ = launch("/bin/sh", &[], &[], Path::new("/"), None, Duration::ZERO); }"#,
+        r#"fn extra() { let _ = base_env(&["GH_TOKEN".to_owned()]); }"#,
+    ] {
+        assert!(
+            !loop_fire_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
             "missed {extra}"
         );
     }

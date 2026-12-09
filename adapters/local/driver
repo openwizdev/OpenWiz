@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import ctypes, fcntl, importlib.machinery, importlib.util, io, json, os, re, secrets, selectors, shutil, signal, subprocess, sys, time, uuid
-import math, shlex, tempfile
+import math, shlex, stat, tempfile
 from datetime import datetime, timedelta, timezone
 
 sys.dont_write_bytecode = True
@@ -39,6 +39,7 @@ ENV_NAME = r'(?!OPENWIZ_)[A-Z][A-Z0-9_]{0,59}'
 PROGRAM = r'[A-Za-z0-9][A-Za-z0-9._-]{0,59}'
 CANT_SET_EFFORT = ("this host can't set effort: remove the effort for this harness in your Models table or Roster "
                    "to run it at the host's default")
+FULL = 'this host is full: start on the next host, or wait for a free place'
 GRACE = 10
 PRECHECK_SECONDS = 30
 STOP_SECONDS = 20
@@ -1425,6 +1426,54 @@ def lock(run):
         raise Refused('the driver cannot lock run %s in its state folder' % run, WRITABLE)
 
 
+def cap():
+    value = os.environ.get('OPENWIZ_LOCAL_MAX')
+    if value is None:
+        return None
+    if not re.fullmatch(r'[1-9][0-9]{0,3}', value) or int(value) > 1000:
+        raise Refused('OPENWIZ_LOCAL_MAX is not a whole number from 1 to 1000; nothing was started',
+                      'set OPENWIZ_LOCAL_MAX to a whole number from 1 to 1000, or unset it for no cap, then start '
+                      'again')
+    return int(value)
+
+
+def counts(name):
+    try:
+        with open(os.path.join(STATE, name)) as f:
+            state = json.load(f)
+        turns = state['turns']
+        if type(state['stopped']) is not bool or not isinstance(turns, list):
+            raise ValueError(name)
+        return not state['stopped'] and bool(state.get('starting') or (turns and running(turns[-1])))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError, LookupError):
+        raise Refused('the driver cannot count the agents running here: it cannot tell from %s in its state folder '
+                      'whether that run is running; nothing was started' % name,
+                      'end any processes that run still has, repair that file or move it out of the state folder, '
+                      'then start again')
+
+
+def lock_held_for_a_free_place(limit):
+    try:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        held = os.open(os.path.join(STATE, 'driver.lock'), os.O_RDONLY | os.O_CREAT, 0o600)
+    except OSError:
+        raise Refused('the driver cannot save runs in its state folder; nothing was started', WRITABLE)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        live = sum(counts(n) for n in sorted(os.listdir(STATE)) if re.fullmatch(RUN['run'] + r'\.json', n))
+        if live >= limit:
+            raise Refused('local is full: %d of %d agents are running' % (live, limit), FULL)
+    except (OSError, Refused) as e:
+        os.close(held)
+        if isinstance(e, Refused):
+            raise
+        raise Refused('the driver cannot count the agents running here in its state folder; nothing was started',
+                      WRITABLE)
+    return held
+
+
 def saved(run, state=None):
     path = os.path.join(STATE, run + '.json')
     if state is not None:
@@ -1826,7 +1875,249 @@ def usage_claude(account, checked_at, now, deadline, resolved, ambiguous):
     return fail()
 
 
-USAGE_PROBES = {'claude': usage_claude}
+USAGE_CODEX_READS = ('initialize', 'initialized', 'account/rateLimits/read')
+USAGE_CODEX_SIGNED_OUT = re.compile(r'codex account authentication required\b')
+USAGE_CODEX_LABELS = {300: '5h', 10080: 'Weekly'}
+
+
+USAGE_CODEX_FILE_LIMIT = 1024 * 1024
+USAGE_CODEX_REFRESH_MARGIN = 15 * 60
+
+
+def usage_codex_home_key(path):
+    real = os.path.realpath(path)
+    try:
+        st = os.stat(real)
+    except FileNotFoundError:
+        return ('path', real)
+    except OSError:
+        return None
+    return ('inode', st.st_dev, st.st_ino)
+
+
+def usage_resolve_codex_home(account):
+    home = os.environ.get('HOME', '')
+    if 'profile' not in account:
+        existing = os.environ.get('CODEX_HOME')
+        if existing:
+            return ('inherit', os.path.realpath(existing)) if os.path.isabs(existing) else ('invalid', None)
+        return ('inherit', os.path.realpath(os.path.join(home, '.codex'))) if os.path.isabs(home) else ('invalid', None)
+    prof = account['profile']
+    if prof['variable'] != 'CODEX_HOME' or not os.path.isabs(home):
+        return 'invalid', None
+    root = os.path.normpath(home)
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    expanded = os.path.normpath(os.path.join(root, prof['folder'][2:]))
+    if not expanded.startswith(prefix) or holds_credential(expanded) or holds_credential('CODEX_HOME=' + expanded):
+        return 'invalid', None
+    real_root = os.path.realpath(root)
+    real_prefix = real_root if real_root.endswith(os.sep) else real_root + os.sep
+    real = os.path.realpath(expanded)
+    if not real.startswith(real_prefix):
+        return 'invalid', None
+    return 'set', real
+
+
+def usage_codex_read(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not a file')
+        data = f.read(USAGE_CODEX_FILE_LIMIT + 1)
+    if len(data) > USAGE_CODEX_FILE_LIMIT:
+        raise ValueError('too big')
+    return data
+
+
+def usage_codex_store_is_file(config):
+    if config is None:
+        return True
+    try:
+        import tomllib
+        doc = tomllib.loads(config.decode('utf-8'))
+    except (ImportError, UnicodeDecodeError, ValueError):
+        return False
+
+    def nested(table):
+        return any(k == 'cli_auth_credentials_store' or (isinstance(v, dict) and nested(v))
+                   or (isinstance(v, list) and any(isinstance(i, dict) and nested(i) for i in v))
+                   for k, v in table.items())
+
+    rest = {k: v for k, v in doc.items() if k != 'cli_auth_credentials_store'}
+    return doc.get('cli_auth_credentials_store', 'file') == 'file' and not nested(rest)
+
+
+def usage_codex_jwt_exp(token):
+    import base64
+    try:
+        part = token.split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)), object_pairs_hook=unique)
+    except (AttributeError, IndexError, ValueError, TypeError):
+        return None
+    exp = claims.get('exp') if isinstance(claims, dict) else None
+    return exp if type(exp) is int else None
+
+
+def usage_codex_auth_safe_from_refresh(data):
+    try:
+        auth = json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(auth, dict):
+        return False
+    tokens = auth.get('tokens')
+    if tokens is None:
+        return True
+    if not isinstance(tokens, dict):
+        return False
+    exp = usage_codex_jwt_exp(tokens.get('access_token'))
+    return exp is not None and exp > time.time() + USAGE_CODEX_REFRESH_MARGIN
+
+
+def usage_codex_sandbox(codex_home, sandbox):
+    try:
+        config = usage_codex_read(os.path.join(codex_home, 'config.toml'))
+        auth = usage_codex_read(os.path.join(codex_home, 'auth.json'))
+    except (OSError, ValueError):
+        return None
+    if not usage_codex_store_is_file(config):
+        return None
+    if auth is None:
+        return 'empty'
+    if not usage_codex_auth_safe_from_refresh(auth):
+        return None
+    fd = os.open(os.path.join(sandbox, 'auth.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(auth)
+    return 'auth'
+
+
+def usage_run_codex(codex_path, codex_home, timeout):
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix='openwiz-usage-', ignore_cleanup_errors=True) as tmp:
+        cwd, sandbox = os.path.join(tmp, 'work'), os.path.join(tmp, 'codex-home')
+        try:
+            os.mkdir(cwd, 0o700)
+            os.mkdir(sandbox, 0o700)
+            login = usage_codex_sandbox(codex_home, sandbox)
+            if login is None:
+                return None
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CODEX_')}
+            env['CODEX_HOME'] = sandbox
+            proc = subprocess.Popen([codex_path, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, cwd=cwd, env=env, start_new_session=True)
+        except OSError:
+            return None
+        buf, total = bytearray(), 0
+
+        def send(method, rid=None):
+            assert method in USAGE_CODEX_READS
+            msg = {'method': method, **({'id': rid} if rid is not None else {})}
+            if method == 'initialize':
+                msg['params'] = {'clientInfo': {'name': 'openwiz', 'version': '1'}}
+            proc.stdin.write((json.dumps(msg) + '\n').encode())
+            proc.stdin.flush()
+
+        def answer(rid):
+            nonlocal total
+            while True:
+                while b'\n' in buf:
+                    line, _, rest = bytes(buf).partition(b'\n')
+                    buf[:] = rest
+                    try:
+                        msg = json.loads(line.decode('utf-8'), object_pairs_hook=unique)
+                    except ValueError:
+                        return None
+                    if isinstance(msg, dict) and msg.get('id') == rid and 'method' not in msg:
+                        if isinstance(msg.get('error'), dict):
+                            m = msg['error'].get('message')
+                            return 'error', m if isinstance(m, str) else ''
+                        return ('result', msg['result']) if 'result' in msg else None
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not sel.select(rem):
+                    return None
+                chunk = os.read(proc.stdout.fileno(), min(8192, USAGE_OUTPUT_LIMIT + 1 - total))
+                total += len(chunk)
+                if not chunk or total > USAGE_OUTPUT_LIMIT:
+                    return None
+                buf.extend(chunk)
+
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                send('initialize', 1)
+                first = answer(1)
+                if not first or first[0] != 'result':
+                    return None
+                send('initialized')
+                send('account/rateLimits/read', 2)
+                res = answer(2)
+                return res + (login,) if res else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            for s in (proc.stdin, proc.stdout):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def usage_codex_windows(result):
+    snap = result.get('rateLimits') if isinstance(result, dict) else None
+    if not isinstance(snap, dict):
+        return None
+    windows = []
+    for key in ('primary', 'secondary'):
+        w = snap.get(key)
+        if w is None:
+            continue
+        if not isinstance(w, dict):
+            return None
+        pct, mins, reset = w.get('usedPercent'), w.get('windowDurationMins'), w.get('resetsAt')
+        if (type(pct) not in (int, float) or not 0 <= pct <= 100 or type(mins) is not int or mins not in USAGE_CODEX_LABELS
+                or not (reset is None or (type(reset) is int and reset > 0))):
+            return None
+        if reset is None:
+            stamp = None
+        else:
+            try:
+                stamp = usage_utc_stamp(datetime.fromtimestamp(reset, timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                return None
+            if stamp is None:
+                return None
+        windows.append({'label': USAGE_CODEX_LABELS[mins], 'used_percent': pct, 'resets_at': stamp})
+    labels = [w['label'] for w in windows]
+    return windows if windows and len(set(labels)) == len(labels) else None
+
+
+def usage_codex(account, checked_at, now, deadline, resolved, ambiguous):
+    lane, label, src = 'local:%s:%s' % (account['harness'], account['label']), account['label'], 'codex app-server'
+    rem, codex_path = deadline - time.monotonic(), shutil.which('codex')
+    ok = rem > 0 and codex_path and resolved[0] != 'invalid' and not ambiguous
+    res = usage_run_codex(codex_path, resolved[1], min(USAGE_WAIT, rem)) if ok else None
+    if res and res[0] == 'result':
+        windows = usage_codex_windows(res[1])
+        if windows:
+            return usage_lane(lane, label, src, checked_at, 'signed-in', windows=windows)
+    if res and res[0] == 'error' and res[2] == 'empty' and USAGE_CODEX_SIGNED_OUT.match(res[1]):
+        return usage_lane(lane, label, src, checked_at, 'signed-out')
+    return usage_lane(lane, label, src, checked_at, 'unavailable', reason='probe-failed')
+
+
+USAGE_PROBES = {'claude': usage_claude, 'codex': usage_codex}
 
 
 def usage(accounts):
@@ -1838,6 +2129,13 @@ def usage(accounts):
     for kind, key in resolved.values():
         if kind != 'invalid':
             counts[key] = counts.get(key, 0) + 1
+    codex = {i: usage_resolve_codex_home(a) for i, a in enumerate(accounts) if a['harness'] == 'codex'}
+    codex_keys = {i: usage_codex_home_key(r[1]) if r[0] != 'invalid' else None for i, r in codex.items()}
+    codex = {i: r if codex_keys[i] else ('invalid', None) for i, r in codex.items()}
+    codex_counts = {}
+    for key in codex_keys.values():
+        if key:
+            codex_counts[key] = codex_counts.get(key, 0) + 1
     lanes = []
     for i, account in enumerate(accounts):
         probe = USAGE_PROBES.get(account['harness'])
@@ -1847,6 +2145,10 @@ def usage(accounts):
         elif account['harness'] == 'claude':
             r = resolved[i]
             lanes.append(probe(account, checked_at, now, deadline, r, r[0] != 'invalid' and counts.get(r[1], 0) > 1))
+        elif account['harness'] == 'codex':
+            r = codex[i]
+            lanes.append(probe(account, checked_at, now, deadline, r,
+                               r[0] != 'invalid' and codex_counts.get(codex_keys[i], 0) > 1))
         else:
             lanes.append(probe(account, checked_at, now, deadline))
     return {'schema': 'openwiz.usage.v1', 'lanes': lanes}
@@ -1867,11 +2169,16 @@ def answer(cmd):
                  'workspace': None, 'mode': None}
         if row:
             state.update(row=row, session=str(uuid.uuid4()) if 'chosen' in row['session'] else None)
+        limit = cap()
+        place = None if limit is None else lock_held_for_a_free_place(limit)
         try:
             saved(run, state)
             os.close(os.open(os.path.join(STATE, run + '.lock'), os.O_WRONLY | os.O_CREAT, 0o600))
         except OSError:
             raise Refused('the driver cannot save runs in its state folder; nothing was started', WRITABLE)
+        finally:
+            if place is not None:
+                os.close(place)
         try:
             approved = approved_mode(req['repository'], req['harness'])
             if row and approved not in row['modes']:

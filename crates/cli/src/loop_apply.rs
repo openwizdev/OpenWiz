@@ -1,4 +1,6 @@
-use std::io::Write;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -6,6 +8,7 @@ use openwiz_adapter_cloudroom::loop_files::{
     self, Action, Difference, PlanItem, Refusal, RoomCommand, Written,
 };
 use openwiz_adapter_cloudroom::source::CloudRoomSource;
+use openwiz_core::loops::actions;
 use serde_json::{Value, json};
 
 use super::{Args, escape_untrusted as esc, loop_plan};
@@ -428,4 +431,377 @@ fn summary(report: &Report) -> String {
         ));
     }
     out
+}
+
+pub fn run_github_actions(args: &Args, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let fail =
+        |stdout: &mut dyn Write, stderr: &mut dyn Write, code: i32, kind: &str, message: String| {
+            let _ = writeln!(stderr, "openwiz: loop apply: {}", esc(&message));
+            if args.json {
+                let doc = json!({
+                    "schema": "openwiz.cli-error.v1", "command": "loop.apply", "exit_code": code,
+                    "error": {"kind": kind, "message": message},
+                });
+                let _ = writeln!(stdout, "{doc}");
+            }
+            code
+        };
+    let id = args.operands[0].as_str();
+    let repo_dir_raw = args.repo_dir.as_deref().unwrap_or_default();
+    let canonical_repo = match loop_plan::canonical_repo_dir(repo_dir_raw) {
+        Ok(dir) => dir,
+        Err(why) => {
+            return fail(
+                stdout,
+                stderr,
+                1,
+                "read_failed",
+                format!("{why}; nothing was applied"),
+            );
+        }
+    };
+    let harnesses = match loop_plan::load_harnesses(&canonical_repo, args.harnesses.as_deref()) {
+        Ok(h) => h,
+        Err(why) => {
+            return fail(
+                stdout,
+                stderr,
+                1,
+                "read_failed",
+                format!("{why}; nothing was applied"),
+            );
+        }
+    };
+    let shown = args.file.clone().unwrap_or_else(|| format!("{id}.md"));
+    let entry =
+        match loop_plan::read_one_repo_loop(&canonical_repo, Path::new(repo_dir_raw), &shown) {
+            Ok(entry) => entry,
+            Err(why) => {
+                return fail(
+                    stdout,
+                    stderr,
+                    1,
+                    "read_failed",
+                    format!("{why}; nothing was applied"),
+                );
+            }
+        };
+    let notes: Vec<&str> = actions::RUNNER_NOTES.to_vec();
+    let finish_ga = |outcome: Outcome,
+                     action: &str,
+                     path: Option<&str>,
+                     workflow: Option<&str>,
+                     differences: &[String],
+                     read_back: Option<bool>,
+                     refusals: Vec<Value>,
+                     stdout: &mut dyn Write,
+                     stderr: &mut dyn Write|
+     -> i32 {
+        let code = outcome.exit_code();
+        let written = if args.json {
+            let doc = json!({
+                "schema": "openwiz.loop-github-actions-apply.v1",
+                "command": "apply",
+                "runner": "github-actions",
+                "exit_code": code,
+                "repo_dir": repo_dir_raw,
+                "id": id,
+                "file": entry.shown,
+                "action": action,
+                "path": path,
+                "outcome": outcome.word(),
+                "workflow": workflow,
+                "differences": differences,
+                "read_back": read_back.map(|unchanged| json!({"unchanged": unchanged})),
+                "refusals": refusals,
+                "notes": notes,
+            });
+            writeln!(stdout, "{doc}")
+        } else {
+            let mut out = String::new();
+            let file = esc(&entry.shown);
+            if let Some(p) = path {
+                out.push_str(&format!("{file}: {} {}\n", outcome.word(), esc(p)));
+            } else {
+                out.push_str(&format!("{file}: {}\n", outcome.word()));
+            }
+            for r in &refusals {
+                let field = esc(r["field"].as_str().unwrap_or_default());
+                let msg = esc(r["message"].as_str().unwrap_or_default());
+                out.push_str(&format!("{file}: {field}: {msg}\n"));
+            }
+            for d in differences {
+                out.push_str(&format!("{file}: difference: {}\n", esc(d)));
+            }
+            for n in &notes {
+                out.push_str(&format!("note: {}\n", esc(n)));
+            }
+            stdout.write_all(out.as_bytes())
+        };
+        if written.is_err() {
+            let _ = writeln!(
+                stderr,
+                "openwiz: loop apply: the output could not be written"
+            );
+            return 1;
+        }
+        code
+    };
+
+    if let Some(file_id) = entry.read.id.as_deref().filter(|f| *f != id) {
+        let refusal = json!({
+            "file": entry.shown,
+            "code": "apply-id-mismatch",
+            "field": "id",
+            "message": format!("the file's id is {file_id}, not {id}"),
+        });
+        return finish_ga(
+            Outcome::Refused,
+            "refused",
+            None,
+            None,
+            &[],
+            None,
+            vec![refusal],
+            stdout,
+            stderr,
+        );
+    }
+    let Some(loop_input) = entry
+        .read
+        .file
+        .as_ref()
+        .and_then(loop_plan::to_actions_loop)
+    else {
+        let refusals: Vec<Value> = entry
+            .read
+            .refusals
+            .iter()
+            .map(|r| {
+                json!({
+                    "file": entry.shown,
+                    "code": r.code,
+                    "field": r.field,
+                    "message": r.message,
+                })
+            })
+            .collect();
+        return finish_ga(
+            Outcome::Refused,
+            "refused",
+            None,
+            None,
+            &[],
+            None,
+            refusals,
+            stdout,
+            stderr,
+        );
+    };
+
+    let workflows = loop_plan::read_workflows(&canonical_repo).ok();
+    let plan_req = actions::PlanRequest {
+        file: &entry.repo_rel,
+        loop_file: &loop_input,
+        starter: args.starter.as_deref(),
+        harnesses: &harnesses,
+        accept_utc: args.utc,
+        workflows: workflows.as_ref(),
+    };
+    let planned = match actions::plan(&plan_req) {
+        Ok(outcome) => outcome,
+        Err(refusal) => {
+            return finish_ga(
+                Outcome::Refused,
+                "refused",
+                None,
+                None,
+                &[],
+                None,
+                vec![loop_plan::actions_refusal_json(&entry.shown, &refusal)],
+                stdout,
+                stderr,
+            );
+        }
+    };
+    let action_word = planned.action.word();
+    if planned.action == actions::Action::Unchanged {
+        return finish_ga(
+            Outcome::Unchanged,
+            &action_word,
+            Some(&planned.path),
+            Some(&planned.workflow),
+            &planned.differences,
+            None,
+            Vec::new(),
+            stdout,
+            stderr,
+        );
+    }
+
+    let own = actions::own_workflow_filename(&loop_input.id);
+    if let Err(why) = write_workflow_atomic(&canonical_repo, &own, planned.workflow.as_bytes()) {
+        let refusal = json!({
+            "file": entry.shown,
+            "code": "actions-write",
+            "field": "workflow",
+            "message": format!("could not write {}: {why}", planned.path),
+        });
+        return finish_ga(
+            Outcome::Failed,
+            &action_word,
+            Some(&planned.path),
+            Some(&planned.workflow),
+            &planned.differences,
+            None,
+            vec![refusal],
+            stdout,
+            stderr,
+        );
+    }
+
+    let after = match loop_plan::read_workflows(&canonical_repo) {
+        Ok(wf) => wf,
+        Err(why) => {
+            let refusal = json!({
+                "file": entry.shown,
+                "code": "actions-read",
+                "field": "workflows",
+                "message": format!("read-back failed after write: {why}"),
+            });
+            return finish_ga(
+                Outcome::Unknown,
+                &action_word,
+                Some(&planned.path),
+                Some(&planned.workflow),
+                &planned.differences,
+                None,
+                vec![refusal],
+                stdout,
+                stderr,
+            );
+        }
+    };
+    let check_back = actions::plan(&actions::PlanRequest {
+        file: &entry.repo_rel,
+        loop_file: &loop_input,
+        starter: args.starter.as_deref(),
+        harnesses: &harnesses,
+        accept_utc: args.utc,
+        workflows: Some(&after),
+    });
+    match check_back {
+        Ok(rb) if rb.action == actions::Action::Unchanged => {
+            let outcome = match planned.action {
+                actions::Action::Create => Outcome::Created,
+                actions::Action::Update => Outcome::Updated,
+                actions::Action::Unchanged => Outcome::Unchanged,
+            };
+            finish_ga(
+                outcome,
+                &action_word,
+                Some(&planned.path),
+                Some(&planned.workflow),
+                &planned.differences,
+                Some(true),
+                Vec::new(),
+                stdout,
+                stderr,
+            )
+        }
+        Ok(_) => finish_ga(
+            Outcome::Different,
+            &action_word,
+            Some(&planned.path),
+            Some(&planned.workflow),
+            &planned.differences,
+            Some(false),
+            Vec::new(),
+            stdout,
+            stderr,
+        ),
+        Err(refusal) => finish_ga(
+            Outcome::Unknown,
+            &action_word,
+            Some(&planned.path),
+            Some(&planned.workflow),
+            &planned.differences,
+            Some(false),
+            vec![loop_plan::actions_refusal_json(&entry.shown, &refusal)],
+            stdout,
+            stderr,
+        ),
+    }
+}
+
+fn no_follow_flag() -> i32 {
+    if cfg!(target_vendor = "apple") {
+        0x0100
+    } else if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+        0o100000
+    } else {
+        0o400000
+    }
+}
+
+fn ensure_real_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::other("path is not a real directory")),
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir(path),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_workflow_atomic(
+    canonical_repo: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let github_dir = canonical_repo.join(".github");
+    ensure_real_dir(&github_dir)?;
+    let wf_dir = github_dir.join("workflows");
+    ensure_real_dir(&wf_dir)?;
+    let target = wf_dir.join(filename);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::other(
+                "target workflow path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut attempt = 0u32;
+    let (tmp_path, mut file) = loop {
+        let candidate = wf_dir.join(format!(
+            ".{filename}.tmp.{}.{stamp}.{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(no_follow_flag())
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }

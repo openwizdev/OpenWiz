@@ -285,6 +285,34 @@ class SignIn(Recording):
         self.assertIn('gh auth login', step3)
         self.assertIn('unset', step3)
 
+    def test_status_refuses_environment_tokens_like_sign_in(self):
+        self.update_scenario(account='synthetic-owner')
+        secret = 'synthetic-not-a-token'
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'):
+            with self.subTest(variable=name):
+                result = self.tool('status', env={name: secret})
+                self.assertEqual((result['code'], result['login']), ('login_token_environment', None))
+                step = result.get('next')
+                self.assertIsInstance(step, str)
+                self.assertIn(name, step)
+                self.assertIn('gh auth login', step)
+                self.assertIn('unset', step)
+                self.assertNotIn(secret, step)
+        self.assertEqual(self.calls(), [])
+
+    def test_missing_gh_reports_login_gh_missing_with_next_for_status_and_sign_in(self):
+        empty = self.base / 'empty-path'
+        empty.mkdir()
+        for command in (('status',), ('sign-in',), ('sign-in', '--yes')):
+            with self.subTest(command=command):
+                result = self.tool(*command, env={'PATH': str(empty)})
+                self.assertEqual((result['code'], result['login']), ('login_gh_missing', None))
+                step = result.get('next')
+                self.assertIsInstance(step, str)
+                self.assertIn('https://cli.github.com', step)
+                self.assertIn('gh auth login', step)
+        self.assertEqual(self.calls(), [])
+
     def test_the_selected_repository_access_is_read_back(self):
         self.prepare()
         self.update_scenario(account='synthetic-owner')
