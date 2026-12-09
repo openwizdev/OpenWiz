@@ -171,6 +171,14 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             "loop.apply.github-actions",
             "--runner --repo-dir --from --starter --utc --harnesses --json --help",
         ),
+        (
+            "loop.plan.cron",
+            "--runner --project --starter --json --help",
+        ),
+        (
+            "loop.apply.cron",
+            "--runner --project --from --starter --json --help",
+        ),
         ("github.token", "--repository --read --help"),
         ("init", "--repository --state-dir --json"),
         (
@@ -402,7 +410,9 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
             | "loop.apply"
             | "loop.export.github-actions"
             | "loop.plan.github-actions"
-            | "loop.apply.github-actions" => continue,
+            | "loop.apply.github-actions"
+            | "loop.plan.cron"
+            | "loop.apply.cron" => continue,
             "settings.set" => {
                 for flag in command["flags"].as_array().unwrap() {
                     let mut args =
@@ -659,6 +669,8 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "loop.export.github-actions",
             "loop.plan.github-actions",
             "loop.apply.github-actions",
+            "loop.plan.cron",
+            "loop.apply.cron",
             "github.token",
             "init",
             "init.apply",

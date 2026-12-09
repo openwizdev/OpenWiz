@@ -12,8 +12,8 @@ case "${0##*/} $*" in
   "crontab -l")
     [ -e "$HOME/crontab.fail-read" ] && { echo 'synthetic read failure' >&2; exit 2; }
     [ -e "$HOME/crontab.txt" ] || { echo 'no crontab for synthetic' >&2; exit 1; }
-    cat "$HOME/crontab.txt";;
-  "crontab -") cat > "$HOME/crontab.txt";;
+    /bin/cat "$HOME/crontab.txt";;
+  "crontab -") /bin/cat > "$HOME/crontab.txt";;
   "systemctl --user daemon-reload") ;;
   "systemctl --user enable --now "*) : > "$HOME/enabled-$4";;
   "systemctl --user is-enabled "*) [ -e "$HOME/enabled-$3" ] && echo enabled || { echo disabled; exit 1; };;
@@ -55,10 +55,12 @@ impl Bed {
     }
 
     fn write_loop(&self, name: &str, frontmatter: &str) -> String {
-        let path = self.sandbox.0.join(name);
+        let path = self.project.join(name);
         fs::write(
             &path,
-            format!("---\n{frontmatter}---\nSummarize the messages waiting in the example inbox.\n"),
+            format!(
+                "---\n{frontmatter}---\nSummarize the messages waiting in the example inbox.\n"
+            ),
         )
         .unwrap();
         name.to_owned()
@@ -70,7 +72,10 @@ impl Bed {
         let output: Output = self.sandbox.run(&all);
         let code = output.status.code().unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.ends_with('\n') && stdout.lines().count() == 1, "{stdout}");
+        assert!(
+            stdout.ends_with('\n') && stdout.lines().count() == 1,
+            "{stdout}"
+        );
         let doc: Value = serde_json::from_str(&stdout).unwrap();
         let name = if doc["schema"] == "openwiz.cli-error.v1" {
             "cli.v1.schema.json"
@@ -81,7 +86,11 @@ impl Bed {
             &fs::read_to_string(Path::new(ROOT).join("contracts").join(name)).unwrap(),
         )
         .unwrap();
-        assert_eq!(schema::validate(&against, &doc), Vec::<String>::new(), "{doc:#}");
+        assert_eq!(
+            schema::validate(&against, &doc),
+            Vec::<String>::new(),
+            "{doc:#}"
+        );
         assert_eq!(doc["exit_code"], code, "{doc:#}");
         (code, doc)
     }
@@ -96,7 +105,11 @@ fn machine_zone() -> String {
     let link = fs::read_link("/etc/localtime").unwrap();
     let link = link.to_str().unwrap();
     let zone = &link[link.find("zoneinfo/").unwrap() + "zoneinfo/".len()..];
-    if zone == "Etc/UTC" { "UTC".into() } else { zone.into() }
+    if zone == "Etc/UTC" {
+        "UTC".into()
+    } else {
+        zone.into()
+    }
 }
 
 fn digest(trigger: &str, extra: &str) -> String {
@@ -106,12 +119,18 @@ fn digest(trigger: &str, extra: &str) -> String {
 }
 
 fn local_cron() -> String {
-    format!(r#"{{"cron": "15 9 * * 1-5", "timezone": "{}"}}"#, machine_zone())
+    format!(
+        r#"{{"cron": "15 9 * * 1-5", "timezone": "{}"}}"#,
+        machine_zone()
+    )
 }
 
 fn refusal(doc: &Value) -> [String; 2] {
     let r = &doc["refusals"][0];
-    [r["code"].as_str().unwrap().into(), r["field"].as_str().unwrap().into()]
+    [
+        r["code"].as_str().unwrap().into(),
+        r["field"].as_str().unwrap().into(),
+    ]
 }
 
 #[test]
@@ -127,7 +146,9 @@ fn loop_cron_every_pinned_case_plans_its_exact_bytes_or_refusal() {
         let project = case["project"].as_str().unwrap_or("synthetic project");
         let project = Path::new(project).file_name().unwrap().to_str().unwrap();
         let bed = Bed::new(project);
-        let trigger = case.get("trigger").map_or(default_trigger.clone(), Value::to_string);
+        let trigger = case
+            .get("trigger")
+            .map_or(default_trigger.clone(), Value::to_string);
         let mut front = digest(&trigger, "");
         if let Some(name) = case["name"].as_str() {
             front = front.replace("Synthetic digest", name);
@@ -156,13 +177,21 @@ fn loop_cron_every_pinned_case_plans_its_exact_bytes_or_refusal() {
             Value::Array(want) if want.len() == 2 && !want[0].as_str().unwrap().contains(' ') => {
                 assert_eq!(code, 5, "{case_name}: {doc:#}");
                 assert_eq!(item["action"], "refused", "{case_name}");
-                assert_eq!(refusal(item), [want[0].as_str().unwrap(), want[1].as_str().unwrap()], "{case_name}");
+                assert_eq!(
+                    refusal(item),
+                    [want[0].as_str().unwrap(), want[1].as_str().unwrap()],
+                    "{case_name}"
+                );
                 assert_eq!(item["writes"], Value::Array(vec![]), "{case_name}");
             }
             Value::Array(want) => {
                 assert_eq!(code, 0, "{case_name}: {doc:#}");
                 let line = want[0].as_str().unwrap().replace(fake, real);
-                assert_eq!(item["writes"][0]["bytes"], format!("{line}\n"), "{case_name}");
+                assert_eq!(
+                    item["writes"][0]["bytes"],
+                    format!("{line}\n"),
+                    "{case_name}"
+                );
             }
             Value::String(timer) => {
                 assert_eq!(code, 0, "{case_name}: {doc:#}");
@@ -190,35 +219,76 @@ fn loop_cron_apply_changes_only_the_marked_line_and_retries_safely() {
         "*/15 8 * * * openwiz loop fire syn-digest --project '{real}' --starter t3 # Synthetic digest [wizloop:syn-digest]\n"
     );
     let tail = "17 10 * * * /usr/bin/true\n";
-    fs::write(bed.home().join("crontab.txt"), format!("{others}{old}{tail}")).unwrap();
+    fs::write(
+        bed.home().join("crontab.txt"),
+        format!("{others}{old}{tail}"),
+    )
+    .unwrap();
     fs::write(bed.home().join("crontab.fail-read"), "").unwrap();
-    let args = ["loop", "apply", "syn-digest", "--runner", "cron", "--from", &file, "--starter", "t3"];
+    let args = [
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "cron",
+        "--from",
+        &file,
+        "--starter",
+        "t3",
+    ];
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, doc["outcome"].as_str()), (5, Some("failed")), "{doc:#}");
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (5, Some("failed")),
+        "{doc:#}"
+    );
     assert_eq!(refusal(&doc), ["cron-read", "scheduler"]);
     assert_eq!(bed.crontab().unwrap(), format!("{others}{old}{tail}"));
     assert!(!bed.calls().contains("crontab -\n"));
 
     fs::remove_file(bed.home().join("crontab.fail-read")).unwrap();
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, doc["outcome"].as_str()), (0, Some("updated")), "{doc:#}");
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("updated")),
+        "{doc:#}"
+    );
     assert_eq!(doc["read_back"]["unchanged"], true);
     let new = format!(
         "15 9 * * 1-5 openwiz loop fire syn-digest --project '{real}' --starter t3 # Synthetic digest [wizloop:syn-digest]\n"
     );
     assert_eq!(bed.crontab().unwrap(), format!("{others}{new}{tail}"));
-    let binding = fs::read_to_string(bed.project.join(".openwiz/loops/cron/syn-digest/binding.json")).unwrap();
-    assert!(binding.contains("\"starter\":\"t3\"") || binding.contains("\"starter\": \"t3\""), "{binding}");
+    let binding = fs::read_to_string(
+        bed.project
+            .join(".openwiz/loops/cron/syn-digest/binding.json"),
+    )
+    .unwrap();
+    assert!(
+        binding.contains("\"starter\":\"t3\"") || binding.contains("\"starter\": \"t3\""),
+        "{binding}"
+    );
 
     let writes = bed.calls().matches("crontab -\n").count();
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, doc["outcome"].as_str()), (0, Some("unchanged")), "{doc:#}");
-    assert_eq!(bed.calls().matches("crontab -\n").count(), writes, "an unchanged job is not rewritten");
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("unchanged")),
+        "{doc:#}"
+    );
+    assert_eq!(
+        bed.calls().matches("crontab -\n").count(),
+        writes,
+        "an unchanged job is not rewritten"
+    );
 
     let doubled = format!("{others}{new}{new}{tail}");
     fs::write(bed.home().join("crontab.txt"), &doubled).unwrap();
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, refusal(&doc)), (5, ["cron-marker".into(), "id".into()]), "{doc:#}");
+    assert_eq!(
+        (code, refusal(&doc)),
+        (5, ["cron-marker".into(), "id".into()]),
+        "{doc:#}"
+    );
     assert_eq!(bed.crontab().unwrap(), doubled);
 }
 
@@ -228,8 +298,20 @@ fn loop_cron_apply_without_starter_is_refused_and_writes_nothing() {
         let bed = Bed::new("synthetic project");
         let file = bed.write_loop("digest.md", &digest(&local_cron(), ""));
         fs::write(bed.home().join("crontab.txt"), "5 8 * * * /usr/bin/true\n").unwrap();
-        let (code, doc) = bed.json(&["loop", "apply", "syn-digest", "--runner", runner, "--from", &file]);
-        assert_eq!((code, doc["outcome"].as_str()), (5, Some("refused")), "{doc:#}");
+        let (code, doc) = bed.json(&[
+            "loop",
+            "apply",
+            "syn-digest",
+            "--runner",
+            runner,
+            "--from",
+            &file,
+        ]);
+        assert_eq!(
+            (code, doc["outcome"].as_str()),
+            (5, Some("refused")),
+            "{doc:#}"
+        );
         assert_eq!(refusal(&doc), ["cron-starter", "starter"]);
         assert_eq!(bed.crontab().unwrap(), "5 8 * * * /usr/bin/true\n");
         assert!(!bed.calls().contains("crontab -\n") && !bed.calls().contains("systemctl"));
@@ -242,34 +324,84 @@ fn loop_cron_apply_without_starter_is_refused_and_writes_nothing() {
 fn loop_cron_systemd_apply_writes_only_its_pair_then_enables_and_reads_back() {
     let bed = Bed::new("synthetic project");
     let fx = fixture();
-    let file = bed.write_loop("digest.md", &digest(r#"{"cron": "15 9 * * 1-5", "timezone": "UTC"}"#, ""));
+    let file = bed.write_loop(
+        "digest.md",
+        &digest(r#"{"cron": "15 9 * * 1-5", "timezone": "UTC"}"#, ""),
+    );
     let other = "[Unit]\nDescription=Someone else's unit\n";
     fs::write(bed.units().join("backup.service"), other).unwrap();
-    let args = ["loop", "apply", "syn-digest", "--runner", "systemd", "--from", &file, "--starter", "t3"];
+    let args = [
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "systemd",
+        "--from",
+        &file,
+        "--starter",
+        "t3",
+    ];
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, doc["outcome"].as_str()), (0, Some("created")), "{doc:#}");
-    let service = fx["service"].as_str().unwrap().replace(fx["project"].as_str().unwrap(), bed.project.to_str().unwrap());
-    assert_eq!(fs::read_to_string(bed.units().join("wizloop-syn-digest.service")).unwrap(), service);
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("created")),
+        "{doc:#}"
+    );
+    let service = fx["service"].as_str().unwrap().replace(
+        fx["project"].as_str().unwrap(),
+        bed.project.to_str().unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(bed.units().join("wizloop-syn-digest.service")).unwrap(),
+        service
+    );
     assert_eq!(
         fs::read_to_string(bed.units().join("wizloop-syn-digest.timer")).unwrap(),
         fx["cases"]["systemd-weekdays"]["want"].as_str().unwrap()
     );
-    assert_eq!(fs::read_to_string(bed.units().join("backup.service")).unwrap(), other);
+    assert_eq!(
+        fs::read_to_string(bed.units().join("backup.service")).unwrap(),
+        other
+    );
     assert_eq!(fs::read_dir(bed.units()).unwrap().count(), 3);
     assert_eq!(
         bed.calls(),
         "systemctl --user daemon-reload\nsystemctl --user enable --now wizloop-syn-digest.timer\nsystemctl --user is-enabled wizloop-syn-digest.timer\n"
     );
     let (code, doc) = bed.json(&args);
-    assert_eq!((code, doc["outcome"].as_str()), (0, Some("unchanged")), "{doc:#}");
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("unchanged")),
+        "{doc:#}"
+    );
 
     let bed = Bed::new("synthetic project");
-    let file = bed.write_loop("digest.md", &digest(r#"{"cron": "15 9 * * 1-5", "timezone": "UTC"}"#, ""));
+    let file = bed.write_loop(
+        "digest.md",
+        &digest(r#"{"cron": "15 9 * * 1-5", "timezone": "UTC"}"#, ""),
+    );
     let unowned = "[Unit]\nDescription=Hand written\n";
     fs::write(bed.units().join("wizloop-syn-digest.timer"), unowned).unwrap();
-    let (code, doc) = bed.json(&["loop", "apply", "syn-digest", "--runner", "systemd", "--from", &file, "--starter", "t3"]);
-    assert_eq!((code, refusal(&doc)), (5, ["cron-marker".into(), "id".into()]), "{doc:#}");
-    assert_eq!(fs::read_to_string(bed.units().join("wizloop-syn-digest.timer")).unwrap(), unowned);
+    let (code, doc) = bed.json(&[
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "systemd",
+        "--from",
+        &file,
+        "--starter",
+        "t3",
+    ]);
+    assert_eq!(
+        (code, refusal(&doc)),
+        (5, ["cron-marker".into(), "id".into()]),
+        "{doc:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(bed.units().join("wizloop-syn-digest.timer")).unwrap(),
+        unowned
+    );
     assert!(!bed.units().join("wizloop-syn-digest.service").exists());
     assert!(!bed.calls().contains("systemctl"));
 }
