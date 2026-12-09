@@ -28,6 +28,7 @@ mod github_token;
 mod init;
 mod loop_actions;
 mod loop_apply;
+mod loop_cron;
 mod loop_export;
 mod loop_new;
 mod loop_plan;
