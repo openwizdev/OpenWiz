@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -14,9 +15,9 @@ case "${0##*/} $*" in
     [ -e "$HOME/crontab.txt" ] || { echo 'no crontab for synthetic' >&2; exit 1; }
     /bin/cat "$HOME/crontab.txt";;
   "crontab -") /bin/cat > "$HOME/crontab.txt";;
-  "systemctl --user daemon-reload") ;;
+  "systemctl --user daemon-reload")
+    [ ! -e "$HOME/systemctl.fail-reload" ] || { echo 'synthetic reload failure' >&2; exit 1; };;
   "systemctl --user enable --now "*) : > "$HOME/enabled-$4";;
-  "systemctl --user is-enabled "*) [ -e "$HOME/enabled-$3" ] && echo enabled || { echo disabled; exit 1; };;
   *) echo "unexpected call" >&2; exit 99;;
 esac
 "#;
@@ -186,6 +187,7 @@ fn loop_cron_every_pinned_case_plans_its_exact_bytes_or_refusal() {
             }
             Value::Array(want) => {
                 assert_eq!(code, 0, "{case_name}: {doc:#}");
+                assert_eq!(item["action"], "create", "{case_name}");
                 let line = want[0].as_str().unwrap().replace(fake, real);
                 assert_eq!(
                     item["writes"][0]["bytes"],
@@ -195,6 +197,7 @@ fn loop_cron_every_pinned_case_plans_its_exact_bytes_or_refusal() {
             }
             Value::String(timer) => {
                 assert_eq!(code, 0, "{case_name}: {doc:#}");
+                assert_eq!(item["action"], "create", "{case_name}");
                 let service = fx["service"].as_str().unwrap().replace(fake, real);
                 assert_eq!(item["writes"][0]["bytes"], service, "{case_name}");
                 assert_eq!(item["writes"][1]["bytes"], *timer, "{case_name}");
@@ -243,6 +246,7 @@ fn loop_cron_apply_changes_only_the_marked_line_and_retries_safely() {
         "{doc:#}"
     );
     assert_eq!(refusal(&doc), ["cron-read", "scheduler"]);
+    assert_eq!(doc["action"], "refused");
     assert_eq!(bed.crontab().unwrap(), format!("{others}{old}{tail}"));
     assert!(!bed.calls().contains("crontab -\n"));
 
@@ -253,6 +257,7 @@ fn loop_cron_apply_changes_only_the_marked_line_and_retries_safely() {
         (0, Some("updated")),
         "{doc:#}"
     );
+    assert_eq!(doc["action"], "update");
     assert_eq!(doc["read_back"]["unchanged"], true);
     let new = format!(
         "15 9 * * 1-5 openwiz loop fire syn-digest --project '{real}' --starter t3 # Synthetic digest [wizloop:syn-digest]\n"
@@ -275,6 +280,7 @@ fn loop_cron_apply_changes_only_the_marked_line_and_retries_safely() {
         (0, Some("unchanged")),
         "{doc:#}"
     );
+    assert_eq!(doc["action"], "none");
     assert_eq!(
         bed.calls().matches("crontab -\n").count(),
         writes,
@@ -364,15 +370,59 @@ fn loop_cron_systemd_apply_writes_only_its_pair_then_enables_and_reads_back() {
         other
     );
     assert_eq!(fs::read_dir(bed.units()).unwrap().count(), 3);
+    let enable =
+        "systemctl --user daemon-reload\nsystemctl --user enable --now wizloop-syn-digest.timer\n";
+    assert_eq!(bed.calls(), enable);
+    assert_eq!(doc["action"], "create");
+    let pair = |bed: &Bed| {
+        ["wizloop-syn-digest.service", "wizloop-syn-digest.timer"]
+            .map(|name| fs::metadata(bed.units().join(name)).unwrap().ino())
+    };
+    let written = pair(&bed);
+    let (code, doc) = bed.json(&args);
     assert_eq!(
-        bed.calls(),
-        "systemctl --user daemon-reload\nsystemctl --user enable --now wizloop-syn-digest.timer\nsystemctl --user is-enabled wizloop-syn-digest.timer\n"
+        (code, doc["outcome"].as_str(), doc["action"].as_str()),
+        (0, Some("unchanged"), Some("none")),
+        "{doc:#}"
     );
+    assert_eq!(pair(&bed), written, "a matching pair is not rewritten");
+    assert_eq!(bed.calls(), format!("{enable}{enable}"));
+
+    let bed = Bed::new("synthetic project");
+    let file = bed.write_loop(
+        "digest.md",
+        &digest(r#"{"cron": "15 9 * * 1-5", "timezone": "UTC"}"#, ""),
+    );
+    let args = [
+        args[0], args[1], args[2], args[3], args[4], args[5], &file, args[7], args[8],
+    ];
+    fs::write(bed.units().join("backup.service"), other).unwrap();
+    fs::write(bed.home().join("systemctl.fail-reload"), "").unwrap();
+    let (code, doc) = bed.json(&args);
+    assert_eq!(
+        (code, doc["outcome"].as_str(), refusal(&doc)),
+        (5, Some("failed"), ["cron-read".into(), "scheduler".into()]),
+        "{doc:#}"
+    );
+    assert_eq!(bed.calls(), "systemctl --user daemon-reload\n");
+    assert!(!bed.home().join("enabled-wizloop-syn-digest.timer").exists());
+    let written = pair(&bed);
+    fs::remove_file(bed.home().join("systemctl.fail-reload")).unwrap();
     let (code, doc) = bed.json(&args);
     assert_eq!(
         (code, doc["outcome"].as_str()),
         (0, Some("unchanged")),
         "{doc:#}"
+    );
+    assert_eq!(pair(&bed), written, "the retry keeps the written pair");
+    assert_eq!(
+        bed.calls(),
+        format!("systemctl --user daemon-reload\n{enable}")
+    );
+    assert!(bed.home().join("enabled-wizloop-syn-digest.timer").exists());
+    assert_eq!(
+        fs::read_to_string(bed.units().join("backup.service")).unwrap(),
+        other
     );
 
     let bed = Bed::new("synthetic project");
