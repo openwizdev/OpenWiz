@@ -203,3 +203,58 @@ fn md3_five_tables_keep_the_older_lowercase_setting_form() {
         );
     }
 }
+
+#[test]
+fn md3_reviewer_fallback_rows_and_modelless_antigravity_are_parsed() {
+    let models = format!(
+        "## Models\n\n\
+         | Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | Orchestrator | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n\
+         | Builder | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n\
+         | Reviewer | Claude Code | Opus 5.5 | High | `--provider claude-code --model claude-opus-5-5 --reasoning-level high` |\n\
+         | Small builder | follows Builder | | | |\n\
+         | Fixer | follows Builder | | | |\n\
+         | Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |\n\
+         | Reviewer fall-back 2 | Codex | Sol 6.2 | Medium | `--provider codex --model gpt-6.2-sol --reasoning-level medium` |\n\
+         {TAIL}"
+    );
+    let parsed = Rules::parse(&models, &flags()).expect("fall-back rows and model-less antigravity");
+    assert_eq!(
+        parsed.reviewer_for(BuilderFamily::Claude),
+        Some(&AgentRule {
+            harness: "antigravity".into(),
+            model: String::new(),
+            effort: "high".into(),
+        })
+    );
+    assert_eq!(
+        parsed.reviewer_for(BuilderFamily::Gpt),
+        Some(&AgentRule {
+            harness: "claude-code".into(),
+            model: "claude-opus-5-5".into(),
+            effort: "high".into(),
+        })
+    );
+
+    let gap = models.replace("Reviewer fall-back 1", "Reviewer fall-back 2");
+    assert_eq!(Rules::parse(&gap, &flags()).err(), Some("models table refused"));
+
+    let following_fb = models.replace(
+        "| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |",
+        "| Reviewer fall-back 1 | follows Builder | | | |",
+    );
+    assert_eq!(
+        Rules::parse(&following_fb, &flags()).err(),
+        Some("models table refused")
+    );
+
+    let modelless_orch = models.replace(
+        "| Orchestrator | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |",
+        "| Orchestrator | Claude Code | Opus 5.5 | Medium | `--provider claude-code --reasoning-level medium` |",
+    );
+    assert_eq!(
+        Rules::parse(&modelless_orch, &flags()).err(),
+        Some("models table refused")
+    );
+}
