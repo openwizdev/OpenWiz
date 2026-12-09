@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig"
-unset WIZ_BUILT_BY
+unset WIZ_BUILT_BY GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_CONFIG_COUNT
 git config --global user.name synthetic
 git config --global user.email synthetic@users.noreply.github.com
 
@@ -179,6 +179,25 @@ env -u WIZ_BUILT_BY GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
   fail 'fresh shell openwiz[bot] commit must reuse persisted openwiz.builtBy'
 git -C "$work" log -1 --format=%B | grep -qx 'Built-by: gemini-4-neon' ||
   fail 'fresh shell commit did not stamp Built-by from persisted openwiz.builtBy'
+
+good_head="$(git -C "$work" rev-parse HEAD)"
+printf '\377\376invalid utf8\n' > "$tmp/bad-utf8-msg"
+if env -u WIZ_BUILT_BY GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+    GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+    git -C "$work" commit --allow-empty -F "$tmp/bad-utf8-msg" > "$tmp/refusal" 2>&1; then
+  fail 'unreadable non-UTF-8 commit message must stop the commit'
+fi
+grep -q 'could not read commit message' "$tmp/refusal" || { cat "$tmp/refusal" >&2; fail 'expected failed-read refusal from commit-msg'; }
+[ "$(git -C "$work" rev-parse HEAD)" = "$good_head" ] ||
+  fail 'failed-read commit still moved HEAD'
+[ "$(git -C "$work" config --local --get openwiz.builtBy)" = 'gemini-4-neon' ] ||
+  fail 'failed-read commit lost existing openwiz.builtBy'
+env -u WIZ_BUILT_BY GIT_AUTHOR_NAME="$bot_name" GIT_AUTHOR_EMAIL="$bot_email" \
+  GIT_COMMITTER_NAME="$bot_name" GIT_COMMITTER_EMAIL="$bot_email" \
+  git -C "$work" commit --allow-empty -q -m '#5682: safe retry after failed read' ||
+  fail 'safe retry after failed read must succeed with preserved openwiz.builtBy'
+git -C "$work" log -1 --format=%B | grep -qx 'Built-by: gemini-4-neon' ||
+  fail 'safe retry did not reuse preserved openwiz.builtBy'
 
 git -C "$work" config --local --unset openwiz.builtBy
 bot_commit "$work" --allow-empty -q -m '#5682: explicit fixed-by' -m 'Fixed-by: OpenAI Codex sol-medium' ||
