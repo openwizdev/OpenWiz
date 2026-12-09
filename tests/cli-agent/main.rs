@@ -29,6 +29,8 @@ mod init;
 mod loop_actions;
 mod loop_apply;
 mod loop_export;
+mod loop_fire;
+mod loop_new;
 mod loop_plan;
 mod loop_t3;
 mod loop_validate;
@@ -169,6 +171,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
             "loop.apply.github-actions",
             "--runner --repo-dir --from --starter --utc --harnesses --json --help",
         ),
+        ("loop.fire", "--project --starter --json --help"),
         ("github.token", "--repository --read --help"),
         ("init", "--repository --state-dir --json"),
         (
@@ -400,7 +403,8 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
             | "loop.apply"
             | "loop.export.github-actions"
             | "loop.plan.github-actions"
-            | "loop.apply.github-actions" => continue,
+            | "loop.apply.github-actions"
+            | "loop.fire" => continue,
             "settings.set" => {
                 for flag in command["flags"].as_array().unwrap() {
                     let mut args =
@@ -657,6 +661,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "loop.export.github-actions",
             "loop.plan.github-actions",
             "loop.apply.github-actions",
+            "loop.fire",
             "github.token",
             "init",
             "init.apply",

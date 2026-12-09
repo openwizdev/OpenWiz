@@ -351,9 +351,67 @@ def activate_link(build, root):
         temporary.unlink(missing_ok=True)
 
 
+DEFAULT_FLEET_WAKE = (
+    '---\n'
+    'id: "fleet-wake"\n'
+    'name: "Fleet wake-up"\n'
+    'trigger: {"cron": "*/15 * * * *", "timezone": "UTC"}\n'
+    'thread: "new"\n'
+    'secrets: []\n'
+    'priority: 2\n'
+    '---\n'
+    "Check this project's active fleet and advance any ready work, reviews, or merges\n"
+    'according to its fleet settings. Edit this file to change the cadence or prompt\n'
+    'and re-run `openwiz loop apply fleet-wake`. To turn it off, pause or remove its\n'
+    'schedule on your host (`room-cli loop pause <loop-id>` on Cloudroom, or disable\n'
+    'or delete `.github/workflows/wizloop-fleet-wake.yml` on GitHub Actions) and keep\n'
+    'an edited note in this file so updates leave it untouched.\n'
+).encode('utf-8')
+
+
+def install_project_loops(project_dir, templates_dir=None):
+    project = Path(project_dir)
+    path_guard(project)
+    require(project.is_dir() and not project.is_symlink(), 'project directory must exist')
+    loops_dir = project / 'loops'
+    if loops_dir.is_symlink():
+        raise Refused('project loops path must not be a symlink')
+    if not loops_dir.exists():
+        loops_dir.mkdir(mode=0o700)
+    require(loops_dir.is_dir() and not loops_dir.is_symlink(), 'project loops path must be a directory')
+
+    templates = {}
+    if templates_dir is not None:
+        tdir = Path(templates_dir)
+        if tdir.is_dir() and not tdir.is_symlink():
+            for entry in sorted(tdir.iterdir()):
+                if entry.suffix == '.md' and entry.name != 'README.md' and entry.is_file() and not entry.is_symlink():
+                    templates[entry.name] = entry.read_bytes()
+    if 'fleet-wake.md' not in templates:
+        templates['fleet-wake.md'] = DEFAULT_FLEET_WAKE
+
+    created, unchanged, kept = [], [], []
+    for name, expected in sorted(templates.items()):
+        dest = loops_dir / name
+        rel = f'loops/{name}'
+        if dest.is_symlink():
+            raise Refused(f'refusing to write loop file through symlink: {rel}')
+        if dest.exists():
+            require(dest.is_file(), f'loop path is not a regular file: {rel}')
+            if dest.read_bytes() == expected:
+                unchanged.append(rel)
+            else:
+                kept.append(rel)
+        else:
+            write(dest, expected, mode=0o600)
+            created.append(rel)
+    sync(loops_dir)
+    return {'created': created, 'unchanged': unchanged, 'kept': kept}
+
+
 def install(manifest, archive, manifest_sha256, root, target, state_root=None,
             free_bytes=lambda path: shutil.disk_usage(path).free, activate=activate_link, stage_only=False,
-            channel='packaged', release_version=None):
+            channel='packaged', release_version=None, project_dir=None):
     require(channel in CHANNELS, 'unsupported update channel')
     manifest, archive, root = Path(manifest), Path(archive), Path(root)
     value, assets, raw = manifest_at(manifest, manifest_sha256, target)
@@ -606,9 +664,12 @@ def install(manifest, archive, manifest_sha256, root, target, state_root=None,
                     activate(build, root)
             else:
                 activate(build, root)
-        return {'schema': 'openwiz.install-result.v1', 'version': release_version or value['version'],
-                'source': value['source'], 'target': target, 'build': str(build), 'state_root': str(state_root),
-                'activated': not stage_only, 'repaired': repair}
+        result = {'schema': 'openwiz.install-result.v1', 'version': release_version or value['version'],
+                  'source': value['source'], 'target': target, 'build': str(build), 'state_root': str(state_root),
+                  'activated': not stage_only, 'repaired': repair}
+        if project_dir is not None and not stage_only:
+            result['loops'] = install_project_loops(project_dir, build / 'runtime/loops')
+        return result
 
 
 def main():
@@ -616,6 +677,7 @@ def main():
     for flag in ('manifest', 'archive', 'manifest-sha256', 'root', 'target'):
         parser.add_argument('--' + flag, required=True)
     parser.add_argument('--state-root')
+    parser.add_argument('--project-dir')
     parser.add_argument('--stage-only', action='store_true')
     parser.add_argument('--channel', choices=tuple(CHANNELS), default='packaged')
     parser.add_argument('--release-version')

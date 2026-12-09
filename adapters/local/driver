@@ -39,6 +39,7 @@ ENV_NAME = r'(?!OPENWIZ_)[A-Z][A-Z0-9_]{0,59}'
 PROGRAM = r'[A-Za-z0-9][A-Za-z0-9._-]{0,59}'
 CANT_SET_EFFORT = ("this host can't set effort: remove the effort for this harness in your Models table or Roster "
                    "to run it at the host's default")
+FULL = 'this host is full: start on the next host, or wait for a free place'
 GRACE = 10
 PRECHECK_SECONDS = 30
 STOP_SECONDS = 20
@@ -1425,6 +1426,54 @@ def lock(run):
         raise Refused('the driver cannot lock run %s in its state folder' % run, WRITABLE)
 
 
+def cap():
+    value = os.environ.get('OPENWIZ_LOCAL_MAX')
+    if value is None:
+        return None
+    if not re.fullmatch(r'[1-9][0-9]{0,3}', value) or int(value) > 1000:
+        raise Refused('OPENWIZ_LOCAL_MAX is not a whole number from 1 to 1000; nothing was started',
+                      'set OPENWIZ_LOCAL_MAX to a whole number from 1 to 1000, or unset it for no cap, then start '
+                      'again')
+    return int(value)
+
+
+def counts(name):
+    try:
+        with open(os.path.join(STATE, name)) as f:
+            state = json.load(f)
+        turns = state['turns']
+        if type(state['stopped']) is not bool or not isinstance(turns, list):
+            raise ValueError(name)
+        return not state['stopped'] and bool(state.get('starting') or (turns and running(turns[-1])))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError, LookupError):
+        raise Refused('the driver cannot count the agents running here: it cannot tell from %s in its state folder '
+                      'whether that run is running; nothing was started' % name,
+                      'end any processes that run still has, repair that file or move it out of the state folder, '
+                      'then start again')
+
+
+def lock_held_for_a_free_place(limit):
+    try:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        held = os.open(os.path.join(STATE, 'driver.lock'), os.O_RDONLY | os.O_CREAT, 0o600)
+    except OSError:
+        raise Refused('the driver cannot save runs in its state folder; nothing was started', WRITABLE)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        live = sum(counts(n) for n in sorted(os.listdir(STATE)) if re.fullmatch(RUN['run'] + r'\.json', n))
+        if live >= limit:
+            raise Refused('local is full: %d of %d agents are running' % (live, limit), FULL)
+    except (OSError, Refused) as e:
+        os.close(held)
+        if isinstance(e, Refused):
+            raise
+        raise Refused('the driver cannot count the agents running here in its state folder; nothing was started',
+                      WRITABLE)
+    return held
+
+
 def saved(run, state=None):
     path = os.path.join(STATE, run + '.json')
     if state is not None:
@@ -2120,11 +2169,16 @@ def answer(cmd):
                  'workspace': None, 'mode': None}
         if row:
             state.update(row=row, session=str(uuid.uuid4()) if 'chosen' in row['session'] else None)
+        limit = cap()
+        place = None if limit is None else lock_held_for_a_free_place(limit)
         try:
             saved(run, state)
             os.close(os.open(os.path.join(STATE, run + '.lock'), os.O_WRONLY | os.O_CREAT, 0o600))
         except OSError:
             raise Refused('the driver cannot save runs in its state folder; nothing was started', WRITABLE)
+        finally:
+            if place is not None:
+                os.close(place)
         try:
             approved = approved_mode(req['repository'], req['harness'])
             if row and approved not in row['modes']:
