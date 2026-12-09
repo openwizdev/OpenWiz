@@ -154,13 +154,14 @@ def sync(path):
         os.close(fd)
 
 
-def write(path, data, mode=0o600):
+def write(path, data, mode=0o600, sync_files=True):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            if sync_files:
+                os.fsync(stream.fileno())
     except BaseException:
         path.unlink(missing_ok=True)
         raise
@@ -411,7 +412,8 @@ def install_project_loops(project_dir, templates_dir=None):
 
 def install(manifest, archive, manifest_sha256, root, target, state_root=None,
             free_bytes=lambda path: shutil.disk_usage(path).free, activate=activate_link, stage_only=False,
-            channel='packaged', release_version=None, project_dir=None):
+            channel='packaged', release_version=None, project_dir=None, sync_files=True):
+    durable = (not stage_only) or bool(sync_files)
     require(channel in CHANNELS, 'unsupported update channel')
     manifest, archive, root = Path(manifest), Path(archive), Path(root)
     value, assets, raw = manifest_at(manifest, manifest_sha256, target)
@@ -541,12 +543,14 @@ def install(manifest, archive, manifest_sha256, root, target, state_root=None,
                                     hasher.update(chunk)
                                     out.write(chunk)
                                 out.flush()
-                                os.fsync(out.fileno())
+                                if durable:
+                                    os.fsync(out.fileno())
                             require(hasher.hexdigest() == item['sha256'], 'asset checksum mismatch')
-                        write(temporary / 'install-manifest.json', raw)
+                        write(temporary / 'install-manifest.json', raw, sync_files=durable)
                         verify_installed(temporary, assets, raw)
-                        for parent, _, _ in os.walk(temporary, topdown=False):
-                            sync(Path(parent))
+                        if durable:
+                            for parent, _, _ in os.walk(temporary, topdown=False):
+                                sync(Path(parent))
                         if repair:
                             aside = builds / ('.damaged-%d-%s' % (os.getpid(), value['source']))
                             os.rename(build, aside)
@@ -558,7 +562,8 @@ def install(manifest, archive, manifest_sha256, root, target, state_root=None,
                             backups.append(aside)
                         else:
                             os.rename(temporary, build)
-                        sync(builds)
+                        if durable:
+                            sync(builds)
                         verify_installed(build, assets, raw)
                         for backup in backups:
                             shutil.rmtree(backup, ignore_errors=True)
