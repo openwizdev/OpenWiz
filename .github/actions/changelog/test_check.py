@@ -95,8 +95,9 @@ sys.exit(reply.get("exit", 0))
             [{"filename": "adapters/local/driver_test.py", "status": "modified"}],
             [{"filename": "kernel/driver-kit/test_kit.py", "status": "modified"}],
             [{"filename": "kernel/records/model/model_test.py", "status": "removed"}],
-            [{"filename": "adapters/boat/fixtures/prompt-help.txt", "status": "modified"}],
             [{"filename": "kernel/driver-kit/fixtures/planted/sample.py", "status": "added"}],
+            [{"filename": "kernel/driver-kit/fixtures/no-proc/python3", "status": "modified"}],
+            [{"filename": "kernel/records-kit/fixtures/valid.json", "status": "modified"}],
         ]:
             with self.subTest(nonproduct=files):
                 result, _ = self.run_check(files=files)
@@ -112,6 +113,10 @@ sys.exit(reply.get("exit", 0))
             "adapters/boat/_test.py",
             "adapters/boat/test_driver.sh",
             "adapters/boat/fixtures",
+            "adapters/boat/fixtures/prompt-help.txt",
+            "adapters/cursor/fixtures/kit-host.json",
+            "adapters/capy/fixtures/kit-host.json",
+            "adapters/cursor/fixtures/test_helper.py",
             "kernel/driver-kit/kit.py",
             "kernel/driver.v1.md",
             "kernel/test_kit/kit.py",
@@ -127,13 +132,28 @@ sys.exit(reply.get("exit", 0))
             {"filename": "adapters/boat/driver.py", "status": "modified"},
         ])
         self.assert_case(1, files=[
+            {"filename": "adapters/cursor/test_driver.py", "status": "modified"},
+            {"filename": "adapters/cursor/fixtures/kit-host.json", "status": "modified"},
+        ])
+        self.assert_case(1, files=[
             {"filename": "adapters/boat/test_driver.py", "status": "renamed",
              "previous_filename": "adapters/boat/driver.py"},
+        ])
+        self.assert_case(1, files=[
+            {"filename": "adapters/cursor/test_driver.py", "status": "renamed",
+             "previous_filename": "adapters/cursor/fixtures/kit-host.json"},
         ])
         self.assert_case(1, files=[
             {"filename": "kernel/driver-kit/kit.py", "status": "renamed",
              "previous_filename": "kernel/driver-kit/test_kit.py"},
         ])
+        self.assert_case(0, files=[
+            {"filename": "adapters/cursor/fixtures/kit-host.json", "status": "modified"},
+            LINE,
+        ])
+        self.assert_case(0, files=[
+            {"filename": "adapters/cursor/fixtures/kit-host.json", "status": "modified"},
+        ], labels=["no-changelog"])
 
     def test_invalid_or_removed_line_does_not_count(self):
         for path in ["changes/0.md", "changes/04101.md", "changes/README.md",
