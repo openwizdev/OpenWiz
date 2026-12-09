@@ -117,5 +117,52 @@ class Rehearse(unittest.TestCase):
         self.assertIn("boat is on the stranger's PATH", err.getvalue())
 
 
+class ParallelRunner(unittest.TestCase):
+    def test_parallel_runner_executes_and_fails_closed(self):
+        runner = globals().get('run_parallel')
+        self.assertIsNotNone(runner, 'run_parallel must be defined')
+
+        class Passing(unittest.TestCase):
+            def test_one(self):
+                self.assertEqual(1 + 1, 2)
+
+            def test_two(self):
+                self.assertTrue(True)
+
+        class Broken(unittest.TestCase):
+            def test_subtest_fail(self):
+                with self.subTest('planted'):
+                    self.fail('planted subtest failure')
+
+            def test_boom(self):
+                raise RuntimeError('planted boom')
+
+        for workers in (2, 1):
+            buf = io.StringIO()
+            self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Passing), workers=workers, stream=buf), 0)
+            self.assertIn('Ran 2 tests in', buf.getvalue())
+            self.assertTrue(buf.getvalue().rstrip().endswith('OK'))
+        bad = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Broken), workers=2, stream=bad), 1)
+        self.assertIn('planted subtest failure', bad.getvalue())
+        self.assertIn('planted boom', bad.getvalue())
+        self.assertIn('FAILED (', bad.getvalue())
+        if sys.platform == 'linux':
+            probe = (
+                'import importlib.util, io, os, sys, unittest\n'
+                'spec = importlib.util.spec_from_file_location("mod", sys.argv[1])\n'
+                'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+                'class Crash(unittest.TestCase):\n'
+                '    def test_a(self): os._exit(2)\n'
+                '    def test_b(self): self.assertTrue(True)\n'
+                'buf = io.StringIO()\n'
+                'rc = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Crash), workers=2, stream=buf)\n'
+                'assert rc == 1 and "FAILED (" in buf.getvalue(), (rc, buf.getvalue())\n'
+            )
+            p = subprocess.run([sys.executable, '-I', '-c', probe, os.path.abspath(__file__)],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
