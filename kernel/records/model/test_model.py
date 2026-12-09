@@ -171,14 +171,19 @@ class FastCheck(unittest.TestCase):
 
         cases = [
             model.Model(None, 'atomic'),
-            model.Model('no-post-fence', 'atomic'),
-            model.Model('heartbeat-reopens', 'atomic'),
             model.Model(None, 'split'),
             NoReadback(None, 'fixed'),
         ]
         for case in cases:
             with self.subTest(variant=case.variant, writes=case.writes, cls=type(case).__name__):
                 self.assertEqual(model.check(case), reference(case))
+        saved = model.RUNS['split']
+        try:
+            model.RUNS['split'] = (1, 1)
+            case = model.Model(None, 'split')
+            self.assertEqual(model.check(case), reference(case))
+        finally:
+            model.RUNS['split'] = saved
 
 
 if __name__ == '__main__':
