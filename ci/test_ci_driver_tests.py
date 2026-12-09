@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import importlib.util
+import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -125,6 +128,55 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(len(lines), 2, lines)
             self.assertTrue(lines[0].startswith('fail aaa-claude:'), lines)
             self.assertTrue(lines[1].startswith('fail zzz-missing:'), lines)
+
+    def _load_test_harnesses(self):
+        spec = importlib.util.spec_from_file_location('openwiz_test_harnesses', ROOT / 'adapters/local/test_harnesses.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_throwaway_machine_wake_waits_for_woken_record_before_stop(self):
+        runner = self._load_test_harnesses()
+        rows = str(ROOT / 'adapters/local/harnesses')
+        goose_fake = str(ROOT / 'adapters/local/harnesses/goose/fake')
+        with tempfile.TemporaryDirectory(prefix='openwiz-wake-slow-') as temporary:
+            slow_fake = Path(temporary) / 'slow-goose'
+            slow_fake.write_text(
+                f'#!{sys.executable} -I\n'
+                'import os, sys, time\n'
+                'if "--resume" in sys.argv[1:]:\n'
+                '    time.sleep(0.25)\n'
+                f'os.execv({goose_fake!r}, [{goose_fake!r}] + sys.argv[1:])\n',
+                encoding='utf-8',
+            )
+            os.chmod(slow_fake, 0o700)
+            with runner.ThrowawayMachine(rows, 'goose', 'goose', str(slow_fake), 'auto', ['GOOSE_MODE']) as env:
+                code, out = env.start(FAKE_CLI_RECORD_ONLY='1', GOOSE_MODE='approve')
+                self.assertEqual(code, 0, out)
+                woke = env.driver('wake', out)
+                self.assertEqual(woke[0], 0, woke)
+                env.driver('stop', out)
+                turns = env.records()
+                self.assertEqual(len(turns), 2, turns)
+                self.assertEqual(turns[0]['turn'], 'first')
+                self.assertEqual(turns[1]['turn'], 'woken')
+                self.assertEqual(turns[1]['session'], turns[0]['session'])
+
+    def test_throwaway_machine_records_tolerates_missing_or_partial_write_and_keeps_existing_data(self):
+        runner = self._load_test_harnesses()
+        rows = str(ROOT / 'adapters/local/harnesses')
+        goose_fake = str(ROOT / 'adapters/local/harnesses/goose/fake')
+        with runner.ThrowawayMachine(rows, 'goose', 'goose', goose_fake, 'auto', ['GOOSE_MODE']) as env:
+            self.assertEqual(env.records(), [])
+            self.assertFalse(Path(env.record).exists())
+            first = {'turn': 'first', 'session': '0b8f2c1e-5d4a-4c3b-9a2f-6e7d8c9b0a1f'}
+            second = {'turn': 'woken', 'session': '0b8f2c1e-5d4a-4c3b-9a2f-6e7d8c9b0a1f'}
+            partial = json.dumps(first) + '\n' + json.dumps(second)[:12]
+            Path(env.record).write_text(partial, encoding='utf-8')
+            self.assertEqual(env.records(), [first])
+            self.assertEqual(Path(env.record).read_text(encoding='utf-8'), partial)
+            Path(env.record).write_text(json.dumps(first) + '\n' + json.dumps(second) + '\n', encoding='utf-8')
+            self.assertEqual(env.records(), [first, second])
 
 
 if __name__ == '__main__':
