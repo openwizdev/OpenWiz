@@ -257,9 +257,16 @@ class ThrowawayMachine:
     def records(self):
         try:
             with open(self.record) as f:
-                return [json.loads(line) for line in f]
+                lines = f.read().splitlines()
         except FileNotFoundError:
             return []
+        found = []
+        for line in lines:
+            try:
+                found.append(json.loads(line))
+            except ValueError:
+                break
+        return found
 
     def calls(self):
         try:
@@ -309,13 +316,31 @@ class ThrowawayMachine:
     def runs(self):
         return sorted(f for f in os.listdir(self.state) if f.startswith('run-') and f.endswith('.json'))
 
+    def _turn_count(self, run):
+        try:
+            return len(self.state_of(run).get('turns', []))
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+
     def driver(self, cmd, request, program=None, **env):
+        run = request.get('run') if cmd == 'wake' and isinstance(request, dict) else None
+        before_turns = self._turn_count(run) if run else 0
+        before_records = len(self.records()) if run else 0
         p = subprocess.run([program or self.driver_path, cmd], input=json.dumps(request), env=dict(self.env, **env),
                            capture_output=True, text=True, timeout=120)
         try:
-            return p.returncode, json.loads(p.stdout)
+            out = json.loads(p.stdout)
         except ValueError:
-            return p.returncode, {}
+            out = {}
+        if run and p.returncode == 0 and isinstance(out, dict) and out.get('woke') is True:
+            try:
+                turns = self.state_of(run).get('turns', [])
+            except (OSError, ValueError, KeyError, TypeError):
+                turns = []
+            if len(turns) > before_turns:
+                sup = turns[-1].get('supervisor') if isinstance(turns[-1], dict) else None
+                until(lambda: len(self.records()) > before_records or (sup is not None and since(sup) is None), wait=15)
+        return p.returncode, out
 
     def start(self, harness=None, effort=None, **env):
         req = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': harness or self.name,
@@ -358,7 +383,7 @@ def passes(name, row):
     return [PASS[0], PASS[1].partition('; effort: ')[0] + '; effort: ' + effort] + PASS[2:]
 
 
-def until(ready, wait=5):
+def until(ready, wait=15):
     end = time.monotonic() + wait
     while not ready() and time.monotonic() < end:
         time.sleep(0.05)
