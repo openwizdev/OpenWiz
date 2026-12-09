@@ -264,16 +264,52 @@ fn real_cli_uses_install_operator_and_refuses_unconfigured_or_caller_identity() 
     );
     let event: Value = serde_json::from_slice(&off.stdout).unwrap();
     assert_eq!(event["actor"], "synthetic-installed-operator");
-    let before = f.saved();
     let claimed = run(&["loop", "on", "loop-syn-reminder", "--operator", "caller"]);
     assert_eq!(claimed.status.code(), Some(2));
+
+    let git_config = f.context.checkout.join(".git/config");
+    let valid = fs::read(&git_config).unwrap();
+    let switch_state = f.context.state.join("service/loops/enabled.json");
+    let saved = fs::read(&switch_state).unwrap();
+    for invalid in [
+        b"[remote \"]\n".as_slice(),
+        b"[REMOTE \"]\n".as_slice(),
+        &[0xff],
+    ] {
+        fs::write(&git_config, invalid).unwrap();
+        let refused = run(&["loop", "on", "loop-syn-reminder", "--json"]);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "the CLI must refuse invalid checkout configuration without panicking"
+        );
+        assert_eq!(
+            refused.stderr,
+            b"openwiz: loop repository or project identity is not verified\n"
+        );
+        let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(error["schema"], "openwiz.cli-error.v1");
+        assert_eq!(error["command"], "loop.on");
+        assert_eq!(error["error"]["kind"], "read_failed");
+        assert_eq!(fs::read(&switch_state).unwrap(), saved);
+    }
+    fs::write(&git_config, &valid).unwrap();
+    let retry = run(&["loop", "on", "loop-syn-reminder", "--json"]);
+    assert!(retry.status.success());
+    let enabled: Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(enabled["enabled"], true);
+    let after = f.saved();
+    assert_eq!(after["events"], json!([event, enabled]));
+    assert_eq!(after["enabled"]["loop-syn-reminder"], true);
+    assert_eq!(fs::read(&git_config).unwrap(), valid);
+
     configured.as_object_mut().unwrap().remove("operator");
     fs::write(path, configured.to_string()).unwrap();
     assert_eq!(
         run(&["loop", "on", "loop-syn-reminder"]).status.code(),
         Some(1)
     );
-    assert_eq!(f.saved(), before);
+    assert_eq!(f.saved(), after);
 }
 
 #[test]

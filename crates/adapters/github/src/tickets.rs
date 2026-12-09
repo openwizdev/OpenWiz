@@ -540,6 +540,14 @@ pub(crate) fn pull_request_object(o: &Map<String, Value>) -> Result<PrAnswer, So
     if o.len() != KEYS.len() || !KEYS.iter().all(|k| o.contains_key(*k)) {
         return Err(malformed(what, "an object without exactly its keys"));
     }
+    pull_request_fields(o, true)
+}
+
+pub(crate) fn pull_request_fields(
+    o: &Map<String, Value>,
+    include_closes: bool,
+) -> Result<PrAnswer, SourceError> {
+    let what = "pull request";
     let merge = match (&o["mergeCommit"], &o["mergedAt"]) {
         (Value::Null, Value::Null) => None,
         (Value::Null, _) | (_, Value::Null) => {
@@ -574,16 +582,18 @@ pub(crate) fn pull_request_object(o: &Map<String, Value>) -> Result<PrAnswer, So
         _ => return Err(malformed(what, "a state other than OPEN, CLOSED or MERGED")),
     };
     let mut closes = Vec::new();
-    for reference in array(&o["closingIssuesReferences"], what)? {
-        let r = object(reference, &["id", "number", "repository", "url"], what)?;
-        text(&r["id"], what)?;
-        if !r["repository"].is_object() {
-            return Err(malformed(
-                what,
-                "a closed issue's repository is not an object",
-            ));
+    if include_closes {
+        for reference in array(&o["closingIssuesReferences"], what)? {
+            let r = object(reference, &["id", "number", "repository", "url"], what)?;
+            text(&r["id"], what)?;
+            if !r["repository"].is_object() {
+                return Err(malformed(
+                    what,
+                    "a closed issue's repository is not an object",
+                ));
+            }
+            closes.push(link(&r["number"], &r["url"], what)?);
         }
-        closes.push(link(&r["number"], &r["url"], what)?);
     }
     Ok(PrAnswer {
         number: number(&o["number"], what)?,

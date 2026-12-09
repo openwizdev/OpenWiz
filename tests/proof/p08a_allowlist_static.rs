@@ -922,7 +922,7 @@ fn l3_repository_problems(text: &str) -> Vec<String> {
         &mut problems,
         &code,
         &[
-            ("structGitRead(Vec<String>);", 1),
+            ("pub(crate)structGitRead(Vec<String>);", 1),
             ("GitRead(", 1),
             ("Self(", 1),
             ("Command::new(", 1),
@@ -960,9 +960,9 @@ fn l3_repository_problems(text: &str) -> Vec<String> {
     l3_exact_function(
         &mut problems,
         &code,
-        "fn parse(args: &[&str]) -> Result<Self, String>",
+        "pub(crate) fn parse(args: &[&str]) -> Result<Self, String>",
         r#"
-        fn parse(args: &[&str]) -> Result<Self, String> {
+        pub(crate) fn parse(args: &[&str]) -> Result<Self, String> {
             let allowed = match args {
                 ["config", "--local", "--no-includes", "--null", "--list"] => true,
                 ["rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}" | "HEAD^{commit}",] => true,
@@ -1035,9 +1035,9 @@ fn l3_repository_problems(text: &str) -> Vec<String> {
     l3_exact_function(
         &mut problems,
         &code,
-        "fn validate_config(bytes: &[u8]) -> Result<(), String>",
+        "pub(crate) fn validate_config(bytes: &[u8]) -> Result<(), String>",
         r#"
-        fn validate_config(bytes: &[u8]) -> Result<(), String> {
+        pub(crate) fn validate_config(bytes: &[u8]) -> Result<(), String> {
             let refused = || "loop checkout configuration is not allowlisted".to_owned();
             let config = std::str::from_utf8(bytes).map_err(|_| refused())?;
             if !config.is_empty() && !config.ends_with('\0') { return Err(refused()); }
@@ -1110,6 +1110,10 @@ fn l3_repository_exception_rejects_planted_breaks() {
     ));
     assert!(l3_repository_problems(&code).is_empty());
     for (from, to) in [
+        (
+            "pub(crate) struct GitRead(Vec<String>);",
+            "pub(crate) struct GitRead(pub(crate) Vec<String>);",
+        ),
         (r#"Command::new("git")"#, r#"Command::new("room-cli")"#),
         (".env_clear()", ""),
         (
