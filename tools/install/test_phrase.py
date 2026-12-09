@@ -407,6 +407,16 @@ class InstallPhrase(unittest.TestCase):
         self.assertNotIn('not\nreleased yet', first_hour)
         self.assertNotIn('not released yet', first_hour)
 
+    def test_grok_bot_doc_pins_current_release_and_not_broken_v021(self):
+        grok = (ROOT / 'docs/grok-bot.md').read_text(encoding='utf-8')
+        self.assertNotIn('v0.2.1', grok)
+        self.assertNotIn('OpenWiz 0.1.0, the current release', grok)
+        self.assertNotIn('install.md#openwiz-010', grok)
+        self.assertNotIn('The fleet runs on CloudRoom.', grok)
+        self.assertIn('git clone --depth 1 --branch v0.4.2 https://github.com/openwizdev/WizSkills', grok)
+        self.assertIn('OpenWiz 0.1.1, the current release', grok)
+        self.assertIn('[install guide](install.md)', grok)
+
     def test_install_help_names_the_phrase_and_keeps_the_commands(self):
         text = (ROOT / 'tools/install/install').read_text(encoding='utf-8')
         self.assertIn("OpenWiz's install entry (#1109): the commands the install skill runs.", text)
