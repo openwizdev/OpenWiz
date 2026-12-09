@@ -7,12 +7,15 @@ use crate::response;
 mod loop_apply;
 #[path = "loop_export.rs"]
 mod loop_export;
+#[path = "loop_new.rs"]
+mod loop_new;
 #[path = "loop_plan.rs"]
 mod loop_plan;
 #[path = "loop_validate.rs"]
 mod loop_validate;
 
-pub const USAGE: &str = "  openwiz loop validate <path>... [--catalog] [--json]
+pub const USAGE: &str = "  openwiz loop new <description> [--id <id>] [--name <name>] [--out <path>] [--timezone <zone>] [--cron <expr>] [--project <project>] [--runner github-actions --repo-dir <dir> [--starter <starter>] [--utc] [--harnesses <file>]] [--yes] [--json]
+  openwiz loop validate <path>... [--catalog] [--json]
   openwiz loop export --project <project> [--out <dir>] [--json]
   openwiz loop export --runner github-actions --repo-dir <dir> [--out <dir>] [--harnesses <file>] [--json]
   openwiz loop plan <path>... --project <project> [--adopt <id>=<loop>]... [--json]
@@ -162,7 +165,7 @@ pub enum Parsed {
 }
 
 pub fn handles(word: Option<&str>) -> bool {
-    word.and_then(Command::from_word).is_some()
+    word == Some("new") || word.and_then(Command::from_word).is_some()
 }
 
 fn json_selected(args: &[OsString]) -> bool {
@@ -353,6 +356,9 @@ pub fn parse_with(
 }
 
 pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    if args.first().and_then(|a| a.to_str()) == Some("new") {
+        return loop_new::run(&args[1..], stdout, stderr);
+    }
     let name = args
         .first()
         .and_then(|a| a.to_str())

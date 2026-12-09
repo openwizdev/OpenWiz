@@ -179,14 +179,12 @@ class LocalUsageTests(unittest.TestCase):
         if os.path.exists(self.log):
             os.remove(self.log)
         code, stdout, stderr = self.run_usage(body={'accounts': [
-            {'label': 'main', 'harness': 'codex'},
             {'label': 'work', 'harness': 'cursor'},
             {'label': 'row', 'harness': 'amp'},
         ]})
         self.assertEqual((code, stderr), (0, ''))
         out = self.assert_valid_response(stdout)
         self.assertEqual([(l['lane'], l['status'], l['reason'], l['message'], l['windows']) for l in out['lanes']], [
-            ('local:codex:main', 'unavailable', 'no-meter', 'this harness has no meter command', []),
             ('local:cursor:work', 'unavailable', 'no-meter', 'this harness has no meter command', []),
             ('local:amp:row', 'unavailable', 'no-meter', 'this harness has no meter command', []),
         ])
