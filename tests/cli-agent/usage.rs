@@ -3,7 +3,7 @@ use openwiz_core::model::Timestamp;
 use openwiz_core::ops::Clock;
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +17,8 @@ struct UsageHome {
 impl UsageHome {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "openwiz-usage-{}-{}",
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "openwiz usage 'case' {}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -44,17 +44,214 @@ impl UsageHome {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(fixture_cli())
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(fixture_cli());
+        command
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.join("home"))
             .env("OPENWIZ_ADAPTERS", &self.adapters)
             .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        command
     }
+}
+
+fn usage_settings(home: &UsageHome) {
+    home.write_settings(&settings_doc(
+        json!({"local": true}),
+        json!({"demo": {"harness": "claude", "host": "local", "reserved": false}}),
+        json!({}),
+        "2030-01-10T00:00:00Z",
+    ));
+}
+
+#[test]
+fn usage_hardening_only_passes_supported_environment_on_success_and_failure() {
+    let home = UsageHome::new();
+    usage_settings(&home);
+    let credentials = [
+        "OPENWIZ_GITHUB_APP_KEY",
+        "OPENWIZ_GITHUB_APP_ID",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "SYNTHETIC_UNLISTED_INPUT",
+    ];
+    let inputs = [
+        ("CLAUDE_CONFIG_DIR", home.root.join("claude profile")),
+        ("CODEX_HOME", home.root.join("codex profile")),
+    ];
+    let probe = r#"#!/usr/bin/env sh
+test "$#" = 1 && test "$1" = usage || exit 90
+cat > request.json
+printf '%s\n' "$HOME" "$PATH" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" > inputs
+printf '%s\n' "${OPENWIZ_GITHUB_APP_KEY+x}${OPENWIZ_GITHUB_APP_ID+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRISE_TOKEN+x}${SYNTHETIC_UNLISTED_INPUT+x}" > presence
+"#;
+    let reply = r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":0,"resets_at":null}],"checked_at":"2099-01-01T00:00:00Z"}]}"#;
+    let success = format!("{probe}printf '%s\\n' '{reply}'\n");
+    let failure = format!(
+        "{probe}printf '%s\\n' 'synthetic-meter-error'\nprintf '%s\\n' 'synthetic-meter-stderr' >&2\nexit 7\n"
+    );
+    for (script, expected_status) in [(&success, "signed-in"), (&failure, "unavailable")] {
+        home.install("local", script);
+        let mut cmd = home.command(&["usage", "--record", "--json"]);
+        for name in credentials {
+            cmd.env(name, "synthetic-credential-sentinel");
+        }
+        for (name, value) in &inputs {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        check_usage_schema(&doc);
+        assert_eq!(doc["lanes"][0]["status"], expected_status);
+        if expected_status == "unavailable" {
+            assert_eq!(doc["lanes"][0]["reason"], "probe-failed");
+        }
+        assert_eq!(
+            fs::read_to_string(home.root.join("inputs")).unwrap(),
+            format!(
+                "{}\n/usr/bin:/bin\n{}\n{}\n",
+                home.root.join("home").display(),
+                inputs[0].1.display(),
+                inputs[1].1.display(),
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(home.root.join("presence")).unwrap(),
+            "\n",
+            "unlisted variables reached the driver"
+        );
+        let req: Value =
+            serde_json::from_slice(&fs::read(home.root.join("request.json")).unwrap()).unwrap();
+        assert_eq!(
+            req,
+            json!({"accounts":[{"label":"demo","harness":"claude"}]})
+        );
+        assert!(out.stderr.is_empty());
+        for bytes in [
+            out.stdout,
+            out.stderr,
+            fs::read(home.root.join(".openwiz/usage/history.v1.jsonl")).unwrap(),
+        ] {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(!text.contains("synthetic-credential-sentinel"));
+            assert!(!text.contains("synthetic-meter-"));
+        }
+    }
+}
+
+#[test]
+fn usage_hardening_refuses_unsafe_driver_locations() {
+    let home = UsageHome::new();
+    usage_settings(&home);
+    home.install("local", "#!/bin/sh\nprintf ran > driver-ran\nexit 1\n");
+    let dir = home.adapters.join("local");
+    let executable = dir.join("driver");
+    let refused = || {
+        let out = home.run(&["usage", "--json"]);
+        assert_eq!(out.status.code(), Some(0));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["lanes"][0]["reason"], "probe-failed");
+        assert!(
+            !home.root.join("driver-ran").exists(),
+            "unsafe usage driver ran"
+        );
+        assert!(!home.root.join(".openwiz/usage").exists());
+    };
+    for (path, mode) in [
+        (&home.adapters, 0o775),
+        (&dir, 0o777),
+        (&executable, 0o775),
+        (&executable, 0o600),
+    ] {
+        let old = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        refused();
+        fs::set_permissions(path, old).unwrap();
+    }
+    for path in [&executable, &dir, &home.adapters] {
+        let actual = path.with_extension("real");
+        fs::rename(path, &actual).unwrap();
+        symlink(&actual, path).unwrap();
+        refused();
+        fs::remove_file(path).unwrap();
+        fs::rename(actual, path).unwrap();
+    }
+
+    let installed = home.root.join("home/.local/lib/openwiz");
+    fs::create_dir_all(&installed).unwrap();
+    symlink(&home.adapters, installed.join("drivers")).unwrap();
+    let out = home
+        .command(&["usage", "--json"])
+        .env_remove("OPENWIZ_ADAPTERS")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["lanes"][0]["reason"],
+        "probe-failed"
+    );
+    assert!(!home.root.join("driver-ran").exists());
+}
+
+#[test]
+fn usage_hardening_refuses_linked_history_and_preserves_records_on_retry() {
+    let home = UsageHome::new();
+    usage_settings(&home);
+    home.install("local", "#!/bin/sh\nprintf ran > driver-ran\nexit 1\n");
+    let args = ["usage", "--json", "--record"];
+    assert_eq!(home.run(&args).status.code(), Some(0));
+    let directory = home.root.join(".openwiz/usage");
+    let history = directory.join("history.v1.jsonl");
+    let original = fs::read_to_string(&history).unwrap();
+    fs::remove_file(home.root.join("driver-ran")).unwrap();
+
+    let refused = || {
+        let out = home.run(&args);
+        assert_eq!(out.status.code(), Some(1), "linked history was accepted");
+        check_cli_error(
+            &serde_json::from_slice(&out.stdout).unwrap(),
+            1,
+            "read_failed",
+        );
+        assert!(!home.root.join("driver-ran").exists());
+    };
+    let backup = home.root.join("previous.jsonl");
+    fs::rename(&history, &backup).unwrap();
+    symlink(&backup, &history).unwrap();
+    refused();
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    assert!(fs::symlink_metadata(&history).unwrap().is_symlink());
+    fs::remove_file(&history).unwrap();
+    fs::rename(&backup, &history).unwrap();
+
+    for linked in [&directory, &home.root.join(".openwiz")] {
+        let held = linked.with_extension("saved");
+        fs::rename(linked, &held).unwrap();
+        symlink(&held, linked).unwrap();
+        refused();
+        assert_eq!(fs::read_to_string(&history).unwrap(), original);
+        fs::remove_file(linked).unwrap();
+        fs::rename(&held, linked).unwrap();
+    }
+    assert_eq!(
+        fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(home.run(&["usage", "--json"]).status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&history).unwrap(), original);
+    assert_eq!(home.run(&args).status.code(), Some(0));
+    let after = fs::read_to_string(&history).unwrap();
+    assert!(after.starts_with(&original));
+    assert_eq!(after.lines().count(), 2);
 }
 
 impl Drop for UsageHome {
