@@ -3,7 +3,7 @@ use openwiz_core::model::Timestamp;
 use openwiz_core::ops::Clock;
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,9 +23,11 @@ impl UsageHome {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let adapters = root.join("adapters");
-        fs::create_dir_all(root.join(".openwiz")).unwrap();
-        fs::create_dir_all(root.join("home")).unwrap();
-        fs::create_dir_all(&adapters).unwrap();
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true).mode(0o700);
+        directory.create(root.join(".openwiz")).unwrap();
+        directory.create(root.join("home")).unwrap();
+        directory.create(&adapters).unwrap();
         Self { root, adapters }
     }
 
@@ -39,7 +41,11 @@ impl UsageHome {
 
     fn install(&self, name: &str, script: &str) {
         let dir = self.adapters.join(name);
-        fs::create_dir_all(&dir).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
         place::place_script(&dir.join("driver"), script);
     }
 
@@ -86,11 +92,17 @@ fn usage_hardening_only_passes_supported_environment_on_success_and_failure() {
     let inputs = [
         ("CLAUDE_CONFIG_DIR", home.root.join("claude profile")),
         ("CODEX_HOME", home.root.join("codex profile")),
+        ("TMPDIR", home.root.join("temporary")),
+        ("XDG_CONFIG_HOME", home.root.join("config")),
     ];
+    let path = format!(
+        "{}:/usr/bin:/bin",
+        home.root.join("synthetic bin").display()
+    );
     let probe = r#"#!/usr/bin/env sh
 test "$#" = 1 && test "$1" = usage || exit 90
 cat > request.json
-printf '%s\n' "$HOME" "$PATH" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" > inputs
+printf '%s\n' "$HOME" "$PATH" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$TZ" > inputs
 printf '%s\n' "${OPENWIZ_GITHUB_APP_KEY+x}${OPENWIZ_GITHUB_APP_ID+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRISE_TOKEN+x}${SYNTHETIC_UNLISTED_INPUT+x}" > presence
 "#;
     let reply = r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"local:claude:demo","label":"demo","driver":"local","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":0,"resets_at":null}],"checked_at":"2099-01-01T00:00:00Z"}]}"#;
@@ -101,6 +113,7 @@ printf '%s\n' "${OPENWIZ_GITHUB_APP_KEY+x}${OPENWIZ_GITHUB_APP_ID+x}${GH_TOKEN+x
     for (script, expected_status) in [(&success, "signed-in"), (&failure, "unavailable")] {
         home.install("local", script);
         let mut cmd = home.command(&["usage", "--record", "--json"]);
+        cmd.env("PATH", &path).env("TZ", "UTC0");
         for name in credentials {
             cmd.env(name, "synthetic-credential-sentinel");
         }
@@ -118,10 +131,12 @@ printf '%s\n' "${OPENWIZ_GITHUB_APP_KEY+x}${OPENWIZ_GITHUB_APP_ID+x}${GH_TOKEN+x
         assert_eq!(
             fs::read_to_string(home.root.join("inputs")).unwrap(),
             format!(
-                "{}\n/usr/bin:/bin\n{}\n{}\n",
+                "{}\n{path}\n{}\n{}\n{}\n{}\nUTC0\n",
                 home.root.join("home").display(),
                 inputs[0].1.display(),
                 inputs[1].1.display(),
+                inputs[2].1.display(),
+                inputs[3].1.display(),
             )
         );
         assert_eq!(
@@ -200,6 +215,32 @@ fn usage_hardening_refuses_unsafe_driver_locations() {
         "probe-failed"
     );
     assert!(!home.root.join("driver-ran").exists());
+
+    let alias = home.root.join("alias");
+    symlink(&home.root, &alias).unwrap();
+    let out = home
+        .command(&["usage", "--json"])
+        .env("OPENWIZ_ADAPTERS", alias.join("adapters"))
+        .output()
+        .unwrap();
+    fs::remove_file(alias).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["lanes"][0]["reason"],
+        "probe-failed"
+    );
+    assert!(!home.root.join("driver-ran").exists());
+
+    let missing = home
+        .command(&["usage", "--json"])
+        .env("OPENWIZ_ADAPTERS", home.root.join("missing"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap()["lanes"][0]["reason"],
+        "probe-failed"
+    );
 }
 
 #[test]
@@ -252,6 +293,22 @@ fn usage_hardening_refuses_linked_history_and_preserves_records_on_retry() {
     let after = fs::read_to_string(&history).unwrap();
     assert!(after.starts_with(&original));
     assert_eq!(after.lines().count(), 2);
+
+    fs::remove_file(home.root.join("driver-ran")).unwrap();
+    let malformed = format!("{after}{{\"synthetic-credential-sentinel\":0}}\n");
+    fs::write(&history, &malformed).unwrap();
+    let out = home.run(&args);
+    assert_eq!(out.status.code(), Some(1));
+    check_cli_error(
+        &serde_json::from_slice(&out.stdout).unwrap(),
+        1,
+        "read_failed",
+    );
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("synthetic-credential-sentinel"));
+    }
+    assert_eq!(fs::read_to_string(&history).unwrap(), malformed);
+    assert!(!home.root.join("driver-ran").exists());
 }
 
 impl Drop for UsageHome {
@@ -501,7 +558,7 @@ fn usage_classifies_pace_at_contract_edges_and_amount_targets() {
 fn usage_reports_unavailable_on_refusal_bad_json_spoof_no_usage_and_timeout() {
     let home = UsageHome::new();
     home.write_settings(&settings_doc(
-        json!({"local": true, "boat": true, "ssh": true, "hang": true}),
+        json!({"local": true, "boat": true, "ssh": true, "hang": true, "signal": true, "bad-interpreter": true}),
         json!({"demo": {"harness": "claude", "host": "local", "reserved": false}}),
         json!({}),
         "2030-01-10T00:00:00Z",
@@ -512,6 +569,8 @@ fn usage_reports_unavailable_on_refusal_bad_json_spoof_no_usage_and_timeout() {
         "ssh",
         "#!/bin/sh\nprintf '{\"error\":\"refused\",\"next\":\"retry\"}\\n'\nexit 1\n",
     );
+    home.install("signal", "#!/bin/sh\nkill -TERM $$\n");
+    home.install("bad-interpreter", "#!/synthetic-missing-interpreter\n");
     let hang_finished = home.root.join("hang-finished");
     home.install(
         "hang",
@@ -560,6 +619,9 @@ fn usage_reports_unavailable_on_refusal_bad_json_spoof_no_usage_and_timeout() {
         (&find("hang")["reason"], &find("hang")["message"]),
         (&json!("probe-failed"), &json!("probe failed"))
     );
+    for driver in ["signal", "bad-interpreter"] {
+        assert_eq!(find(driver)["reason"], "probe-failed");
+    }
 
     home.install("local", &json_driver(r#"{"schema":"openwiz.usage.v1","lanes":[{"lane":"boat:claude:demo","label":"demo","driver":"boat","source":"claude /usage","status":"signed-in","windows":[{"label":"Weekly","used_percent":0,"resets_at":null}],"checked_at":"2030-01-10T12:00:00Z"}]}"#));
     out.clear();
