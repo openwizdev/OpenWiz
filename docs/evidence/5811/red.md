@@ -4,7 +4,7 @@ Run this from a fresh OpenWiz checkout. The proof checks that the installer
 gets the annotated patch release and that its installed tree and release
 record agree with the approved pin.
 
-```bash
+```bash no-run: needs a fresh OpenWiz checkout and network access to fetch the tagged WizSkills release
 python3 -I - <<'PY'
 import json
 from pathlib import Path
