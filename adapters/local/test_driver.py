@@ -31,8 +31,8 @@ LISTED_ROWS = 'agy amp auggie copilot gemini goose junie kilo kimi oz pi qwen'.s
 TOKEN = 'gh' + 'p_' + 'Synthetic0Local0Value' * 2 + '00'
 OPAQUE = 'opaque-fixture-value-7Kq2Zr9w'
 NO_LSOF = ('driver: lsof could not run or failed, so the driver could not check which processes hold this '
-           "run's output file open; it ended only the turns' process groups and the processes their "
-           'supervisors recorded')
+           "run's output file open or work in its clone; it ended only the turns' process groups and the processes "
+           'their supervisors recorded')
 PASS = ['pass version: openwiz:records v1, and the schema is driver v1',
         'pass start: the run posted builder status note 1; effort: medium reached a process the run started',
         'pass wake: the run edited builder status note 1',
@@ -121,12 +121,31 @@ BAD_CAP = {'error': 'OPENWIZ_LOCAL_MAX is not a whole number from 1 to 1000; not
            'next': 'set OPENWIZ_LOCAL_MAX to a whole number from 1 to 1000, or unset it for no cap, then start again'}
 
 
+def parent(pid):
+    with open('/proc/%d/stat' % pid) as f:
+        return int(f.read().rpartition(')')[2].split()[1])
+
+
 HANDS_OFF_AS_IT_EXITS = """#!%s
 import os, subprocess, time
 time.sleep(0.7)
 worker = subprocess.Popen(['sleep', '120'], start_new_session=True, stdin=subprocess.DEVNULL)
 with open(%r, 'w') as f:
     f.write('%%d %%d' %% (os.getpid(), worker.pid))
+"""
+ORPHAN = """import os
+middle = os.fork()
+if middle == 0:
+    os.setsid()
+    daemon = os.fork()
+    if daemon == 0:
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.execvp('sleep', ['sleep', '120'])
+    print(daemon, flush=True)
+    os._exit(0)
+os.waitpid(middle, 0)
 """
 
 class Local(unittest.TestCase):
@@ -566,6 +585,50 @@ class Local(unittest.TestCase):
         self.assertEqual((p.returncode, json.loads(p.stdout)), (0, dict(out, stopped=True)))
         self.assertEqual([l for l in p.stderr.splitlines() if 'could not check' in l], [NO_LSOF], p.stderr)
         self.assertNotIn(OPAQUE, p.stderr)
+
+    def orphan(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        p = subprocess.run([sys.executable, '-I', '-c', ORPHAN], cwd=folder, env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        return int(p.stdout)
+
+    def test_without_proc_as_on_macos_stop_ends_an_orphan_working_in_the_runs_clone_and_no_other(self):
+        macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
+        for supervisor_gone in (False, True):
+            with self.subTest(supervisor_gone=supervisor_gone):
+                self.tearDown()
+                self.setUp()
+                macos['PATH'] = NO_PROC + os.pathsep + self.env['PATH']
+                record = os.path.join(self.folder, 'detached')
+                out, _, _ = self.first_turn(FAKE_DETACH=record, **macos)
+                self.until(lambda: os.path.exists(record) and read(record).endswith('\n'))
+                daemon = int(read(record))
+                if parent(daemon) != 1:
+                    self.skipTest('an orphan here goes to process %d, not to process 1 as on macOS' % parent(daemon))
+                clone = os.path.join(self.env['OPENWIZ_LOCAL_STATE'], 'work', out['run'])
+                nearby = [self.orphan(os.path.dirname(clone)), self.orphan(clone + '-next')]
+                shell = subprocess.Popen(['sleep', '120'], cwd=clone, env=self.env, stdin=subprocess.DEVNULL)
+                self.addCleanup(shell.wait)
+                self.addCleanup(shell.kill)
+                if supervisor_gone:
+                    with open(os.path.join(self.env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')) as f:
+                        supervisor = json.load(f)['turns'][0]['supervisor']
+                    os.kill(supervisor, signal.SIGKILL)
+                    self.until(lambda: not alive(supervisor))
+                self.assertEqual(self.driver('stop', out, dict(self.env, **macos)), (0, dict(out, stopped=True)))
+                self.assertFalse(alive(daemon), "an orphan working in the run's clone still runs after stop")
+                self.assertEqual([alive(p) for p in nearby + [shell.pid]], [True] * 3,
+                                 'stop ended a process that only works beside the clone, or one that is not an orphan')
+        self.tearDown()
+        self.setUp()
+        record = os.path.join(self.folder, 'detached')
+        macos['PATH'] = NO_PROC + os.pathsep + self.env['PATH']
+        p = subprocess.run([os.path.join(NO_PROC, 'python3'), '-I', os.path.join(KIT, 'kit.py'), '--driver', DRIVER,
+                            '--repo', 'example/site', '--ticket', '7', '--harness', 'claude',
+                            '--model', 'synthetic-1', '--tracker', self.tracker, '--wait', '15'],
+                           env=dict(self.env, FAKE_DETACH=record, **macos), capture_output=True, text=True, timeout=180)
+        self.assertEqual((p.returncode, p.stdout.splitlines()), (0, PASS), p.stderr)
+        self.assertEqual([d for d in map(int, read(record).split()) if alive(d)], [], 'a detached worker outlived stop')
 
     def asked_ps_for_environments(self, calls):
         with open(calls) as f:

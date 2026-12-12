@@ -739,6 +739,7 @@ class Kit(unittest.TestCase):
         k.groups, k.sessions, k.owned, k.hidden = set(), set(), {}, set()
         k.ps_session = None
         k.seen, k.env, k.listed_pids, k.since = False, {}, set(), 0
+        k.folders, k.asked, k.learners, k.no_folders = set(), set(), [], False
         return k
 
     def _environment_reads(self, calls):
@@ -1529,6 +1530,30 @@ class Kit(unittest.TestCase):
         code, out, err = self.kit(os.path.join(FIXTURES, 'same-group-driver'), os.path.join(NO_PROC, 'python3'),
                                   **macos)
         self.assertEqual((code, out), (0, PASS), err)
+
+    def test_without_proc_as_on_macos_a_process_left_where_the_run_worked_fails_stop(self):
+        left = 'fail stop: a process the run started still runs after stop'
+        blind = ("fail stop: lsof could not list processes' working folders, so the kit cannot tell whether the run "
+                 "left a process behind")
+        for case, lines in (('', PASS), ('detached', PASS[:3] + [left, PASS[4]]), ('no-lsof', PASS[:3] + [blind, PASS[4]])):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                folder = os.path.join(self.folder, 'workspace')
+                os.mkdir(folder)
+                path = NO_PROC + os.pathsep + self.env['PATH']
+                if case == 'no-lsof':
+                    fails = os.path.join(self.folder, 'fails')
+                    os.mkdir(fails)
+                    with open(os.path.join(fails, 'lsof'), 'w') as f:
+                        f.write('#!/bin/sh\ncase " $* " in *" cwd "*) echo "lsof: synthetic failure" >&2; exit 1;; '
+                                'esac\nexec %s "$@"\n' % os.path.realpath(shutil.which('lsof', path=path)))
+                    os.chmod(f.name, 0o700)
+                    path = fails + os.pathsep + path
+                code, out, err = self.kit(BASE, os.path.join(NO_PROC, 'python3'), FAKE_FOLDER=folder, FAKE_SAME_GROUP='1',
+                                          FAKE_DETACH='1' if case == 'detached' else '', PATH=path,
+                                          NO_PROC_PYTHON=sys.executable)
+                self.assertEqual((code, out), (1 if case else 0, lines), err)
 
     def test_a_driver_whose_processes_live_only_during_each_call_passes_all_five_on_linux_and_macos(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
