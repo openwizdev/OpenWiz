@@ -361,6 +361,16 @@ class Local(unittest.TestCase):
         self.assertEqual(self.driver('wake', out), (0, dict(out, woke=True)))
         self.until(lambda: [t[2] for t in self.logged()] == ['first', 'woken'])
 
+    def test_without_proc_as_on_macos_a_run_is_found_from_another_time_zone(self):
+        hold = os.path.join(self.folder, 'hold')
+        open(hold, 'w').close()
+        macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
+        out, turn, child = self.first_turn(**macos, TZ='EAST-9', FAKE_HOLD=hold)
+        self.assertEqual(self.driver('wake', out, dict(self.env, **macos, TZ='WEST+5')), (0, dict(out, woke=True)))
+        self.no_new_turn(1)
+        self.assertEqual(self.driver('stop', out, dict(self.env, **macos, TZ='UTC0')), (0, dict(out, stopped=True)))
+        self.assertEqual((alive(turn), alive(child)), (False, False), 'the run still runs after a stop in another zone')
+
     def test_each_run_works_in_its_own_clone_of_its_repository(self):
         first, _, _ = self.first_turn()
         second = self.start()[1]
