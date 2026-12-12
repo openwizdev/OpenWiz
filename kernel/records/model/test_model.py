@@ -124,5 +124,67 @@ class NotVacuous(unittest.TestCase):
         self.assertNotIn('lapsed beside a newer holder', seen)
 
 
+class FastCheck(unittest.TestCase):
+    def test_check_stops_evaluating_witnesses_once_reachable_witnesses_are_seen(self):
+        calls = 0
+        original = model.witnesses
+
+        def counted(notes):
+            nonlocal calls
+            calls += 1
+            return original(notes)
+
+        model.witnesses = counted
+        try:
+            states, found, seen = model.check(model.Model())
+        finally:
+            model.witnesses = original
+        self.assertEqual(found, {})
+        self.assertEqual(seen, set(model.WITNESSES))
+        self.assertEqual(states, 20097)
+        self.assertLess(calls, 500)
+
+    def test_check_matches_steps_bfs_on_states_witnesses_and_traces(self):
+        from collections import deque
+
+        def reference(m):
+            start = m.initial()
+            parent = {start: None}
+            queue = deque([start])
+            broken_rules = {}
+            seen = set()
+            while queue and len(broken_rules) < len(model.RULES):
+                s = queue.popleft()
+                seen.update(model.witnesses(s[0]))
+                for label, nxt, events in m.steps(s):
+                    for rule in m.broken(nxt, events):
+                        if rule not in broken_rules:
+                            broken_rules[rule] = model.trace(parent, s) + [label]
+                    if nxt not in parent:
+                        parent[nxt] = (s, label)
+                        queue.append(nxt)
+            return len(parent), broken_rules, seen
+
+        class NoReadback(model.Model):
+            def readback_edit(self, notes, pending):
+                return notes, 'kept'
+
+        cases = [
+            model.Model(None, 'atomic'),
+            model.Model(None, 'split'),
+            NoReadback(None, 'fixed'),
+        ]
+        for case in cases:
+            with self.subTest(variant=case.variant, writes=case.writes, cls=type(case).__name__):
+                self.assertEqual(model.check(case), reference(case))
+        saved = model.RUNS['split']
+        try:
+            model.RUNS['split'] = (1, 1)
+            case = model.Model(None, 'split')
+            self.assertEqual(model.check(case), reference(case))
+        finally:
+            model.RUNS['split'] = saved
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
