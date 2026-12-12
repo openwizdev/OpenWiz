@@ -172,6 +172,55 @@ openwiz loop export --runner github-actions --repo-dir <dir> [--out <dir>] [--ha
   `openwiz.loop-github-actions-export.v1` (`github_actions_export_report`) in
   [`loop-cli.v1.schema.json`](loop-cli.v1.schema.json).
 
+### Cron and systemd runners (`--runner cron|systemd`, LR5 #3508)
+
+Follows the pinned [`wizloops-cron.v1.md`](wizloops-cron.v1.md) rules
+(`openwizdev/WizLoops` commit `24c4b419f746c9c1b1d0142d15c6aba8b69620c9`).
+
+```text
+openwiz loop plan <path>... --runner cron|systemd --project <dir> [--starter <starter>] [--json]
+openwiz loop apply <id> --runner cron|systemd --project <dir> --from <path> --starter <starter> [--json]
+```
+
+- **Project and files.** `--project <dir>` is the local project directory; it is
+  required, and each `<path>` and `--from <path>` is read relative to it.
+  `apply` requires `--from`. `--repo-dir`, `--utc`, `--harnesses` and `--adopt`
+  are usage errors with these runners (exit 2, reads nothing).
+- **Starter.** `--starter` is `t3` or `harness:<name>`, parsed by the shared
+  starter rule. A harness starter needs exactly one row of that name in
+  `<project>/.openwiz/harnesses.json`. A missing, unknown or shell-unsafe
+  starter refuses the file with `cron-starter` (exit 5); `apply` then reads and
+  writes nothing. A starter honors an explicit `agent` only when its harness
+  row has exactly that agent (`cron-agent`). Named secrets and a harness row's
+  `login` names are granted as `openwiz loop fire` grants them; a `".env"` item
+  or `secrets: "all"` is refused (`cron-secrets`).
+- **Plan.** Reads `crontab -l` (cron) or `~/.config/systemd/user/` (systemd) and
+  prints each file's exact crontab line or `wizloop-<id>.service` and
+  `wizloop-<id>.timer` bytes as `writes`, with action `create`, `update` or
+  `none`, or its refusals from the pinned table. Plan writes nothing.
+- **Cron time zone.** This version never writes `CRON_TZ`: no crontab proves it
+  supports it. A cron loop applies only when its `timezone` is the machine zone
+  read from `/etc/localtime` (`Etc/UTC` is `UTC`) and the crontab assigns no
+  `CRON_TZ` or `TZ`; otherwise it is refused with `cron-timezone`.
+- **Apply.** Reads before any write. A failed read refuses with `cron-read`
+  (outcome `failed`) and writes nothing. It writes the loop binding
+  (`openwiz.loop-binding.v1`), then replaces only the marked crontab line through
+  `crontab -`, or writes only the unit pair and runs `systemctl --user
+  daemon-reload` and `systemctl --user enable --now wizloop-<id>.timer`. A
+  duplicate marker, or a `wizloop-<id>` unit without this loop's marker, refuses
+  with `cron-marker`. Every other crontab line and unit file stays byte-identical.
+  A matching job or pair is not rewritten. Apply reads the crontab or the unit
+  pair back before it reports `created`, `updated` or `unchanged` (exit 0); an
+  unconfirmed read-back is `failed` (exit 5). For systemd, every apply runs
+  `daemon-reload` and `enable --now`, also for a matching pair, so a retry after
+  a failed call enables the timer without rewriting the pair. Apply starts only
+  `crontab -l`, `crontab -` and those two `systemctl --user` forms, each with a
+  30-second limit.
+- **One-shot timers.** An `in` timer keeps the deadline already in its owned
+  timer while the binding's loop hash still matches, so a retry never moves it.
+- **JSON reports.** With `--json`, `plan` prints `openwiz.loop-cron-plan.v1`
+  (`cron_plan_report`) and `apply` prints `openwiz.loop-cron-apply.v1`
+  (`cron_apply_report`) in [`loop-cli.v1.schema.json`](loop-cli.v1.schema.json).
 ### Fire (`openwiz loop fire`, LR11 #3804)
 
 Runs one cron or systemd loop once, as WizLoops'

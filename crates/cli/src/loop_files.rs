@@ -22,6 +22,8 @@ pub const USAGE: &str = "  openwiz loop new <description> [--id <id>] [--name <n
   openwiz loop plan <path>... --runner t3 --context <file> [--json]
   openwiz loop plan <path>... --runner github-actions --repo-dir <dir> [--starter <starter>] [--utc] [--harnesses <file>] [--json]
   openwiz loop apply <id> --project <project> [--from <path>] [--adopt <id>=<loop>] [--json]
+  openwiz loop plan <path>... --runner cron|systemd --project <dir> [--starter <starter>] [--json]
+  openwiz loop apply <id> --runner cron|systemd --project <dir> --from <path> --starter <starter> [--json]
   openwiz loop apply <id> --runner github-actions --repo-dir <dir> [--from <path>] [--starter <starter>] [--utc] [--harnesses <file>] [--json]
 ";
 pub const HELP: &str = "loop validate/export/plan/apply
@@ -109,8 +111,14 @@ impl Command {
     pub fn runners(self) -> &'static [Runner] {
         match self {
             Self::Validate => &[],
-            Self::Export | Self::Apply => &[Runner::GithubActions],
-            Self::Plan => &[Runner::T3, Runner::GithubActions],
+            Self::Export => &[Runner::GithubActions],
+            Self::Apply => &[Runner::GithubActions, Runner::Cron, Runner::Systemd],
+            Self::Plan => &[
+                Runner::T3,
+                Runner::GithubActions,
+                Runner::Cron,
+                Runner::Systemd,
+            ],
         }
     }
 
@@ -175,7 +183,25 @@ fn json_selected(args: &[OsString]) -> bool {
 }
 
 pub fn parse(args: &[OsString]) -> Result<Parsed, String> {
-    parse_with(args, Command::runners)
+    let parsed = parse_with(args, Command::runners)?;
+    if let Parsed::Runner(runner @ (Runner::Cron | Runner::Systemd), args) = &parsed {
+        let (word, name) = (args.command.word(), runner.name());
+        if args.repo_dir.is_some() || args.utc || args.harnesses.is_some() {
+            return Err(format!(
+                "loop {word} --runner {name} accepts only --project, --starter and --from"
+            ));
+        }
+        if !args.adopt.is_empty() {
+            return Err(format!("loop {word} --runner {name} cannot use --adopt"));
+        }
+        if args.project.is_none() {
+            return Err(format!("loop {word} --runner {name} needs --project <dir>"));
+        }
+        if args.command == Command::Apply && args.file.is_none() {
+            return Err(format!("loop {word} --runner {name} needs --from <path>"));
+        }
+    }
+    Ok(parsed)
 }
 
 fn select_runner(
@@ -324,7 +350,9 @@ pub fn parse_with(
         return Err(format!("loop {word} has no option --context"));
     }
     let ga = runner == Some(Runner::GithubActions);
+    let scheduler = matches!(runner, Some(Runner::Cron | Runner::Systemd));
     if !ga
+        && !scheduler
         && (parsed.repo_dir.is_some()
             || parsed.starter.is_some()
             || parsed.utc
@@ -389,6 +417,16 @@ pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) ->
         }
         Ok(Parsed::Runner(Runner::GithubActions, args)) if args.command == Command::Apply => {
             loop_apply::run_github_actions(&args, stdout, stderr)
+        }
+        Ok(Parsed::Runner(runner @ (Runner::Cron | Runner::Systemd), args))
+            if args.command == Command::Plan =>
+        {
+            loop_plan::run_scheduler(runner, &args, stdout, stderr)
+        }
+        Ok(Parsed::Runner(runner @ (Runner::Cron | Runner::Systemd), args))
+            if args.command == Command::Apply =>
+        {
+            loop_apply::run_scheduler(runner, &args, stdout, stderr)
         }
         Ok(Parsed::Runner(runner, _)) => usage_error(
             args,
@@ -708,17 +746,27 @@ mod tests {
     }
 
     #[test]
-    fn only_t3_and_github_actions_are_enabled_on_their_commands() {
+    fn only_t3_github_actions_cron_and_systemd_are_enabled_on_their_commands() {
         assert!(Command::Validate.runners().is_empty());
-        for command in [Command::Export, Command::Apply] {
-            assert_eq!(command.runners(), &[Runner::GithubActions]);
-        }
+        assert_eq!(Command::Export.runners(), &[Runner::GithubActions]);
+        assert_eq!(
+            Command::Apply.runners(),
+            &[Runner::GithubActions, Runner::Cron, Runner::Systemd]
+        );
         assert_eq!(
             Command::Plan.runners(),
-            &[Runner::T3, Runner::GithubActions]
+            &[
+                Runner::T3,
+                Runner::GithubActions,
+                Runner::Cron,
+                Runner::Systemd
+            ]
         );
         for word in ["validate", "export", "plan", "apply"] {
             for (name, _) in NAMES {
+                if ["plan", "apply"].contains(&word) && ["cron", "systemd"].contains(&name) {
+                    continue;
+                }
                 let (code, out, err) =
                     run_args(&[word, "a", "--project", "prj_syn_0001", "--runner", name]);
                 assert_eq!((code, out.as_str()), (2, ""), "{word} {name}");
