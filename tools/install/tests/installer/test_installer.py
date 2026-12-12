@@ -411,6 +411,28 @@ class Path_(Installer):
         self.assertEqual(os.readlink(link), str(self.root / 'current/openwiz'))
         self.assertEqual(self.run_entry('link', '--root', str(self.root), '--yes')[1]['outcome'], 'linked')
 
+    def test_link_detects_on_path_with_trailing_slash_or_tilde(self):
+        self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET, '--root', str(self.root))
+        bin_dir = self.home / '.local/bin'
+        for label, extra_path, expected in (
+            ('trailing-slash', f'{bin_dir}/', True),
+            ('dot-segment', f'{bin_dir}/.', True),
+            ('tilde', '~/.local/bin', True),
+            ('absent', '/usr/bin', False),
+        ):
+            with self.subTest(label=label):
+                os.environ['PATH'] = f'{extra_path}{os.pathsep}/usr/bin:/bin'
+                code, value = self.run_entry('link', '--root', str(self.root), '--yes')
+                self.assertEqual((code, value['outcome'], value['on_path']), (0, 'linked', expected), value)
+
+    def test_readme_and_install_guide_match_unlinked_first_run_and_install_link(self):
+        readme = (INSTALL.parents[1] / 'README.md').read_text(encoding='utf-8')
+        guide = (INSTALL.parents[1] / 'docs/install.md').read_text(encoding='utf-8')
+        self.assertIn('~/.local/lib/openwiz/current/openwiz --help', readme)
+        self.assertNotIn('\nopenwiz --help\n', readme)
+        self.assertIn('tools/install/install link --root <root>', guide)
+        self.assertIn('tools/install/install link --root <root> --yes', guide)
+
     def test_the_printed_link_commands_carry_a_custom_state_root(self):
         state = self.base / 'synthetic state'
         code, value = self.run_entry('install', '--assets', str(self.assets()), '--target', TARGET,

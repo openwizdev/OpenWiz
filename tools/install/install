@@ -344,12 +344,25 @@ def link_state(root):
     return program, path, 'taken' if path.exists() or path.is_symlink() else 'free'
 
 
+def dir_on_path(directory, env_path=None):
+    raw = os.environ.get('PATH', '') if env_path is None else env_path
+    target = os.path.normpath(str(directory))
+    target_real = os.path.realpath(target)
+    for entry in raw.split(os.pathsep):
+        if not entry:
+            continue
+        expanded = os.path.normpath(os.path.expanduser(entry))
+        if expanded == target or os.path.realpath(expanded) == target_real:
+            return True
+    return False
+
+
 def link(root, yes, state_root=None):
     selected(root, state_root)
     program, path, state = link_state(root)
     installer.require(state != 'taken', '%s already exists and is not a link to %s; it was left as it is'
                       % (path, program))
-    on_path = str(path.parent) in os.environ.get('PATH', '').split(os.pathsep)
+    on_path = dir_on_path(path.parent)
     value = {'schema': 'openwiz.install-link.v1', 'link': str(path), 'to': str(program), 'on_path': on_path}
     if state == 'free' and not yes:
         return dict(value, outcome='preview', effects=['Make %s a link to %s, creating its folder if missing.'
