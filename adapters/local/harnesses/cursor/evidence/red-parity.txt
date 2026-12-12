@@ -1,0 +1,67 @@
+pass row.json requires explicit force mode
+fail row.json passes {model} on start and omits --model on wake
+fail row.json names login_env CURSOR_API_KEY
+pass row.json declares effort none at Cursor CLI 2026.11.22-e9042b2
+pass row.json names the detached shell background process
+pass driver accepts row.json
+fail row.json declares AD2 limit pattern
+pass signed_out matches 1
+fail signed_out ignores JSON-quoted 1
+pass signed_out matches authenticate
+fail signed_out ignores JSON-quoted authenticate
+fail signed_out matches not-authenticated
+pass signed_out ignores JSON-quoted not-authenticated
+pass an unknown option: exit 2
+pass the hidden --new-session-id: exit 2
+pass a --model with no value: exit 2
+fail an empty --model: exit 3
+fail a blank --model: exit 1
+fail --model on --resume: exit 1
+fail a login in argv (--api-key): exit 3
+fail a joined login in argv (--api-key=): exit 3
+pass an --output-format outside its choices: exit 2
+pass a --sandbox outside its choices: exit 2
+pass a --mode outside its choices: exit 2
+pass a --header without a colon: exit 2
+pass a -H without a colon: exit 2
+pass a --header= without a colon: exit 2
+pass a --header with an empty name: exit 2
+pass a --header with a blank name: exit 2
+pass a --header with whitespace in the name: exit 2
+pass a bad second --header after a valid one: exit 2
+pass a bad first --header before a valid one: exit 2
+pass --stream-partial-output without stream-json: exit 2
+pass --resume with --continue: exit 2
+pass a bare --resume in print mode: exit 2
+pass a wake prompt without --resume: exit 2
+fail a start prompt with --resume: exit 3
+pass the login command: exit 3
+pass the json output format: exit 3
+pass a run without --print: exit 3
+pass a run with no --model on start: exit 3
+pass an untrusted workspace: exit 1
+pass valid --header and -H reach the turn
+pass driver refuses allowlist approval
+fail fake accepts start with --model and wake with --resume and no --model
+pass fake signed_out (1) exits 1 before recording
+fail fake signed_out (authenticate) exits 1 before recording
+fail fake signed_out (not-authenticated) exits 1 before recording
+fail fake limit=now prints resource_exhausted
+fail driver signed_out (1) names agent login and CURSOR_API_KEY
+fail driver signed_out (authenticate) names agent login and CURSOR_API_KEY
+fail driver signed_out (not-authenticated) names agent login and CURSOR_API_KEY
+fail driver allows stream-json quoting signed_out (1)
+fail driver allows stream-json quoting signed_out (authenticate)
+pass driver allows stream-json quoting signed_out (not-authenticated)
+pass driver refuses effort off starting nothing
+pass driver refuses effort low starting nothing
+pass driver refuses effort medium starting nothing
+pass driver refuses effort high starting nothing
+pass driver refuses effort xhigh starting nothing
+pass driver refuses effort max starting nothing
+pass AD2 limit start accepted
+fail AD2 limit resumes once on same session without --model
+fail AD2 limit logs resource_exhausted and driver wait
+fail AD2 resumed turn keeps recorded model
+fail AD2 limit waited once for 60.0s
+pass AD2 limit run stops cleanly

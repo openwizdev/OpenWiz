@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, secrets, sys, time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ['FAKE_CLI_LIB'])
 import fake_cli
 
 HELP = '''The fake agent (Cursor CLI 2026.11.22-e9042b2). It parses the global options of
-https://cursor.com/docs/cli/reference/parameters and exits 2 on anything else. It simulates only:
-  agent --print --output-format stream-json (--trust | --force | --yolo) [--resume <chatId>] --model <m> <prompt>
+https://cursor.com/docs/cli/reference/parameters and exits 2 on anything else, including --api-key,
+--model on --resume, or an empty or blank --model. It simulates only:
+  agent --print --output-format stream-json (--trust | --force | --yolo) --model <m> <prompt>
+  agent --print --output-format stream-json (--trust | --force | --yolo) --resume <chatId> <prompt>
 in any option order, and exits 3 on a documented command line it does not simulate.'''
 FLAGS = {'-p': '--print', '--print': '--print', '-f': '--force', '--force': '--force', '--yolo': '--yolo',
          '--stream-partial-output': None, '--continue': None, '--plan': None, '--list-models': None,
@@ -19,8 +21,13 @@ OPTIONAL = {'--resume': None, '-w': '--worktree', '--worktree': '--worktree'}
 COMMANDS = ('agent', 'login', 'logout', 'status', 'whoami', 'about', 'models', 'mcp', 'sandbox', 'worker', 'acp',
             'update', 'ls', 'resume', 'create-chat', 'generate-rule', 'rule', 'install-shell-integration',
             'uninstall-shell-integration', 'help')
-SIGNED_OUT = ("Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY "
-              "environment variable.")
+SIGNED_OUT = {
+    '1': ("Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY "
+          "environment variable."),
+    'authenticate': "Authentication required. Please run 'agent login' to authenticate.",
+    'not-authenticated': 'Not authenticated. Run agent login or set CURSOR_API_KEY.',
+}
+LIMIT_LINE = 'ConnectError: [resource_exhausted] Resource exhausted'
 
 
 def parse(argv):
@@ -67,6 +74,47 @@ def not_simulated(why):
     sys.exit(3)
 
 
+def model_of(session):
+    try:
+        with open(os.environ['FAKE_CLI_RECORD']) as f:
+            turns = [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError, KeyError):
+        fake_cli.refuse()
+    argv = next((t['argv'] for t in turns if t.get('turn') == 'first' and t.get('session') == session), None)
+    if not argv or '--model' not in argv:
+        fake_cli.refuse()
+    return argv[argv.index('--model') + 1]
+
+
+def init_line(model):
+    return lambda sid: json.dumps({'type': 'system', 'subtype': 'init', 'apiKeySource': 'login',
+                                   'cwd': '/synthetic/workspace', 'session_id': sid, 'model': model,
+                                   'permissionMode': 'default'})
+
+
+def hit_the_limit():
+    print(LIMIT_LINE, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def first_turn_then_the_limit(prompt, model):
+    session = 'fake-' + secrets.token_hex(6)
+    print(init_line(model)(session), flush=True)
+    fake_cli.record({'turn': 'first', 'session': session, 'argv': sys.argv[1:], 'env': {}})
+    fake_cli.post(model, prompt.partition('with the ')[2].partition(' skill')[0], False)
+    state = os.path.join(os.environ['OPENWIZ_LOCAL_STATE'], os.environ['OPENWIZ_RUN'] + '.json')
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        try:
+            with open(state) as f:
+                if json.load(f).get('starting') is False:
+                    break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    hit_the_limit()
+
+
 if sys.argv[1:] in (['--help'], ['-h']):
     print(HELP)
     sys.exit(0)
@@ -77,19 +125,30 @@ if '--resume' in seen and seen.get('--continue'):
     fake_cli.refuse()
 if seen.get('--print') and seen.get('--resume') is True:
     fake_cli.refuse()
+if '--api-key' in seen:
+    fake_cli.refuse()
+if '--model' in seen and not seen['--model'].strip():
+    fake_cli.refuse()
+if '--resume' in seen and '--model' in seen:
+    fake_cli.refuse()
 if words[:1] and words[0] in COMMANDS:
     not_simulated('the %s command' % words[0])
-if '--api-key' in seen:
-    not_simulated('a login in argv (--api-key)')
-if not seen.get('--print') or seen.get('--output-format') != 'stream-json' or not seen.get('--model') or not words:
-    not_simulated('a run other than --print --output-format stream-json with --model and a prompt')
+session = seen.get('--resume')
+if not seen.get('--print') or seen.get('--output-format') != 'stream-json' or not words:
+    not_simulated('a run other than --print --output-format stream-json with a prompt')
+if session is None and not seen.get('--model'):
+    not_simulated('a start without --model')
 if not (seen.get('--trust') or seen.get('--force') or seen.get('--yolo')):
     print('Workspace Trust Required: pass --trust, --yolo, or -f if you trust this directory', file=sys.stderr)
     sys.exit(1)
-prompt, session = ' '.join(words), seen.get('--resume')
+prompt = ' '.join(words)
 if (session is not None) != prompt.startswith('You were woken'):
     fake_cli.refuse()
-init = lambda sid: json.dumps({'type': 'system', 'subtype': 'init', 'apiKeySource': 'login',
-                               'cwd': '/synthetic/workspace', 'session_id': sid, 'model': seen['--model'],
-                               'permissionMode': 'default'})
-fake_cli.turn(prompt, seen['--model'], session, init, daemon='tree', signed_out=SIGNED_OUT)
+limit = os.environ.get('FAKE_CLI_LIMIT')
+if limit == 'now':
+    hit_the_limit()
+model = model_of(session) if session is not None else seen['--model']
+if session is None and limit == 'first' and not os.environ.get('FAKE_CLI_WORKER'):
+    first_turn_then_the_limit(prompt, model)
+signed_out = SIGNED_OUT.get(os.environ.get('FAKE_CLI_SIGNED_OUT'), SIGNED_OUT['1'])
+fake_cli.turn(prompt, model, session, init_line(model), daemon='tree', signed_out=signed_out)
