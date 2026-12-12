@@ -89,7 +89,9 @@ class TheVariables(Contract):
         self.assertEqual(self.pin["jog_label"], "jog-4vcpu")
         self.assertEqual(self.pin["variables"], {
             "OPENWIZ_RUNS_ON": {"repositories": "public", "fallback": "ubuntu-24.04", "visibility": "all",
-                                "runs_on": "${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}"},
+                                "runs_on": "${{ github.event_name == 'pull_request' && "
+                                           "github.event.pull_request.head.repo.full_name != github.repository "
+                                           "&& 'ubuntu-24.04' || vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}"},
             "OPENWIZ_PRIVATE_RUNS_ON": {"repositories": "private", "fallback": "jog-4vcpu", "visibility": "private",
                                         "runs_on": "${{ vars.OPENWIZ_PRIVATE_RUNS_ON || 'jog-4vcpu' }}"},
         })
