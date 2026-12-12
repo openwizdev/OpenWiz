@@ -122,35 +122,106 @@ pub enum OptionsSource {
     Local,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalHarnessModels {
+    NotInstalled,
+    Reported(Vec<ModelOption>),
+    ReadFailed,
+}
+
+fn catalogue_models(provider: &str) -> Vec<ModelOption> {
+    crate::models::MODEL_CATALOGUE
+        .iter()
+        .filter(|entry| entry.provider == provider)
+        .map(|entry| ModelOption {
+            model: entry.model.to_owned(),
+            efforts: entry.efforts.iter().map(|&e| e.to_owned()).collect(),
+        })
+        .collect()
+}
+
 pub fn local_options(
     claude_installed: bool,
     codex_installed: bool,
     read_at: Timestamp,
 ) -> CloudOptions {
-    let harnesses: Vec<_> = [
-        (claude_installed, "claude-code", J255_CLAUDE_MODEL),
-        (codex_installed, "codex", J255_CODEX_MODEL),
-    ]
-    .into_iter()
-    .filter(|(installed, _, _)| *installed)
-    .map(|(_, provider, model)| HarnessOption {
-        harness: provider.to_owned(),
-        provider: provider.to_owned(),
-        models: vec![ModelOption {
-            model: model.to_owned(),
-            efforts: vec![J255_EFFORT.to_owned()],
-        }],
-        attachments: None,
-        steer: None,
-    })
-    .collect();
-    let state = if harnesses.is_empty() {
+    let codex = if codex_installed {
+        LocalHarnessModels::Reported(catalogue_models("codex"))
+    } else {
+        LocalHarnessModels::NotInstalled
+    };
+    local_options_from_harnesses(claude_installed, codex, read_at)
+}
+
+pub fn local_options_from_harnesses(
+    claude_installed: bool,
+    codex: LocalHarnessModels,
+    read_at: Timestamp,
+) -> CloudOptions {
+    let mut harnesses = Vec::new();
+    let mut unavailable = Vec::new();
+    if claude_installed {
+        let models = catalogue_models("claude-code");
+        harnesses.push(HarnessOption {
+            harness: "claude-code".to_owned(),
+            provider: "claude-code".to_owned(),
+            models: if models.is_empty() {
+                vec![ModelOption {
+                    model: J255_CLAUDE_MODEL.to_owned(),
+                    efforts: vec![J255_EFFORT.to_owned()],
+                }]
+            } else {
+                models
+            },
+            attachments: None,
+            steer: None,
+        });
+    }
+    match codex {
+        LocalHarnessModels::NotInstalled => {}
+        LocalHarnessModels::Reported(models) if !models.is_empty() => {
+            let mut seen = BTreeSet::new();
+            let deduped: Vec<_> = models
+                .into_iter()
+                .filter(|m| !m.model.is_empty() && !m.efforts.is_empty())
+                .filter(|m| seen.insert(m.model.clone()))
+                .collect();
+            if deduped.is_empty() {
+                unavailable.push(UnavailableHarness {
+                    harness: "codex".to_owned(),
+                    reason: UnavailableReason::CatalogueNotReported,
+                    text: UnavailableReason::CatalogueNotReported.words().to_owned(),
+                });
+            } else {
+                harnesses.push(HarnessOption {
+                    harness: "codex".to_owned(),
+                    provider: "codex".to_owned(),
+                    models: deduped,
+                    attachments: None,
+                    steer: None,
+                });
+            }
+        }
+        LocalHarnessModels::Reported(_) | LocalHarnessModels::ReadFailed => {
+            unavailable.push(UnavailableHarness {
+                harness: "codex".to_owned(),
+                reason: UnavailableReason::CatalogueNotReported,
+                text: UnavailableReason::CatalogueNotReported.words().to_owned(),
+            });
+        }
+    }
+    let state = if !harnesses.is_empty() {
+        OptionsState::Offered
+    } else if !unavailable.is_empty() {
+        OptionsState::NoOptions {
+            reason: NoOptionsReason::ReadFailed,
+            text: "codex model list could not be read".to_owned(),
+        }
+    } else {
         OptionsState::NoOptions {
             reason: NoOptionsReason::HarnessesNotReported,
             text: "neither claude nor codex was found on PATH".to_owned(),
         }
-    } else {
-        OptionsState::Offered
     };
     CloudOptions {
         schema: OPTIONS_SCHEMA_ID.to_owned(),
@@ -158,7 +229,7 @@ pub fn local_options(
         label: LOCAL_LABEL.to_owned(),
         state,
         harnesses,
-        unavailable: vec![],
+        unavailable,
         source: Some(OptionsSource::Local),
     }
 }

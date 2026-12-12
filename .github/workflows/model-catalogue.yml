@@ -1,0 +1,74 @@
+name: Model catalogue
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-model-catalogue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run model catalogue tests
+        run: python3 -I tools/model-catalogue/test_catalogue.py
+      - name: Check published provider model lists and open PR when changed
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+            echo "model-catalogue: no provider keys configured; skipping live check"
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+            curl -fsSL --proto '=https' --max-time 20 \
+              -H "x-api-key: $ANTHROPIC_API_KEY" \
+              -H "anthropic-version: 2023-06-01" \
+              https://api.anthropic.com/v1/models -o "$tmp/claude.json"
+          fi
+          if [ -n "${OPENAI_API_KEY:-}" ]; then
+            curl -fsSL --proto '=https' --max-time 20 \
+              -H "Authorization: Bearer $OPENAI_API_KEY" \
+              https://api.openai.com/v1/models -o "$tmp/codex.json"
+          fi
+          python3 -I - "$tmp" <<'PY' > "$tmp/models.json"
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          out = {}
+          for key, name in (("claude-code", "claude.json"), ("codex", "codex.json")):
+              p = d / name
+              if p.is_file():
+                  out[key] = json.loads(p.read_text(encoding="utf-8"))
+          print(json.dumps(out))
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          report="$(python3 -I tools/model-catalogue/check.py --input "$tmp/models.json" --commit)"
+          changed="$(printf '%s' "$report" | jq -r '.changed')"
+          if [ "$changed" != "true" ]; then
+            echo "model-catalogue: unchanged"
+            exit 0
+          fi
+          branch="$(printf '%s' "$report" | jq -r '.branch')"
+          title="$(printf '%s' "$report" | jq -r '.title')"
+          body="$(printf '%s' "$report" | jq -r '.body')"
+          gh auth setup-git
+          git push -u origin "$branch"
+          existing="$(gh pr list --head "$branch" --state open --json url --jq '.[0].url // empty')"
+          if [ -z "$existing" ]; then
+            gh pr create --head "$branch" --title "$title" --body "$body"
+          fi

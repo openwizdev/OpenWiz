@@ -38,6 +38,7 @@ mod models;
 #[path = "../../contracts/fixtures/models/models_contract.rs"]
 mod models_contract;
 mod models_forms;
+mod models_harness;
 mod models_local;
 mod models_settings;
 mod process;
