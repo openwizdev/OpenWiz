@@ -711,6 +711,36 @@ Source: synthetic
                 self.assertEqual(done.stdout, b'')
 
 
+    def test_check_retry_hint_before_prepare_preserves_host(self):
+        for host in ('local', 'boat'):
+            with self.subTest(host=host):
+                self.setUp()
+                self.state.mkdir(mode=0o700)
+                os.chmod(self.state, 0o700)
+                app_dir = self.state / 'service/app'
+                app_dir.mkdir(parents=True)
+                (app_dir / 'app.json').write_text('{}\n')
+                (app_dir / 'private-key.pem').write_text('pem\n')
+                os.chmod(app_dir / 'app.json', 0o644)
+                os.chmod(app_dir / 'private-key.pem', 0o644)
+                done = self.invoke('check', '--host', host)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                answer = json.loads(done.stdout)
+                self.assertEqual(answer['results']['cloudroom'], 'cloudroom_not_needed')
+                self.assertEqual(answer['results']['github_app'], 'app_files_unusable')
+                hint = answer['next']['github_app']
+                self.assertIn(f'check --host {host} --state-dir', hint)
+                match = re.search(r'`([^`]*setup\.py check[^`]*)`', hint)
+                self.assertIsNotNone(match, hint)
+                retry_argv = shlex.split(match.group(1))
+                self.assertEqual(retry_argv[0], 'python3')
+                rerun = subprocess.run([sys.executable, *retry_argv[1:]], env=self.env, capture_output=True)
+                self.assertEqual(rerun.returncode, 0, rerun.stderr)
+                retried = json.loads(rerun.stdout)
+                self.assertEqual(retried['results']['cloudroom'], 'cloudroom_not_needed')
+                self.assertEqual(retried.get('host'), host)
+
+
 class PackagedStatePath(unittest.TestCase):
     def test_packaged_store_resolves_its_own_state_root_when_env_is_unset(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -682,7 +682,8 @@ def next_steps(results, state, project, openwiz, identity=None, host=None, proje
         prepare_first = f'{prepare("local")} (or {prepare("cloud")} for CloudRoom)'
 
     repository = project['repository'] if project is not None else 'OWNER/NAME'
-    again = tool(HERE / 'setup.py', 'check')
+    again = (tool(HERE / 'setup.py', 'check', '--host', shlex.quote(host))
+             if project is None and host != 'cloud' else tool(HERE / 'setup.py', 'check'))
     cloudroom = HERE.parent / 'cloudroom/cloudroom.py'
     sign_in = f"Sign in to CloudRoom in its own window with {tool(cloudroom, 'sign-in')}, then run {again} again."
     preview = tool(cloudroom, 'install')
