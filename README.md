@@ -5,7 +5,9 @@
   </picture>
 </h1>
 
-**OpenWiz is the open kernel for agent factories: you approve a plan, and coding agents build, review and merge its tickets.** Bring your own everything. Owned by no one. This repo is the kernel itself; the [other repos](https://github.com/openwizdev) add skills, loops and the app on top.
+<p align="center">🧙‍♂️🪄 the wizard factory</p>
+
+**OpenWiz is the open kernel for agent factories — a wizard factory: you approve a plan, and coding agents build, review and merge its tickets.** Bring your own everything. Owned by no one. This repo is the kernel itself; the [other repos](https://github.com/openwizdev) add skills, loops and the app on top.
 
 ![How OpenWiz runs a factory from an approved plan to merged pull requests](docs/how-openwiz-works.png)
 

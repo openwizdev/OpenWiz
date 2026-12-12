@@ -1,6 +1,6 @@
 # How OpenWiz works
 
-OpenWiz runs a software factory across whichever host you choose — **this computer or a VPS**, **[boat.dev](https://boat.dev)**, or **[CloudRoom](https://cloudroom.dev)** (CloudRoom is optional). Four parts:
+OpenWiz 🧙‍♂️🪄 runs a software factory, a wizard factory, across whichever host you choose — **this computer or a VPS**, **[boat.dev](https://boat.dev)**, or **[CloudRoom](https://cloudroom.dev)** (CloudRoom is optional). Four parts:
 
 - **You** make the decisions in chat with your coding agent (grills, specs, plans, and "needs you" questions) and watch progress on GitHub or in the web app at [openwiz.dev/app](https://openwiz.dev/app/).
 - **GitHub is the memory.** A fleet is one approved spec and its tickets; every decision, ticket, status note, pull request, review and CI result is a record on GitHub ([records v1](../kernel/records.v1.md)).
