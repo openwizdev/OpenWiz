@@ -105,16 +105,20 @@ def mint(args, selected, secret):
     app.require(app.bound(setting, (found.get("owner") or {}).get("login"),
                           (held.get("account") or {}).get("login"), selected))
     result = app.post(args.api_base, f"/app/installations/{installation}/access_tokens", body, jwt)
-    app.require(result.get("permissions") == profile)
     token = result.get("token")
-    app.require(isinstance(token, str) and TOKEN.fullmatch(token) is not None)
-    expiry = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
-    remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
-    app.require(REFRESH < remaining <= 3600 + 300)
-    listed = result.get("repositories")
-    app.require(result.get("repository_selection") == "selected" and isinstance(listed, list))
-    app.require(all(isinstance(r, dict) and isinstance(r.get("full_name"), str) for r in listed))
-    app.require(sorted(r["full_name"].lower() for r in listed) == selected)
+    try:
+        app.require(result.get("permissions") == profile)
+        app.require(isinstance(token, str) and TOKEN.fullmatch(token) is not None)
+        expiry = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
+        remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
+        app.require(REFRESH < remaining <= 3600 + 300)
+        listed = result.get("repositories")
+        app.require(result.get("repository_selection") == "selected" and isinstance(listed, list))
+        app.require(all(isinstance(r, dict) and isinstance(r.get("full_name"), str) for r in listed))
+        app.require(sorted(r["full_name"].lower() for r in listed) == selected)
+    except Exception:
+        app.revoke(args.api_base, token)
+        raise
     return token, int(expiry.timestamp())
 
 
@@ -186,7 +190,11 @@ def main():
             found = cached(directory, name)
             if found is None or not REFRESH < found[1] - time.time() <= 3600 + 300:
                 found = mint(args, selected, secret)
-                save(directory, name, *found)
+                try:
+                    save(directory, name, *found)
+                except Exception:
+                    app.revoke(args.api_base, found[0])
+                    raise
         finally:
             os.close(lock)
     finally:
