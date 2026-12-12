@@ -68,8 +68,8 @@ pub fn starter<'a>(
             "the starter cannot honor this agent choice",
         ));
     }
-    let no_grants = matches!(&lp.secrets, Secrets::List(items) if items.is_empty());
-    if !no_grants || row.is_some_and(|r| !r.login.is_empty()) {
+    let named = matches!(&lp.secrets, Secrets::List(items) if !items.iter().any(|i| i == ".env"));
+    if !named {
         return Err(refuse(
             "cron-secrets",
             "secrets",
@@ -185,7 +185,9 @@ pub fn merge_crontab(before: &str, id: &str, line: &str) -> Result<(String, Acti
     let owned: Vec<usize> = before
         .lines()
         .enumerate()
-        .filter(|(_, l)| l.ends_with(&suffix) && l.contains(" # "))
+        .filter(|(_, l)| {
+            !l.trim_start().starts_with('#') && l.ends_with(&suffix) && l.contains(" # ")
+        })
         .map(|(n, _)| n)
         .collect();
     let lines: Vec<&str> = before.lines().collect();

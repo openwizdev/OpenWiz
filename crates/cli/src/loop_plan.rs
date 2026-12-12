@@ -1144,7 +1144,11 @@ pub(super) fn read_crontab() -> Result<String, String> {
     if ran.ok {
         return Ok(ran.stdout);
     }
-    if ran.code == Some(1) && ran.stdout.is_empty() && ran.stderr.starts_with("no crontab for ") {
+    let said = ran.stderr.strip_prefix("crontab:").unwrap_or(&ran.stderr);
+    if ran.code == Some(1)
+        && ran.stdout.is_empty()
+        && said.trim_start().starts_with("no crontab for ")
+    {
         return Ok(String::new());
     }
     Err("crontab -l failed".into())

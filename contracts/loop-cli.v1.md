@@ -191,8 +191,9 @@ openwiz loop apply <id> --runner cron|systemd --project <dir> --from <path> --st
   `<project>/.openwiz/harnesses.json`. A missing, unknown or shell-unsafe
   starter refuses the file with `cron-starter` (exit 5); `apply` then reads and
   writes nothing. A starter honors an explicit `agent` only when its harness
-  row has exactly that agent (`cron-agent`), and any secret grant is refused
-  (`cron-secrets`) until `openwiz loop fire` can grant exactly the named secrets.
+  row has exactly that agent (`cron-agent`). Named secrets and a harness row's
+  `login` names are granted as `openwiz loop fire` grants them; a `".env"` item
+  or `secrets: "all"` is refused (`cron-secrets`).
 - **Plan.** Reads `crontab -l` (cron) or `~/.config/systemd/user/` (systemd) and
   prints each file's exact crontab line or `wizloop-<id>.service` and
   `wizloop-<id>.timer` bytes as `writes`, with action `create`, `update` or

@@ -12,7 +12,8 @@ printf '%s %s\n' "${0##*/}" "$*" >> "$log"
 case "${0##*/} $*" in
   "crontab -l")
     [ -e "$HOME/crontab.fail-read" ] && { echo 'synthetic read failure' >&2; exit 2; }
-    [ -e "$HOME/crontab.bsd-empty" ] && { echo 'crontab: no crontab for synthetic' >&2; exit 1; }
+    [ -e "$HOME/crontab.txt" ] || [ ! -e "$HOME/crontab.bsd-empty" ] ||
+      { echo 'crontab: no crontab for synthetic' >&2; exit 1; }
     [ -e "$HOME/crontab.txt" ] || { echo 'no crontab for synthetic' >&2; exit 1; }
     /bin/cat "$HOME/crontab.txt";;
   "crontab -") /bin/cat > "$HOME/crontab.txt";;
