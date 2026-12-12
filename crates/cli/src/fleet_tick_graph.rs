@@ -758,7 +758,21 @@ impl World {
             !self.summary_needs_merges(&row, approval.as_ref(), spec_records.summary_written);
         let mut tickets = vec![];
         for l in &row.sub_issues.nodes {
-            let result = self.ticket(gh, room, l.number, closed_pr_unneeded, deadline);
+            let restart_approval = approval
+                .as_ref()
+                .filter(|a| {
+                    a.approval.fingerprint == fingerprint_now
+                        && a.rows.get(&l.number) == Some(&Ready::Agent)
+                })
+                .map(|a| a.approval.comment);
+            let result = self.ticket(
+                gh,
+                room,
+                l.number,
+                closed_pr_unneeded,
+                restart_approval,
+                deadline,
+            );
             tickets.push(TicketInput {
                 number: l.number,
                 facts: result
@@ -886,6 +900,7 @@ impl World {
         room: Option<&CloudRoomSource>,
         id: Number,
         closed_pr_unneeded: bool,
+        restart_approval: Option<Number>,
         deadline: Instant,
     ) -> Result<TicketFacts> {
         let row = self.issues[&id].clone();
@@ -1164,17 +1179,24 @@ impl World {
             };
             let stopped =
                 matches!(detail.session.status, Fact::Known(ref s) if s == "idle" || s == "error");
+            let gate = RestartGate {
+                approval: restart_approval,
+                open: matches!(row.state, openwiz_core::fleet::model::IssueState::Open),
+                held_label: row.labels.iter().any(|l| l.as_str() == "held"),
+                holds: &holds,
+                archived: builder.as_ref().is_some_and(|b| b.archived),
+                fallback_due: records::fallback_due(&comments),
+                pr_keeps_branch: matches!(pr, None | Some(PrInput::Open(_))),
+                other_family_fallback: self.rules.small_builder().harness == "codex",
+            };
             let plan_limit = family == BuilderFamily::Claude
                 && stopped
-                && room
-                    .session_output(&SessionId(thread.as_str().into()), deadline)
-                    .ok()
-                    .filter(|o| o.problems.is_empty())
-                    .is_some_and(|o| {
-                        [o.output, o.error].iter().any(
-                            |f| matches!(f, Fact::Known(Some(text)) if claude_plan_limit(text)),
-                        )
-                    });
+                && limit_stop(
+                    room.session_output(&SessionId(thread.as_str().into()), deadline)
+                        .ok(),
+                    &gate,
+                    |texts| super::typesafe::plan_limit(texts, deadline),
+                );
             Some(BuilderSource {
                 thread: thread.clone(),
                 branch: branch.clone(),
@@ -1497,15 +1519,230 @@ fn start_facts(r: &StartRecord, comments: &[Comment]) -> Vec<Start> {
         .collect()
 }
 
-fn claude_plan_limit(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim();
-        line == "Claude usage limit reached"
-            || line == "You've hit your limit"
-            || line
-                .strip_prefix("You've hit your limit · resets ")
-                .is_some_and(|s| !s.is_empty())
-    })
+struct RestartGate<'a> {
+    approval: Option<Number>,
+    open: bool,
+    held_label: bool,
+    holds: &'a [Hold],
+    archived: bool,
+    fallback_due: bool,
+    pr_keeps_branch: bool,
+    other_family_fallback: bool,
+}
+
+impl RestartGate<'_> {
+    fn restart_could_follow(&self) -> bool {
+        self.approval.is_some_and(|approval| {
+            self.open
+                && !self.held_label
+                && !self.holds.iter().any(|h| h.comment >= approval)
+                && !self.archived
+                && !self.fallback_due
+                && self.pr_keeps_branch
+                && self.other_family_fallback
+        })
+    }
+}
+
+fn limit_stop(
+    read: Option<openwiz_core::source::OutputRecord>,
+    gate: &RestartGate,
+    jev: impl FnOnce(&[&str]) -> bool,
+) -> bool {
+    let Some(read) = read.filter(|o| o.problems.is_empty()) else {
+        return false;
+    };
+    let texts: Vec<&str> = [&read.output, &read.error]
+        .into_iter()
+        .filter_map(|f| match f {
+            Fact::Known(Some(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if gate.restart_could_follow() {
+        jev(&texts)
+    } else {
+        texts
+            .iter()
+            .any(|text| super::typesafe::exact_plan_limit(text))
+    }
+}
+
+#[cfg(test)]
+mod restart_gate_tests {
+    use super::super::typesafe::{Decisions, plan_limit_with};
+    use super::*;
+    use std::cell::Cell;
+
+    const EXACT: &str = "Claude usage limit reached";
+    const PARAPHRASE: &str =
+        "Please wait. The Claude plan limit was reached and the session stopped.";
+
+    struct Yes<'a>(&'a Cell<usize>);
+
+    impl Decisions for Yes<'_> {
+        fn ask(&self, _: &str, _: &serde_json::Value) -> Option<serde_json::Value> {
+            self.0.set(self.0.get() + 1);
+            let noul = |value: f64| serde_json::json!({"type": "noul", "noul": value});
+            Some(serde_json::json!({"answers": {
+                "plan_limit": noul(0.96),
+                "ordinary_work": noul(0.05),
+                "sign_in": noul(0.02),
+            }}))
+        }
+    }
+
+    fn hold(comment: u64) -> Hold {
+        Hold {
+            comment: Number::new(comment).unwrap(),
+            merged: MergeFact {
+                number: Number::new(7).unwrap(),
+                merge_commit: Commit::parse(&"a".repeat(40)).unwrap(),
+            },
+            files: vec![NonEmpty::new("contracts/synthetic.v1.md").unwrap()],
+            notified: true,
+        }
+    }
+
+    fn gate(holds: &[Hold]) -> RestartGate<'_> {
+        RestartGate {
+            approval: Number::new(5000),
+            open: true,
+            held_label: false,
+            holds,
+            archived: false,
+            fallback_due: false,
+            pr_keeps_branch: true,
+            other_family_fallback: true,
+        }
+    }
+
+    fn complete(output: &str, error: Option<&str>) -> openwiz_core::source::OutputRecord {
+        openwiz_core::source::OutputRecord {
+            output: Fact::Known(Some(output.into())),
+            error: Fact::Known(error.map(Into::into)),
+            problems: vec![],
+        }
+    }
+
+    fn decide_read(
+        read: Option<openwiz_core::source::OutputRecord>,
+        gate: &RestartGate,
+    ) -> (bool, usize) {
+        let calls = Cell::new(0);
+        let limited = limit_stop(read, gate, |texts| plan_limit_with(texts, &Yes(&calls)));
+        (limited, calls.get())
+    }
+
+    fn decide(text: &str, gate: &RestartGate) -> (bool, usize) {
+        decide_read(Some(complete(text, None)), gate)
+    }
+
+    #[test]
+    fn a_released_hold_keeps_the_exact_line_and_still_lets_jev_answer() {
+        let released = [hold(4999)];
+        assert_eq!(decide(EXACT, &gate(&released)), (true, 0));
+        assert_eq!(decide(PARAPHRASE, &gate(&released)), (true, 1));
+        assert_eq!(decide(PARAPHRASE, &gate(&[])), (true, 1));
+    }
+
+    #[test]
+    fn an_exact_line_decides_as_before_whatever_the_gate_says() {
+        for (name, gate) in ineligible(&[hold(5000)]) {
+            assert_eq!(decide(EXACT, &gate), (true, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn session_text_is_never_sent_when_no_restart_could_follow() {
+        for (name, gate) in ineligible(&[hold(5000)]) {
+            assert_eq!(decide(PARAPHRASE, &gate), (false, 0), "{name}");
+        }
+        let later = [hold(4999), hold(5001)];
+        assert_eq!(decide(PARAPHRASE, &gate(&later)), (false, 0));
+    }
+
+    #[test]
+    fn a_failed_or_partial_session_read_decides_nothing_and_a_complete_retry_decides() {
+        let partial = |text: &str| openwiz_core::source::OutputRecord {
+            problems: vec![openwiz_core::envelope::Gap {
+                kind: openwiz_core::envelope::GapKind::CommandFailed,
+                subject: None,
+                detail: "synthetic partial read".into(),
+            }],
+            ..complete(text, None)
+        };
+        for gate in [gate(&[]), gate(&[hold(5000)])] {
+            assert_eq!(decide_read(None, &gate), (false, 0));
+            assert_eq!(decide_read(Some(partial(EXACT)), &gate), (false, 0));
+            assert_eq!(decide_read(Some(partial(PARAPHRASE)), &gate), (false, 0));
+            assert_eq!(decide(EXACT, &gate), (true, 0));
+        }
+        assert_eq!(decide(PARAPHRASE, &gate(&[])), (true, 1));
+    }
+
+    #[test]
+    fn an_exact_line_in_the_error_field_keeps_ordinary_output_local() {
+        let read = || Some(complete("build failed: exit 1", Some(EXACT)));
+        assert_eq!(decide_read(read(), &gate(&[])), (true, 0));
+        assert_eq!(decide_read(read(), &gate(&[hold(5000)])), (true, 0));
+    }
+
+    fn ineligible(active: &[Hold]) -> Vec<(&'static str, RestartGate<'_>)> {
+        let base = || gate(&[]);
+        vec![
+            (
+                "no current agent approval",
+                RestartGate {
+                    approval: None,
+                    ..base()
+                },
+            ),
+            (
+                "closed ticket",
+                RestartGate {
+                    open: false,
+                    ..base()
+                },
+            ),
+            (
+                "held label",
+                RestartGate {
+                    held_label: true,
+                    ..base()
+                },
+            ),
+            ("hold at the approval", gate(active)),
+            (
+                "archived builder",
+                RestartGate {
+                    archived: true,
+                    ..base()
+                },
+            ),
+            (
+                "fallback already due",
+                RestartGate {
+                    fallback_due: true,
+                    ..base()
+                },
+            ),
+            (
+                "merged or several pull requests",
+                RestartGate {
+                    pr_keeps_branch: false,
+                    ..base()
+                },
+            ),
+            (
+                "no other-family fallback",
+                RestartGate {
+                    other_family_fallback: false,
+                    ..base()
+                },
+            ),
+        ]
+    }
 }
 
 fn refused_reviewers(comments: &[Comment]) -> Vec<(Commit, BuilderFamily)> {
