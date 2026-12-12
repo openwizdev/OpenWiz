@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,16 @@ use crate::{EXIT_NOT_FOUND, EXIT_OK, EXIT_READ_FAILED, EXIT_USAGE, SystemClock, 
 const SETTINGS_FILE: &str = ".openwiz/settings.json";
 const DEFAULT_DRIVER_TIMEOUT: Duration = Duration::from_secs(95);
 const MAX_DRIVER_STDOUT: usize = 1_048_576;
+// PRIVACY: Copy only the inputs used to find signed-in tools and profiles.
+const DRIVER_USAGE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+];
 
 enum Failure {
     Missing,
@@ -489,7 +499,9 @@ fn adapter_directory() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
         .map(|home| home.join(".local/lib/openwiz/drivers"))
-        .filter(|path| path.is_dir())
+        .filter(|path| {
+            !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        })
     {
         return Some(folder);
     }
@@ -502,25 +514,78 @@ fn adapter_directory() -> Option<PathBuf> {
 }
 
 fn locate_driver(root: &Path, driver: &str) -> Option<PathBuf> {
-    if !is_driver_name(driver) {
+    if !is_driver_name(driver)
+        || !root.is_absolute()
+        || root.components().any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let uid = usage_owner()?;
+    if !driver_root_is_trusted(root, uid) {
         return None;
     }
     let dir = root.join(driver);
     let dir_meta = fs::symlink_metadata(&dir).ok()?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+    if !dir_meta.is_dir() || !owned_driver_entry(&dir_meta, uid) {
         return None;
     }
     let path = dir.join("driver");
     let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.permissions().mode() & 0o111 == 0 {
+    if !meta.is_file() || !owned_driver_entry(&meta, uid) || meta.permissions().mode() & 0o111 == 0
+    {
         return None;
     }
     Some(path)
 }
 
+fn usage_owner() -> Option<u32> {
+    // External: A pipe's stat reports the filesystem UID on Linux and the effective UID on macOS.
+    // https://github.com/torvalds/linux/blob/15e8f9651c2027eaee7a0db01a8a219876f47287/fs/pipe.c#L865-L892
+    // https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/sys_pipe.c#L469-L479
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return None;
+    }
+    let (reader, _writer) = io::pipe().ok()?;
+    Some(rustix::fs::fstat(&reader).ok()?.st_uid)
+}
+
+fn driver_root_is_trusted(root: &Path, uid: u32) -> bool {
+    // SECURITY: Check each prefix from the filesystem root before crossing it.
+    let ancestors: Vec<_> = root.ancestors().collect();
+    for path in ancestors.into_iter().rev() {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        if path == root {
+            return owned_driver_entry(&meta, uid);
+        }
+        // SECURITY: Root-owned system prefixes are allowed. A sticky system directory
+        // such as /tmp protects the next component, whose owner we also check.
+        if (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && (meta.uid() != 0 || meta.mode() & 0o1000 == 0))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn owned_driver_entry(meta: &fs::Metadata, uid: u32) -> bool {
+    meta.uid() == uid && meta.mode() & 0o022 == 0
+}
+
 fn spawn_driver_usage(driver_path: &Path) -> io::Result<Child> {
     Command::new(driver_path)
         .arg("usage")
+        .env_clear()
+        .envs(
+            DRIVER_USAGE_ENV
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (*name, value))),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
