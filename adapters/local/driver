@@ -1172,9 +1172,9 @@ def resume_turn(run, state):
     finally:
         if log != subprocess.DEVNULL:
             os.close(log)
-    turn = {'pid': harness.pid, 'since': since(harness.pid), 'supervisor': os.getpid(),
-            'supervisor_since': since(os.getpid()), 'output_from': output_from}
     try:
+        turn = {'pid': harness.pid, 'since': since(harness.pid), 'supervisor': os.getpid(),
+                'supervisor_since': since(os.getpid()), 'output_from': output_from}
         saved(run, dict(state, turns=state['turns'] + [turn]))
     except OSError:
         harness.kill()
@@ -1360,11 +1360,42 @@ def launch(state, run, woken):
         turn = json.loads(line)
     except ValueError:
         turn = {'error': 'its supervisor did not answer'}
-    if 'pid' not in turn:
-        raise Refused('harness %s did not start: %s' % (req['harness'], turn['error']),
-                      'run %s by hand once to check it works, then start again' % req['harness'])
-    return {'pid': turn['pid'], 'since': turn['since'], 'supervisor': sup.pid, 'supervisor_since': since(sup.pid),
-            'output_from': output_from}
+    if 'pid' in turn:
+        try:
+            return {'pid': turn['pid'], 'since': turn['since'], 'supervisor': sup.pid,
+                    'supervisor_since': since(sup.pid), 'output_from': output_from}
+        except OSError:
+            turn = {'error': "ps could not read its supervisor's start time"}
+    if not group_ended(sup):
+        raise Refused('run %s: harness %s did not start cleanly (%s), and the driver could not confirm it ended; its '
+                      'outcome is unknown' % (run, req['harness'], turn['error']),
+                      'end process group %d by hand, and read the ticket for what its agent did, before you %s it '
+                      'again' % (sup.pid, 'wake' if woken else 'start'))
+    raise Refused('harness %s did not start: %s' % (req['harness'], turn['error']),
+                  'run %s by hand once to check it works, then start again' % req['harness'])
+
+
+def group_ended(sup):
+    # The supervisor leads its own session, so its process group holds the harness and what stayed in that group, even
+    # after the supervisor has died. Until it is waited for, its pid, and so that group id, can't go to another process.
+    # macOS answers EPERM for a moment while a killed member is torn down, so only ESRCH confirms the group is empty.
+    try:
+        os.killpg(sup.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    sup.kill()
+    sup.wait()
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(sup.pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
 
 
 def running(turn):

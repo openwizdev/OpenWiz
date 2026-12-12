@@ -128,6 +128,19 @@ worker = subprocess.Popen(['sleep', '120'], start_new_session=True, stdin=subpro
 with open(%r, 'w') as f:
     f.write('%%d %%d' %% (os.getpid(), worker.pid))
 """
+HITS_A_LIMIT_THEN_RESUMES_INTO_A_LONG_TURN = """#!%s
+import json, os, sys, time
+if sys.argv[2].startswith('You were woken'):
+    os.execvp('sleep', ['sleep', '120'])
+state = os.path.join(os.environ['OPENWIZ_LOCAL_STATE'], os.environ['OPENWIZ_RUN'] + '.json')
+while True:
+    with open(state) as f:
+        if json.load(f).get('starting') is False:
+            break
+    time.sleep(0.05)
+print('Claude AI usage limit reached. Try again in 5 minutes', flush=True)
+sys.exit(1)
+"""
 
 class Local(unittest.TestCase):
     def setUp(self):
@@ -605,6 +618,56 @@ class Local(unittest.TestCase):
                            env=dict(self.env, **macos), capture_output=True, text=True, timeout=180)
         self.assertEqual((p.returncode, p.stdout.splitlines()), (0, PASS), p.stderr)
 
+    def failing_ps(self):
+        folder, fail = os.path.join(self.folder, 'failing-ps'), os.path.join(self.folder, 'fail-ps')
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'ps'), 'w') as f:
+            f.write('#!/bin/sh\ncase "$*" in "-o stat= -o lstart= -p "*) [ -n "$OPENWIZ_RUN" ] && [ -e %s ] && '
+                    '{ echo "ps: synthetic failure %s" >&2; exit 1; };; esac\nexec %s "$@"\n'
+                    % (fail, OPAQUE, os.path.join(NO_PROC, 'ps')))
+        os.chmod(os.path.join(folder, 'ps'), 0o700)
+        return {'PATH': os.pathsep.join((folder, NO_PROC, self.env['PATH'])), 'NO_PROC_PYTHON': sys.executable}, fail
+
+    def test_without_proc_as_on_macos_a_turn_whose_supervisor_cannot_run_ps_leaves_nothing_running(self):
+        for cmd in ('start', 'wake'):
+            with self.subTest(cmd=cmd):
+                self.tearDown()
+                self.setUp()
+                macos, fail = self.failing_ps()
+                macos = dict(self.env, FAKE_SAME_GROUP='1', **macos)
+                if cmd == 'wake':
+                    out, turn, _ = self.first_turn(**macos)
+                    self.until(lambda: not alive(turn))
+                left = set(self.marked('LOCAL_TEST=' + self.mark))
+                open(fail, 'w').close()
+                code, err = self.start(env=macos) if cmd == 'start' else self.driver('wake', out, macos)
+                self.assertEqual(code, 1, err)
+                self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
+                self.assertNotIn(OPAQUE, json.dumps(err))
+                self.assertNotIn('unknown', err['error'])
+                self.until(lambda: set(self.marked('LOCAL_TEST=' + self.mark)) <= left)
+
+    def test_without_proc_as_on_macos_a_resume_whose_supervisor_cannot_run_ps_leaves_nothing_running(self):
+        folder = os.path.join(self.folder, 'resumes')
+        os.mkdir(folder)
+        with open(os.path.join(folder, 'claude'), 'w') as f:
+            f.write(HITS_A_LIMIT_THEN_RESUMES_INTO_A_LONG_TURN % sys.executable)
+        os.chmod(os.path.join(folder, 'claude'), 0o700)
+        hold = os.path.join(self.folder, 'hold-wait')
+        open(hold, 'w').close()
+        env, waits, _ = self.limit_env([], hold_wait=hold)
+        macos, fail = self.failing_ps()
+        env.update(macos, PATH=folder + os.pathsep + macos['PATH'])
+        code, out = self.start(env=env, program=self.timed_driver('/usr/bin/env python3'))
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(env['OPENWIZ_LOCAL_STATE'], out['run'] + '.json')) as f:
+            sup = json.load(f)['turns'][0]['supervisor']
+        self.until(lambda: os.path.exists(waits))
+        open(fail, 'w').close()
+        os.remove(hold)
+        self.until(lambda: not alive(sup))
+        self.assertEqual(self.marked('OPENWIZ_RUN=' + out['run']), [], 'the resumed turn still runs')
+
     def repository_with(self, name, rows, modes):
         folder = os.path.join(self.env['FAKE_REPOS'], 'example', name, 'docs', 'agents')
         os.makedirs(folder)
@@ -923,10 +986,10 @@ class Local(unittest.TestCase):
         with open('/proc/self/oom_score_adj') as f:
             self.assertEqual(probe['bash'], f.read().strip())
 
-    def timed_driver(self):
+    def timed_driver(self, python=sys.executable):
         path = os.path.join(self.folder, 'timed-driver')
         with open(path, 'w') as f:
-            f.write('#!%s\n' % sys.executable + TIMED_DRIVER % DRIVER)
+            f.write('#!%s\n' % python + TIMED_DRIVER % DRIVER)
         os.chmod(path, 0o700)
         return path
 
