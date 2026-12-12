@@ -639,8 +639,9 @@ def remove_unlocked(root, state, state_root, yes, home, codex_home, made=None):
     return dict(value, outcome='removed', kept=kept, next=next_step + hand), 0
 
 
-def main(argv=None, fetch=None, host=None, stdout=None):
+def main(argv=None, fetch=None, host=None, stdout=None, stderr=None):
     out = stdout or sys.stdout
+    err = stderr or sys.stderr
     parser = Parser(prog='install', description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True, parser_class=Parser)
     commands.add_parser('preflight')
@@ -721,8 +722,11 @@ def main(argv=None, fetch=None, host=None, stdout=None):
                 'invalid published manifest checksum', 'manifest checksum mismatch')):
             error['message'] = 'fetch integrity refused: Install line: openwiz-<version>-<target>.tar.gz'
         print(json.dumps(error), file=out)
+        print(installer.INSTALL_HELP, file=err)
         return 5
     print(json.dumps(value, separators=(',', ':')), file=out)
+    if code == 5:
+        print(installer.INSTALL_HELP, file=err)
     return code
 
 
