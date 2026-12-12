@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -194,6 +195,17 @@ class RetiredReceiptCases(unittest.TestCase):
                          run_tests=lambda: tests.append(True))
                 self.assertEqual(calls, [])
                 self.assertEqual(tests, [True])
+
+    def test_readme_documented_cases_are_accepted_by_parser(self):
+        readme = (HERE / 'README.md').read_text(encoding='utf-8')
+        documented = re.findall(r'--case(?:=|\s+)([A-Za-z0-9_-]+)', readme)
+        self.assertTrue(documented, 'README.md should document the accepted --case value')
+        parser = argument_parser()
+        for case in documented:
+            with self.subTest(case=case):
+                self.assertNotIn(case, RETIRED_RECEIPT_CASES)
+                parsed = parser.parse_args(['--cli', 'synthetic-cli', '--fake', 'synthetic-fake', '--case', case])
+                self.assertEqual(parsed.case, case)
 
 
 def main(argv=None, run_integration=None):

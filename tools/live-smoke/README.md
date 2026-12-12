@@ -7,7 +7,7 @@ python3 -I tools/live-smoke/test_smoke.py       # offline proofs; also test_kit.
 python3 -I tools/live-smoke/test_fixture.py --cli target/debug/examples/openwiz --fake target/debug/fake-room-cli
 ```
 
-`test_fixture.py` needs those two prebuilt fixture programs; `--case ready-preview` or `--case queued-send` runs one case.
+`test_fixture.py` needs those two prebuilt fixture programs (`cargo build -p openwiz-tests --example openwiz --bin fake-room-cli`); `--case integration` is the only (and default) case.
 
 ## The standard sheet
 
