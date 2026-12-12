@@ -16,5 +16,9 @@ serde_json.workspace = true
 name = "parse"
 harness = false
 
+[[bench]]
+name = "loops"
+harness = false
+
 [lints]
 workspace = true
