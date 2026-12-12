@@ -547,6 +547,58 @@ mod tests {
     }
 
     #[test]
+    fn a_commented_marker_line_is_user_text_and_never_the_managed_job() {
+        let line = cron_line(&cron("15 9 * * 1-5", "UTC"), "/tmp/syn", "t3").unwrap();
+        let old = line.replacen("15 9 * * 1-5", "*/15 8 * * *", 1);
+        for paused in [format!("# {line}"), format!("#{old}"), format!("  # {old}")] {
+            let before = format!("SHELL=/bin/sh\n{paused}\n5 8 * * * /usr/bin/true\n");
+            let (created, action) = merge_crontab(&before, "syn-digest", &line).unwrap();
+            assert_eq!(
+                (created.as_str(), action),
+                (format!("{before}{line}\n").as_str(), Action::Create),
+                "{paused}"
+            );
+            let active = format!("{before}{old}\n");
+            let (updated, action) = merge_crontab(&active, "syn-digest", &line).unwrap();
+            assert_eq!(
+                (updated, action),
+                (format!("{before}{line}\n"), Action::Update),
+                "{paused}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_secrets_and_harness_login_are_granted_but_env_and_all_are_refused() {
+        let row = HarnessRow {
+            command: vec!["syn-harness".into()],
+            login: vec!["SYN_LOGIN".into()],
+            agent: Agent {
+                provider: "example-provider".into(),
+                model: "example-model".into(),
+                reasoning: "medium".into(),
+            },
+        };
+        let harnesses = BTreeMap::from([("syn".to_owned(), row)]);
+        let mut lp = cron("15 9 * * 1-5", "UTC");
+        lp.secrets = Secrets::List(vec!["SYN_TOKEN".into()]);
+        assert_eq!(starter(&lp, Some("t3"), &harnesses), Ok("t3"));
+        assert_eq!(
+            starter(&lp, Some("harness:syn"), &harnesses),
+            Ok("harness:syn")
+        );
+        for bad in [
+            Secrets::All,
+            Secrets::List(vec![".env".into()]),
+            Secrets::List(vec!["SYN_TOKEN".into(), ".env".into()]),
+        ] {
+            lp.secrets = bad;
+            let r = starter(&lp, Some("harness:syn"), &harnesses).unwrap_err();
+            assert_eq!([r.code, r.field.as_str()], ["cron-secrets", "secrets"]);
+        }
+    }
+
+    #[test]
     fn a_crontab_zone_assignment_or_unknown_machine_zone_refuses_the_cron_runner() {
         let lp = cron("15 9 * * 1-5", "UTC");
         assert!(cron_zone(&lp, Some("Etc/UTC"), "SHELL=/bin/sh\n").is_ok());

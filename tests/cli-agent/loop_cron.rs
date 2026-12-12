@@ -12,6 +12,7 @@ printf '%s %s\n' "${0##*/}" "$*" >> "$log"
 case "${0##*/} $*" in
   "crontab -l")
     [ -e "$HOME/crontab.fail-read" ] && { echo 'synthetic read failure' >&2; exit 2; }
+    [ -e "$HOME/crontab.bsd-empty" ] && { echo 'crontab: no crontab for synthetic' >&2; exit 1; }
     [ -e "$HOME/crontab.txt" ] || { echo 'no crontab for synthetic' >&2; exit 1; }
     /bin/cat "$HOME/crontab.txt";;
   "crontab -") /bin/cat > "$HOME/crontab.txt";;
@@ -162,7 +163,7 @@ fn loop_cron_every_pinned_case_plans_its_exact_bytes_or_refusal() {
             front.push('\n');
         }
         if case["grants_exact"] == false {
-            front.push_str("secrets: [\"SYN_TOKEN\"]\n");
+            front.push_str("secrets: [\"SYN_TOKEN\", \".env\"]\n");
         }
         let file = bed.write_loop("digest.md", &front);
         let runner = case["runner"].as_str().unwrap();
@@ -324,6 +325,163 @@ fn loop_cron_apply_without_starter_is_refused_and_writes_nothing() {
         assert_eq!(fs::read_dir(bed.units()).unwrap().count(), 0);
         assert!(!bed.project.join(".openwiz").exists());
     }
+}
+
+#[test]
+fn loop_cron_reads_a_bsd_empty_crontab_as_empty() {
+    let bed = Bed::new("synthetic project");
+    let real = bed.project.to_str().unwrap().to_owned();
+    let file = bed.write_loop("digest.md", &digest(&local_cron(), ""));
+    fs::write(bed.home().join("crontab.bsd-empty"), "").unwrap();
+    let (code, doc) = bed.json(&["loop", "plan", &file, "--runner", "cron", "--starter", "t3"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["items"][0]["action"], "create", "{doc:#}");
+    let (code, doc) = bed.json(&[
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "cron",
+        "--from",
+        &file,
+        "--starter",
+        "t3",
+    ]);
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("created")),
+        "{doc:#}"
+    );
+    assert_eq!(
+        bed.crontab().unwrap(),
+        format!(
+            "15 9 * * 1-5 openwiz loop fire syn-digest --project '{real}' --starter t3 # Synthetic digest [wizloop:syn-digest]\n"
+        )
+    );
+}
+
+#[test]
+fn loop_cron_grants_named_secrets_and_a_harness_login() {
+    let bed = Bed::new("synthetic project");
+    fs::create_dir_all(bed.project.join(".openwiz")).unwrap();
+    fs::write(
+        bed.project.join(".openwiz/harnesses.json"),
+        r#"{"syn": {"command": ["syn-harness"], "login": ["SYN_LOGIN"], "agent": {"provider": "example-provider", "model": "example-model", "reasoning": "medium"}}}"#,
+    )
+    .unwrap();
+    for runner in ["cron", "systemd"] {
+        for (secrets, want) in [
+            ("secrets: [\"SYN_TOKEN\"]\n", None),
+            ("secrets: [\"SYN_TOKEN\", \".env\"]\n", Some("cron-secrets")),
+            ("secrets: \"all\"\n", Some("cron-secrets")),
+        ] {
+            let file = bed.write_loop("digest.md", &digest(&local_cron(), secrets));
+            let (code, doc) = bed.json(&[
+                "loop",
+                "plan",
+                &file,
+                "--runner",
+                runner,
+                "--starter",
+                "harness:syn",
+            ]);
+            let item = &doc["items"][0];
+            match want {
+                None => assert_eq!(
+                    (code, item["action"].as_str()),
+                    (0, Some("create")),
+                    "{doc:#}"
+                ),
+                Some(code_word) => {
+                    assert_eq!(
+                        (code, item["action"].as_str()),
+                        (5, Some("refused")),
+                        "{doc:#}"
+                    );
+                    assert_eq!(refusal(item), [code_word, "secrets"]);
+                }
+            }
+        }
+    }
+    let file = bed.write_loop(
+        "digest.md",
+        &digest(&local_cron(), "secrets: [\"SYN_TOKEN\"]\n"),
+    );
+    let (code, doc) = bed.json(&[
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "cron",
+        "--from",
+        &file,
+        "--starter",
+        "harness:syn",
+    ]);
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("created")),
+        "{doc:#}"
+    );
+    assert!(
+        bed.crontab()
+            .unwrap()
+            .contains("--starter harness:syn # Synthetic digest [wizloop:syn-digest]\n"),
+        "{:?}",
+        bed.crontab()
+    );
+}
+
+#[test]
+fn loop_cron_apply_keeps_a_commented_marker_line_byte_identical() {
+    let bed = Bed::new("synthetic project");
+    let real = bed.project.to_str().unwrap().to_owned();
+    let file = bed.write_loop("digest.md", &digest(&local_cron(), ""));
+    let new = format!(
+        "15 9 * * 1-5 openwiz loop fire syn-digest --project '{real}' --starter t3 # Synthetic digest [wizloop:syn-digest]\n"
+    );
+    let old = new.replacen("15 9 * * 1-5", "*/15 8 * * *", 1);
+    let paused = format!("SHELL=/bin/sh\n# {old}5 8 * * * /usr/bin/true\n");
+    let args = [
+        "loop",
+        "apply",
+        "syn-digest",
+        "--runner",
+        "cron",
+        "--from",
+        &file,
+        "--starter",
+        "t3",
+    ];
+
+    fs::write(bed.home().join("crontab.txt"), format!("{paused}{old}")).unwrap();
+    fs::write(bed.home().join("crontab.fail-read"), "").unwrap();
+    let (code, doc) = bed.json(&args);
+    assert_eq!(
+        (code, refusal(&doc)),
+        (5, ["cron-read".into(), "scheduler".into()]),
+        "{doc:#}"
+    );
+    assert_eq!(bed.crontab().unwrap(), format!("{paused}{old}"));
+    assert!(!bed.calls().contains("crontab -\n"));
+    fs::remove_file(bed.home().join("crontab.fail-read")).unwrap();
+
+    let (code, doc) = bed.json(&args);
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("updated")),
+        "{doc:#}"
+    );
+    assert_eq!(bed.crontab().unwrap(), format!("{paused}{new}"));
+
+    fs::write(bed.home().join("crontab.txt"), &paused).unwrap();
+    let (code, doc) = bed.json(&args);
+    assert_eq!(
+        (code, doc["outcome"].as_str()),
+        (0, Some("created")),
+        "{doc:#}"
+    );
+    assert_eq!(bed.crontab().unwrap(), format!("{paused}{new}"));
 }
 
 #[test]
