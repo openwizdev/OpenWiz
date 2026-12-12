@@ -124,6 +124,7 @@
   {"path": "tools/release/check.py", "call": "git clone", "site": "cdedbe2c6046c1b2-1", "reason": "owner-started: stage and check the release candidate requested by the owner"},
   {"path": "tools/release/check.py", "call": "git clone", "site": "0cc1214cc967cf53-1", "reason": "owner-started: stage and check the release candidate requested by the owner"},
   {"path": "tools/release/entry.py", "call": "gh api", "site": "7bca423f92704213-1", "reason": "owner-started: read the spec to compose the owner's requested changelog entry"},
+  {"path": "tools/release/gates.py", "call": "gh api", "site": "38cff8da07affed2-1", "reason": "owner-started: read GitHub release evidence for the owner's requested gate check"},
   {"path": "tools/release/ladder.py", "call": "gh api", "site": "37c7bf27c0a5d8ba-1", "reason": "owner-started: read verified merges for the requested next patch proposal"},
   {"path": "tools/release/publish.py", "call": "gh api", "site": "32eed83aa3207e27-1", "reason": "owner-started: publish and read back the release explicitly approved by the maintainer"},
   {"path": "tools/release/publish.py", "call": "gh api", "site": "0e16baece32ad937-1", "reason": "owner-started: publish and read back the release explicitly approved by the maintainer"},
