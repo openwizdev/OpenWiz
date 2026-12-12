@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -946,12 +945,10 @@ fn human_output_escapes_terminal_controls_and_json_keeps_them() {
     let shell = fake.dir().join("shell");
     super::dirs::private_dir_all(shell.join("bin")).unwrap();
     let recorder = shell.join("bin/room-cli");
-    fs::write(
+    super::place::place_script(
         &recorder,
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\nexit 97\n",
-    )
-    .unwrap();
-    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let script = fake.write(
         "shell/argv.sh",
         &format!(
