@@ -1,0 +1,9 @@
+Baseline: 53248e6
+$ python3 -I tools/egress-audit/audit.py
+stale: tools/skills-eval/driver.py urllib.request.urlopen 364bac563f662ea3-1
+stale: tools/skills-eval/driver.py urllib.request.urlopen 3c42d949660da601-1
+stale: tools/skills-eval/driver.py urllib.request.urlopen 5126b638c81c9dc7-1
+unlisted: tools/skills-eval/driver.py:66 urllib.request.OpenerDirector.open fd6c58a2340cce07-1
+unlisted: tools/skills-eval/driver.py:471 urllib.request.OpenerDirector.open 248d8e1a34e948b3-1
+unlisted: tools/skills-eval/driver.py:519 urllib.request.OpenerDirector.open 5a7096a9ca7080ec-1
+Exit status: 1
