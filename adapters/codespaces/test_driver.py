@@ -459,5 +459,16 @@ class Codespaces(unittest.TestCase):
         finally:
             os.umask(old)
 
+    def test_a_symlink_state_folder_is_refused_without_changing_target_mode(self):
+        state = self.env['OPENWIZ_CODESPACES_STATE']
+        target = os.path.join(os.path.dirname(state), 'target-state')
+        os.mkdir(target, 0o755)
+        os.chmod(target, 0o755)
+        os.symlink(target, state)
+        code, err = self.driver('start', REQUEST)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(target), [])
+
 if __name__ == '__main__':
     unittest.main()
