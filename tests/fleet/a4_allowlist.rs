@@ -7,19 +7,6 @@ const PR_FIELDS: &str = "baseRefName,closingIssuesReferences,headRefName,headRef
 const GOOD: &[&[&str]] = &[
     &["--version"],
     &["repo", "view", "--json", "nameWithOwner"],
-    &[
-        "issue",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        ISSUE_FIELDS,
-    ],
-    &[
-        "pr", "list", "--state", "all", "--limit", "1000", "--json", PR_FIELDS,
-    ],
     &["pr", "checks", "952", "--json", "bucket,name"],
     &[
         "pr",
@@ -77,6 +64,19 @@ fn it_allows_its_existing_read_forms() {
         assert!(allowed(argv), "{argv:?}");
         assert!((fleets::ALLOWLIST.allows)(argv), "{argv:?}");
     }
+    for argv in [
+        super::issue_inventory_argv(None),
+        super::pr_inventory_argv(None),
+        super::issue_inventory_argv(Some("Ab+/=_-9")),
+        super::pr_inventory_argv(Some("Ab+/=_-9")),
+    ] {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        assert!(allowed(&argv), "{argv:?}");
+        assert!((fleets::ALLOWLIST.allows)(&argv), "{argv:?}");
+    }
+    let landed = super::pr_inventory_argv(Some("Ab+/=_.-9"));
+    let landed: Vec<&str> = landed.iter().map(String::as_str).collect();
+    assert!(allowed(&landed), "{landed:?}");
 }
 
 fn it_refuses_every_write_and_every_near_miss() {
@@ -92,6 +92,19 @@ fn it_refuses_every_write_and_every_near_miss() {
         &["repo", "view", "--json", "nameWithOwner", "--web"],
         &["repo", "edit", "--description", "synthetic"],
         &["repo", "delete", "--yes"],
+        &[
+            "issue",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "1000",
+            "--json",
+            ISSUE_FIELDS,
+        ],
+        &[
+            "pr", "list", "--state", "all", "--limit", "1000", "--json", PR_FIELDS,
+        ],
         &[
             "issue",
             "list",
@@ -246,6 +259,16 @@ fn it_refuses_every_write_and_every_near_miss() {
     ] {
         assert!(!(fleets::ALLOWLIST.allows)(argv), "{argv:?}");
         assert!(!allowed(argv), "{argv:?}");
+    }
+    for cursor in ["syn page", "syn;page", "bad?", ""] {
+        for argv in [
+            super::issue_inventory_argv(Some(cursor)),
+            super::pr_inventory_argv(Some(cursor)),
+        ] {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            assert!(!(fleets::ALLOWLIST.allows)(&argv), "{argv:?}");
+            assert!(!allowed(&argv), "{argv:?}");
+        }
     }
 
     for argv in [

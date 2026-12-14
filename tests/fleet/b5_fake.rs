@@ -492,6 +492,28 @@ function row(i) {
     labels: i.labels.map(l => ({id: 'syn-label-' + l, name: l, description: 'Synthetic', color: 'ffffff'})),
     milestone: null, number: i.n, state: i.closed ? 'CLOSED' : 'OPEN', subIssues: links(i.subs), title: i.title};
 }
+function issueNode(i) {
+  const r = row(i);
+  r.labels = {pageInfo: {hasNextPage: false}, nodes: r.labels};
+  r.blockedBy = {pageInfo: {hasNextPage: false}, nodes: r.blockedBy.nodes, totalCount: r.blockedBy.totalCount};
+  r.subIssues = {pageInfo: {hasNextPage: false}, nodes: r.subIssues.nodes, totalCount: r.subIssues.totalCount};
+  return r;
+}
+function prNode(p) {
+  const r = {...prrow(p), title: 'Synthetic PR ' + p.n};
+  if (p.no_closes) r.closingIssuesReferences = [];
+  r.closingIssuesReferences = {pageInfo: {hasNextPage: false}, nodes: r.closingIssuesReferences};
+  return r;
+}
+function issuePage(nodes) {
+  return {data: {repository: {issues: {pageInfo: {hasNextPage: false, endCursor: null}, nodes}}}};
+}
+function prPage(nodes) {
+  return {data: {repository: {pullRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes}}}};
+}
+function queryHas(needle) {
+  return a.some(x => typeof x === 'string' && x.includes(needle));
+}
 function prrow(p) {
   return {baseRefName: p.branch ?? 'main', closingIssuesReferences: [{id: 'syn-issue-' + p.ticket,
     number: p.ticket, repository: {id: 'syn-repo', name: repository.split('/')[1],
@@ -503,9 +525,10 @@ function prrow(p) {
 }
 // Synthetic concurrency rendezvous: arrivals, not elapsed speed, prove overlap.
 function rendezvous(group, key, count, value, pages = false) {
-  save(); unlock();
+  save();
   const prefix = group + '-arrival-';
   fs.writeFileSync(path.join(d, prefix + key), 'arrived');
+  unlock();
   const deadline = Date.now() + 3000;
   while (fs.readdirSync(d).filter(n => n.startsWith(prefix)).length < count) {
     if (Date.now() >= deadline) throw new Reply(97);
@@ -533,12 +556,16 @@ function run() {
     answer(override);
   }
   if (tool === 'gh') {
+    if (is('repo', 'view', '--json', 'nameWithOwner')) answer({nameWithOwner: repository});
     if (is('repo', 'view', '--json', 'nameWithOwner,isPrivate')) answer(s.repository_privacy ?? {
       nameWithOwner: repository, isPrivate: repository.toLowerCase() === 'jparker2006/closedwiz'});
     if (s.inventory_barrier) {
+      if (prefix('repo', 'view') && fs.existsSync(path.join(d, 'inventory-arrival-repo'))) answer({defaultBranchRef: {name: 'main'}, nameWithOwner: repository, url: repoUrl});
       if (prefix('repo', 'view')) rendezvous('inventory', 'repo', 3, {defaultBranchRef: {name: 'main'}, nameWithOwner: repository, url: repoUrl});
       if (prefix('issue', 'list')) rendezvous('inventory', 'issues', 3, s.issues.map(row));
       if (prefix('pr', 'list')) rendezvous('inventory', 'prs', 3, s.prs.map(p => ({...prrow(p), title: 'Synthetic PR ' + p.n})));
+      if (queryHas('issues(first:100')) rendezvous('inventory', 'issues', 3, issuePage(s.issues.map(issueNode)));
+      if (queryHas('pullRequests(first:100')) rendezvous('inventory', 'prs', 3, prPage(s.prs.map(prNode)));
     }
 
     if (is('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) answer({
@@ -548,6 +575,8 @@ function run() {
     if (prefix('pr', 'list')) answer(s.prs.map(p => {
       const r = {...prrow(p), title: 'Synthetic PR ' + p.n}; if (p.no_closes) r.closingIssuesReferences = []; return r;
     }));
+    if (queryHas('issues(first:100')) answer(issuePage(s.issues.map(issueNode)));
+    if (queryHas('pullRequests(first:100')) answer(prPage(s.prs.map(prNode)));
     if (prefix('api', 'graphql')) answer({data: {repository: {pullRequest: {isMergeQueueEnabled: false}}}});
     if (a[0] === 'api') {
       const p = a[1].replace(/^repos\/\{owner\}\/\{repo\}\//, '');

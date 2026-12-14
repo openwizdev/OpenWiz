@@ -137,7 +137,7 @@ impl Inventory {
                 prs.join().map_err(|_| "PR worker failed")??,
             ))
         })?;
-        if issues.cut_short || prs.rows.len() >= openwiz_adapter_github::fleets::LIST_LIMIT {
+        if issues.cut_short {
             return Err("repository inventory incomplete");
         }
         Ok(Self {
@@ -1749,6 +1749,88 @@ mod base_read_tests {
             previous.values().filter(|r| r.is_err()).count(),
             3,
             "{previous:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use openwiz_adapter_github::process::Executor;
+    use openwiz_core::source::SourceError;
+    use serde_json::json;
+
+    use super::*;
+
+    const REPO: &str = r#"{"defaultBranchRef":{"name":"main"},"nameWithOwner":"syn-owner/syn-repo","url":"https://example.invalid/syn-owner/syn-repo"}"#;
+
+    fn node(number: u64) -> serde_json::Value {
+        json!({
+            "number": number,
+            "title": format!("Synthetic {number}"),
+            "state": "OPEN",
+            "isDraft": false,
+            "baseRefName": "main",
+            "headRefName": "b",
+            "headRefOid": format!("{number:040x}"),
+            "mergeCommit": null,
+            "mergedAt": null,
+            "closingIssuesReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+        })
+    }
+
+    fn page(count: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": (1..=count).map(node).collect::<Vec<_>>(),
+            }}},
+        }))
+        .unwrap()
+    }
+
+    fn gh(pull_requests: std::result::Result<Vec<u8>, ()>) -> TickReads {
+        TickReads::with_executor(Executor::supplied(Arc::new(move |call, _| {
+            let argv = call.argv();
+            let refuse = || SourceError::Unavailable {
+                detail: "synthetic page failure".into(),
+            };
+            let query = argv.get(3).map(String::as_str);
+            match argv.first().map(String::as_str) {
+                Some("repo") if query == Some("nameWithOwner") => {
+                    Ok(br#"{"nameWithOwner":"syn-owner/syn-repo"}"#.to_vec())
+                }
+                Some("repo") => Ok(REPO.as_bytes().to_vec()),
+                Some("api") if query.is_some_and(|q| q.contains("issues(first:")) => Ok(
+                    br#"{"data":{"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}"#
+                        .to_vec(),
+                ),
+                Some("api") if query.is_some_and(|q| q.contains("pullRequests(first:")) => {
+                    pull_requests.clone().map_err(|_| refuse())
+                }
+                _ => Err(refuse()),
+            }
+        })))
+    }
+
+    #[test]
+    fn a_finished_page_is_a_complete_inventory_at_any_length() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let small = Inventory::read(&gh(Ok(page(1))), deadline).unwrap();
+        assert_eq!(small.prs.len(), 1);
+        assert!(small.issues.is_empty());
+        let wide = Inventory::read(&gh(Ok(page(1001))), deadline).unwrap();
+        assert_eq!(wide.prs.len(), 1001);
+    }
+
+    #[test]
+    fn a_failed_pull_request_page_plans_nothing() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            Inventory::read(&gh(Err(())), deadline).err(),
+            Some("GitHub tick read failed")
         );
     }
 }

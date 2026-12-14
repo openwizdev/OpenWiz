@@ -22,11 +22,11 @@ pub const TESTED_VERSION: &str = "2.100.0";
 
 pub const LIST_LIMIT: usize = 1000;
 
-const LIMIT: &str = "1000";
-
-const ISSUE_FIELDS: &str = "blockedBy,body,id,labels,milestone,number,state,subIssues,title";
-
 pub const PR_FIELDS: &str = "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title";
+
+const ISSUE_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,states:[OPEN,CLOSED]){pageInfo{hasNextPage endCursor}nodes{number title body state id milestone{number title description dueOn}labels(first:100){pageInfo{hasNextPage}nodes{id name color description}}blockedBy(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}subIssues(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}}}}}";
+
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(first:100,after:$after,states:[OPEN,CLOSED,MERGED]){pageInfo{hasNextPage endCursor}nodes{number title state isDraft baseRefName headRefName headRefOid mergeCommit{oid} mergedAt closingIssuesReferences(first:100){pageInfo{hasNextPage}nodes{id number url repository{id name owner{id login}}}}}}}}";
 
 const CHECK_FIELDS: &str = "bucket,name";
 
@@ -44,32 +44,87 @@ pub const ALLOWLIST: Module = Module {
 fn allows(argv: &[&str]) -> bool {
     match argv {
         ["--version"] | ["repo", "view", "--json", "nameWithOwner"] => true,
-        [
-            "issue",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            LIMIT,
-            "--json",
-            ISSUE_FIELDS,
-        ] => true,
-        [
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            LIMIT,
-            "--json",
-            PR_FIELDS,
-        ] => true,
         ["pr", "checks", n, "--json", CHECK_FIELDS] => is_number(n),
         ["pr", "view", n, "--json", "comments", "--jq", COMMENTS_JQ] => is_number(n),
         ["api", path, "--jq", COMPARE_JQ] => is_compare_path(path),
-        ["api", "graphql", ..] => allows_batch(argv),
+        ["api", "graphql", ..] => allows_batch(argv) || allows_page(argv),
         _ => false,
     }
+}
+
+fn allows_page(argv: &[&str]) -> bool {
+    let (query, owner, name, after) = match argv {
+        ["api", "graphql", "-f", query, "-F", owner, "-F", name] => (query, owner, name, None),
+        [
+            "api",
+            "graphql",
+            "-f",
+            query,
+            "-F",
+            owner,
+            "-F",
+            name,
+            "-F",
+            after,
+        ] => (query, owner, name, Some(after)),
+        _ => return false,
+    };
+    let Some(query) = query.strip_prefix("query=") else {
+        return false;
+    };
+    if query != ISSUE_QUERY && query != PR_QUERY {
+        return false;
+    }
+    let Some(owner) = owner.strip_prefix("owner=") else {
+        return false;
+    };
+    let Some(name) = name.strip_prefix("name=") else {
+        return false;
+    };
+    if openwiz_core::fleet::starts::Repository::parse(&format!("{owner}/{name}")).is_err() {
+        return false;
+    }
+    let after = match after {
+        None => None,
+        Some(after) => {
+            let Some(cursor) = after.strip_prefix("after=") else {
+                return false;
+            };
+            if !is_after_cursor(cursor) {
+                return false;
+            }
+            Some(cursor)
+        }
+    };
+    page_argv(query, owner, name, after)
+        .iter()
+        .map(String::as_str)
+        .eq(argv.iter().copied())
+}
+
+fn page_argv(query: &str, owner: &str, name: &str, after: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={query}"),
+        "-F".to_owned(),
+        format!("owner={owner}"),
+        "-F".to_owned(),
+        format!("name={name}"),
+    ];
+    if let Some(after) = after {
+        argv.push("-F".to_owned());
+        argv.push(format!("after={after}"));
+    }
+    argv
+}
+
+fn is_after_cursor(cursor: &str) -> bool {
+    (1..=400).contains(&cursor.len())
+        && cursor.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'.')
+        })
 }
 
 fn allows_batch(argv: &[&str]) -> bool {
@@ -190,6 +245,54 @@ impl GitHubFleets {
         let out = self.call(read, argv, deadline)?;
         parse_with_strict_json(&out, read, read_answer)
     }
+
+    fn inventory<T>(
+        &self,
+        read: &str,
+        query: &str,
+        deadline: Instant,
+        parse: fn(&[u8]) -> Result<Vec<T>, Failed>,
+    ) -> Result<Listed<T>, Failed> {
+        let (owner, name) = self.json(
+            "gh repo view",
+            &["repo", "view", "--json", "nameWithOwner"],
+            deadline,
+            owner_name_of,
+        )?;
+        let bad_cursor = |what: &'static str| {
+            Bad {
+                gap: GapKind::Malformed,
+                at: ".pageInfo.endCursor".to_owned(),
+                what,
+            }
+            .failed(read)
+        };
+        let mut after = None;
+        let mut seen = Vec::new();
+        let mut rows = Vec::new();
+        loop {
+            let argv = page_argv(query, &owner, &name, after.as_deref());
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = self.call(read, &argv, deadline)?;
+            let (has_next, cursor, nodes) = parse_with_strict_json(&out, read, read_page)?;
+            let bytes = serde_json::to_vec(&nodes).expect("a JSON value serializes");
+            rows.extend(parse(&bytes)?);
+            if !has_next {
+                return Ok(listed(rows));
+            }
+            let Some(cursor) = cursor else {
+                return Err(bad_cursor("missing"));
+            };
+            if seen.iter().any(|seen| seen == &cursor) {
+                return Err(bad_cursor("repeated"));
+            }
+            if !is_after_cursor(&cursor) {
+                return Err(bad_cursor("not a cursor"));
+            }
+            seen.push(cursor.clone());
+            after = Some(cursor);
+        }
+    }
 }
 
 fn parse_with_strict_json<T>(
@@ -263,19 +366,7 @@ impl FleetsSource for GitHubFleets {
     }
 
     fn issues(&self, deadline: Instant) -> Result<Listed<IssueRow>, Failed> {
-        let argv = [
-            "issue",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            LIMIT,
-            "--json",
-            ISSUE_FIELDS,
-        ];
-        let out = self.call("gh issue list", &argv, deadline)?;
-        let rows = parse_issues(&out)?;
-        Ok(listed(rows))
+        self.inventory("gh issue list", ISSUE_QUERY, deadline, parse_issues)
     }
 
     fn pull_requests(&self, deadline: Instant) -> Result<Listed<PrRow>, Failed> {
@@ -286,12 +377,7 @@ impl FleetsSource for GitHubFleets {
     }
 
     fn stock_pull_requests(&self, deadline: Instant) -> Result<Listed<StockPr>, Failed> {
-        let argv = [
-            "pr", "list", "--state", "all", "--limit", LIMIT, "--json", PR_FIELDS,
-        ];
-        let out = self.call("gh pr list", &argv, deadline)?;
-        let rows = parse_stock_prs(&out)?;
-        Ok(listed(rows))
+        self.inventory("gh pr list", PR_QUERY, deadline, parse_stock_prs)
     }
 
     fn checks(&self, pr: Number, deadline: Instant) -> Result<Vec<Check>, Failed> {
@@ -429,7 +515,7 @@ fn failure(read: &str, e: &SourceError) -> Failed {
 
 fn listed<T>(rows: Vec<T>) -> Listed<T> {
     Listed {
-        cut_short: rows.len() >= LIST_LIMIT,
+        cut_short: false,
         rows,
     }
 }
@@ -582,6 +668,93 @@ fn repository_of(v: &Value) -> Got<Repository> {
         }
         _ => bad(GapKind::Malformed, ".nameWithOwner", "not <owner>/<name>"),
     }
+}
+
+fn owner_name_of(v: &Value) -> Got<(String, String)> {
+    let f = object(v, "", &["nameWithOwner"])?;
+    let full = string(f[0], ".nameWithOwner")?;
+    match full.split_once('/') {
+        Some((owner, name)) if openwiz_core::fleet::starts::Repository::parse(full).is_ok() => {
+            Ok((owner.to_owned(), name.to_owned()))
+        }
+        _ => bad(GapKind::Malformed, ".nameWithOwner", "not <owner>/<name>"),
+    }
+}
+
+fn read_page(v: &Value) -> Got<(bool, Option<String>, Value)> {
+    let data = object(v, "", &["data"])?;
+    let repo = object(data[0], ".data", &["repository"])?;
+    let Value::Object(fields) = repo[0] else {
+        return bad(GapKind::WrongType, ".data.repository", "not an object");
+    };
+    if fields.len() != 1 {
+        return bad(
+            GapKind::Malformed,
+            ".data.repository",
+            "a key it shouldn't have",
+        );
+    }
+    let (name, connection) = fields.iter().next().expect("one connection");
+    if name != "issues" && name != "pullRequests" {
+        return bad(
+            GapKind::Malformed,
+            ".data.repository",
+            "a key it shouldn't have",
+        );
+    }
+    let at = format!(".data.repository.{name}");
+    let page = object(connection, &at, &["nodes", "pageInfo"])?;
+    let (has_next, cursor) = page_info(page[1], &format!("{at}.pageInfo"))?;
+    let nodes = Value::Array(list(page[0], &format!("{at}.nodes"), reshape_node)?);
+    Ok((has_next, cursor, nodes))
+}
+
+fn page_info(v: &Value, at: &str) -> Got<(bool, Option<String>)> {
+    let f = object(v, at, &["endCursor", "hasNextPage"])?;
+    Ok((
+        boolean(f[1], &format!("{at}.hasNextPage"))?,
+        null_or(f[0], &format!("{at}.endCursor"), string)?.map(str::to_owned),
+    ))
+}
+
+fn reshape_node(v: &Value, at: &str) -> Got<Value> {
+    let Value::Object(entries) = v else {
+        return Ok(v.clone());
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in entries {
+        let shaped = match key.as_str() {
+            "labels" | "closingIssuesReferences" => flat_nodes(value, &format!("{at}.{key}"))?,
+            "blockedBy" | "subIssues" => bare_links(value, &format!("{at}.{key}"))?,
+            _ => value.clone(),
+        };
+        out.insert(key.clone(), shaped);
+    }
+    Ok(Value::Object(out))
+}
+
+fn flat_nodes(v: &Value, at: &str) -> Got<Value> {
+    let f = object(v, at, &["nodes", "pageInfo"])?;
+    nested_done(f[1], &format!("{at}.pageInfo"))?;
+    Ok(f[0].clone())
+}
+
+fn bare_links(v: &Value, at: &str) -> Got<Value> {
+    let f = object(v, at, &["nodes", "pageInfo", "totalCount"])?;
+    nested_done(f[1], &format!("{at}.pageInfo"))?;
+    let mut map = serde_json::Map::new();
+    map.insert("nodes".to_owned(), f[0].clone());
+    map.insert("totalCount".to_owned(), f[2].clone());
+    Ok(Value::Object(map))
+}
+
+fn nested_done(v: &Value, at: &str) -> Got<()> {
+    let f = object(v, at, &["hasNextPage"])?;
+    // shortcut: nested connections stop at 100, page them when one issue or pull request has more than 100
+    if boolean(f[0], &format!("{at}.hasNextPage"))? {
+        return bad(GapKind::Malformed, at, "a further page");
+    }
+    Ok(())
 }
 
 fn issue_row(v: &Value, at: &str) -> Got<IssueRow> {
@@ -1188,28 +1361,330 @@ mod tests {
             );
         }
     }
+    fn page_refs(argv: &[String]) -> Vec<&str> {
+        argv.iter().map(String::as_str).collect()
+    }
+
     #[test]
     fn al1_pr_title_read_is_exactly_the_approved_field_expansion() {
-        const FIELDS: &str = "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title";
-        let argv = [
-            "pr", "list", "--state", "all", "--limit", "1000", "--json", FIELDS,
-        ];
-        assert!(allows(&argv), "AL1 title-bearing list must be allowlisted");
-        for fields in [
-            "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state",
-            "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title,author",
-            "title",
-            "title,title",
+        let ok = |query: &str, owner: &str, name: &str, after: Option<&str>| {
+            allows(&page_refs(&page_argv(query, owner, name, after)))
+        };
+        assert!(
+            ok(PR_QUERY, "syn-owner", "syn-repo", None),
+            "AL1 title-bearing list must be allowlisted"
+        );
+        assert!(ok(ISSUE_QUERY, "syn-owner", "syn-repo", None));
+        assert!(ok(PR_QUERY, "A", "b.c_d-e", Some("Ab+/=_.-9")));
+        assert!(ok(
+            ISSUE_QUERY,
+            &"a".repeat(39),
+            &"b".repeat(100),
+            Some(&"c".repeat(400))
+        ));
+        let query = format!("query={ISSUE_QUERY}");
+        assert_eq!(
+            page_refs(&page_argv(ISSUE_QUERY, "o", "n", None)),
+            [
+                "api",
+                "graphql",
+                "-f",
+                query.as_str(),
+                "-F",
+                "owner=o",
+                "-F",
+                "name=n"
+            ]
+        );
+        assert_eq!(
+            page_refs(&page_argv(PR_QUERY, "o", "n", Some("abc")))
+                .last()
+                .copied(),
+            Some("after=abc")
+        );
+        assert!(!allows(&[
+            "pr", "list", "--state", "all", "--limit", "1000", "--json", PR_FIELDS,
+        ]));
+        assert!(!allows(&[
+            "issue",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "1000",
+            "--json",
+            "blockedBy,body,id,labels,milestone,number,state,subIssues,title",
+        ]));
+        for query in [
+            PR_QUERY.replacen(" title ", " ", 1),
+            PR_QUERY.replacen("first:100", "first:1000", 1),
+            ISSUE_QUERY.replacen("first:100", "first:1000", 1),
         ] {
-            assert!(!allows(&[
-                "pr", "list", "--state", "all", "--limit", "1000", "--json", fields
-            ]));
+            assert!(!ok(&query, "syn-owner", "syn-repo", None), "{query}");
         }
+        assert!(!ok(PR_QUERY, "-syn", "repo", None));
+        assert!(!ok(PR_QUERY, "syn_owner", "repo", None));
+        assert!(!ok(PR_QUERY, "syn", "..", None));
+        assert!(!ok(PR_QUERY, "syn", ".", None));
+        assert!(!ok(PR_QUERY, &"a".repeat(40), "b", None));
+        assert!(!ok(PR_QUERY, "a", &"b".repeat(101), None));
+        assert!(!ok(PR_QUERY, "syn-owner", "syn-repo", Some("")));
+        assert!(!ok(PR_QUERY, "syn-owner", "syn-repo", Some("has space")));
+        assert!(!ok(PR_QUERY, "syn-owner", "syn-repo", Some("bad?")));
+        assert!(!ok(
+            PR_QUERY,
+            "syn-owner",
+            "syn-repo",
+            Some(&"a".repeat(401))
+        ));
         for suffix in ["--web", "--method", "POST"] {
-            let mut wrong = argv.to_vec();
-            wrong.push(suffix);
-            assert!(!allows(&wrong));
+            let mut wrong = page_argv(PR_QUERY, "syn-owner", "syn-repo", None);
+            wrong.push(suffix.to_owned());
+            assert!(!allows(&page_refs(&wrong)), "{suffix}");
         }
+        let head = "ab".repeat(20);
+        assert!(allows(&page_refs(&batch_args(&[("main", head.as_str())]))));
+    }
+
+    fn repo_json(name: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"nameWithOwner": name})).unwrap()
+    }
+
+    fn issue_page(
+        number: u64,
+        has_next: bool,
+        cursor: Option<&str>,
+        label_next: bool,
+        links_next: bool,
+    ) -> Vec<u8> {
+        let cursor = match cursor {
+            Some(cursor) => Value::String(cursor.to_owned()),
+            None => Value::Null,
+        };
+        serde_json::to_vec(&serde_json::json!({
+            "data": {"repository": {"issues": {
+                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                "nodes": [{
+                    "blockedBy": {
+                        "nodes": [],
+                        "pageInfo": {"hasNextPage": links_next},
+                        "totalCount": 0
+                    },
+                    "body": "b",
+                    "id": format!("I_{number}"),
+                    "labels": {
+                        "nodes": [{"color": "c", "description": "d", "id": "L", "name": "p1"}],
+                        "pageInfo": {"hasNextPage": label_next}
+                    },
+                    "milestone": Value::Null,
+                    "number": number,
+                    "state": "OPEN",
+                    "subIssues": {
+                        "nodes": [],
+                        "pageInfo": {"hasNextPage": false},
+                        "totalCount": 0
+                    },
+                    "title": "T"
+                }]
+            }}}
+        }))
+        .unwrap()
+    }
+
+    fn pr_page(nested_next: bool) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": false, "endCursor": Value::Null},
+                "nodes": [{
+                    "baseRefName": "main",
+                    "closingIssuesReferences": {
+                        "nodes": [{
+                            "id": "I_1",
+                            "number": 1,
+                            "repository": {"id": "R", "name": "n", "owner": {"id": "O", "login": "l"}},
+                            "url": "u"
+                        }],
+                        "pageInfo": {"hasNextPage": nested_next}
+                    },
+                    "headRefName": "room/x",
+                    "headRefOid": "a".repeat(40),
+                    "isDraft": false,
+                    "mergeCommit": Value::Null,
+                    "mergedAt": Value::Null,
+                    "number": 5,
+                    "state": "OPEN",
+                    "title": "PR"
+                }]
+            }}}
+        }))
+        .unwrap()
+    }
+
+    fn script(
+        answers: Vec<Result<Vec<u8>, SourceError>>,
+    ) -> (
+        GitHubFleets,
+        std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    ) {
+        let answers = std::sync::Arc::new(answers);
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_run = std::sync::Arc::clone(&seen);
+        let fleets = GitHubFleets::with_executor(process::Executor::supplied(std::sync::Arc::new(
+            move |call, _| {
+                seen_run.lock().expect("argv").push(call.argv().to_vec());
+                let i = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match answers.get(i) {
+                    Some(Ok(bytes)) => Ok(bytes.clone()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err(SourceError::CommandFailed {
+                        exit_code: Some(1),
+                        detail: "no scripted answer".to_owned(),
+                    }),
+                }
+            },
+        )));
+        (fleets, seen)
+    }
+
+    #[test]
+    fn a_paged_inventory_is_complete_at_any_length_and_fails_closed() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (fleets, seen) = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, true, Some("Ab+/=_.-9"), false, false)),
+            Ok(issue_page(2, false, None, false, false)),
+        ]);
+        let got = fleets.issues(deadline).expect("two pages");
+        assert!(!got.cut_short);
+        assert_eq!(
+            got.rows
+                .iter()
+                .map(|row| row.number.get())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(got.rows[0].labels[0].as_str(), "p1");
+        let seen = seen.lock().expect("argv");
+        assert_eq!(
+            seen[0].iter().map(String::as_str).collect::<Vec<_>>(),
+            ["repo", "view", "--json", "nameWithOwner"]
+        );
+        assert!(seen[1].iter().all(|arg| !arg.starts_with("after=")));
+        assert_eq!(seen[2].last().map(String::as_str), Some("after=Ab+/=_.-9"));
+        drop(seen);
+        assert!(!listed((0..1001).collect::<Vec<u16>>()).cut_short);
+
+        let err = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, true, Some("c1"), false, false)),
+            Ok(issue_page(2, false, None, true, false)),
+        ])
+        .0
+        .issues(deadline)
+        .expect_err("nested labels");
+        assert_eq!(err.gap, GapKind::Malformed);
+        assert!(err.reason.as_str().contains("a further page"));
+
+        let err = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, false, None, false, true)),
+        ])
+        .0
+        .issues(deadline)
+        .expect_err("nested blockers");
+        assert!(err.reason.as_str().contains("a further page"));
+
+        let err = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, true, Some("same"), false, false)),
+            Ok(issue_page(2, true, Some("same"), false, false)),
+        ])
+        .0
+        .issues(deadline)
+        .expect_err("repeated cursor");
+        assert_eq!(err.gap, GapKind::Malformed);
+        assert!(err.reason.as_str().contains("repeated"));
+
+        let (fleets, seen) = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, true, Some(""), false, false)),
+        ]);
+        assert!(fleets.issues(deadline).is_err());
+        let seen = seen.lock().expect("argv");
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().flatten().all(|arg| !arg.starts_with("after=")));
+        drop(seen);
+
+        let err = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(issue_page(1, true, Some("c1"), false, false)),
+            Err(SourceError::CommandFailed {
+                exit_code: Some(2),
+                detail: "nope".to_owned(),
+            }),
+        ])
+        .0
+        .issues(deadline)
+        .expect_err("later page");
+        assert_eq!(err.gap, GapKind::CommandFailed);
+
+        assert_eq!(
+            script(vec![
+                Ok(repo_json("syn-owner/syn-repo")),
+                Ok(b"[]".to_vec())
+            ])
+            .0
+            .issues(deadline)
+            .map(|_| ())
+            .map_err(|err| err.gap),
+            Err(GapKind::WrongType)
+        );
+        let missing = serde_json::to_vec(&serde_json::json!({
+            "data": {"repository": {"issues": {"nodes": []}}}
+        }))
+        .unwrap();
+        assert_eq!(
+            script(vec![Ok(repo_json("syn-owner/syn-repo")), Ok(missing)])
+                .0
+                .issues(deadline)
+                .map(|_| ())
+                .map_err(|err| err.gap),
+            Err(GapKind::MissingField)
+        );
+        let draft = String::from_utf8(issue_page(1, false, None, false, false))
+            .unwrap()
+            .replacen("\"OPEN\"", "\"DRAFT\"", 1);
+        let err = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(draft.into_bytes()),
+        ])
+        .0
+        .issues(deadline)
+        .expect_err("bad state");
+        assert!(err.reason.as_str().contains("not OPEN or CLOSED"));
+
+        let (fleets, seen) = script(vec![Ok(repo_json("syn-owner/.."))]);
+        assert!(fleets.issues(deadline).is_err());
+        assert_eq!(seen.lock().expect("argv").len(), 1);
+
+        let got = script(vec![
+            Ok(repo_json("syn-owner/syn-repo")),
+            Ok(pr_page(false)),
+        ])
+        .0
+        .stock_pull_requests(deadline)
+        .expect("prs");
+        assert!(!got.cut_short);
+        assert!(matches!(got.rows[0].pr, PrRow::Open(_)));
+        assert_eq!(
+            script(vec![Ok(repo_json("syn-owner/syn-repo")), Ok(pr_page(true))])
+                .0
+                .stock_pull_requests(deadline)
+                .map(|_| ())
+                .map_err(|err| err.gap),
+            Err(GapKind::Malformed)
+        );
     }
     fn al1_pr_wire(extra: &str) -> String {
         pr(&format!(

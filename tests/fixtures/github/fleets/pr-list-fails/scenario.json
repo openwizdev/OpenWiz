@@ -8,14 +8,14 @@
   "responses": [
     {
       "argv": [
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title"
+        "api",
+        "graphql",
+        "-f",
+        "query=query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(first:100,after:$after,states:[OPEN,CLOSED,MERGED]){pageInfo{hasNextPage endCursor}nodes{number title state isDraft baseRefName headRefName headRefOid mergeCommit{oid} mergedAt closingIssuesReferences(first:100){pageInfo{hasNextPage}nodes{id number url repository{id name owner{id login}}}}}}}}",
+        "-F",
+        "owner=syn-owner",
+        "-F",
+        "name=syn-example-repo"
       ],
       "stderr": "Synthetic failure\n",
       "exit": 1

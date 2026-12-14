@@ -8,6 +8,7 @@ use openwiz_adapter_github::process::Executor;
 use openwiz_adapter_github::tick::TickReads;
 use openwiz_core::fleet::fleets::FleetsSource;
 use openwiz_core::fleet::model::Number;
+use openwiz_core::source::SourceError;
 
 fn median_ns(mut call: impl FnMut()) -> u128 {
     let mut iters = 1u32;
@@ -130,12 +131,104 @@ fn supplied(bytes: Vec<u8>) -> Executor {
     Executor::supplied(Arc::new(move |_, _| Ok((*bytes).clone())))
 }
 
+fn paged(connection: &str, rows: Vec<u8>) -> Executor {
+    let mut nodes: Vec<serde_json::Value> = serde_json::from_slice(&rows).expect("bench rows");
+    for node in &mut nodes {
+        let obj = node.as_object_mut().expect("bench row");
+        for key in ["labels", "closingIssuesReferences"] {
+            if let Some(old) = obj.remove(key) {
+                obj.insert(
+                    key.to_owned(),
+                    serde_json::json!({
+                        "pageInfo": {"hasNextPage": false},
+                        "nodes": old,
+                    }),
+                );
+            }
+        }
+        for key in ["blockedBy", "subIssues"] {
+            if let Some(link) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+                link.insert(
+                    "pageInfo".to_owned(),
+                    serde_json::json!({"hasNextPage": false}),
+                );
+            }
+        }
+    }
+    let body = serde_json::json!({
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+        "nodes": nodes,
+    });
+    let page = match connection {
+        "issues" => serde_json::json!({"data":{"repository":{"issues": body}}}),
+        _ => serde_json::json!({"data":{"repository":{"pullRequests": body}}}),
+    };
+    let page = Arc::new(serde_json::to_vec(&page).expect("bench page"));
+    Executor::supplied(Arc::new(move |call, _| {
+        let argv = call.argv();
+        if argv.len() == 4
+            && argv[0] == "repo"
+            && argv[1] == "view"
+            && argv[2] == "--json"
+            && argv[3] == "nameWithOwner"
+        {
+            Ok(br#"{"nameWithOwner":"syn-owner/syn-repo"}"#.to_vec())
+        } else {
+            Ok((*page).clone())
+        }
+    }))
+}
+
+fn tick_executor(flat: Vec<u8>) -> Executor {
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&flat).unwrap();
+    for row in &mut rows {
+        let refs = std::mem::take(&mut row["closingIssuesReferences"]);
+        row["closingIssuesReferences"] = serde_json::json!({
+            "pageInfo": {"hasNextPage": false},
+            "nodes": refs,
+        });
+    }
+    let page = Arc::new(
+        serde_json::to_vec(&serde_json::json!({
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": rows,
+            }}},
+        }))
+        .unwrap(),
+    );
+    let repo = Arc::new(
+        br#"{"defaultBranchRef":{"name":"main"},"nameWithOwner":"syn-owner/syn-repo","url":"https://github.invalid/syn-owner/syn-repo"}"#
+            .to_vec(),
+    );
+    Executor::supplied(Arc::new(move |call, _| {
+        match (
+            call.argv().first().map(String::as_str),
+            call.argv().get(1).map(String::as_str),
+        ) {
+            (Some("repo"), Some("view"))
+                if call
+                    .argv()
+                    .get(3)
+                    .is_some_and(|field| field == "nameWithOwner") =>
+            {
+                Ok(br#"{"nameWithOwner":"syn-owner/syn-repo"}"#.to_vec())
+            }
+            (Some("repo"), Some("view")) => Ok((*repo).clone()),
+            (Some("api"), Some("graphql")) => Ok((*page).clone()),
+            _ => Err(SourceError::Unavailable {
+                detail: "unexpected tick read".into(),
+            }),
+        }
+    }))
+}
+
 fn main() {
     let deadline = Instant::now() + Duration::from_secs(3600);
 
     let issues_bytes = issues_payload(1_000);
     let issues_len = issues_bytes.len();
-    let fleets_issues = GitHubFleets::with_executor(supplied(issues_bytes));
+    let fleets_issues = GitHubFleets::with_executor(paged("issues", issues_bytes));
     let ns = median_ns(|| {
         let got = fleets_issues.issues(deadline).unwrap();
         black_box(got);
@@ -144,7 +237,7 @@ fn main() {
 
     let prs_bytes = prs_payload(1_000);
     let prs_len = prs_bytes.len();
-    let fleets_prs = GitHubFleets::with_executor(supplied(prs_bytes.clone()));
+    let fleets_prs = GitHubFleets::with_executor(paged("pullRequests", prs_bytes.clone()));
     let ns = median_ns(|| {
         let got = fleets_prs.stock_pull_requests(deadline).unwrap();
         black_box(got);
@@ -161,7 +254,7 @@ fn main() {
     });
     report("fleets_checks_200", checks_len, ns);
 
-    let tick_prs = TickReads::with_executor(supplied(prs_bytes));
+    let tick_prs = TickReads::with_executor(tick_executor(prs_bytes));
     let ns = median_ns(|| {
         let got = tick_prs.pull_requests(deadline).unwrap();
         black_box(got);

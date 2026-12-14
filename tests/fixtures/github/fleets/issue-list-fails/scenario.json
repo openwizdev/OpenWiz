@@ -8,14 +8,14 @@
   "responses": [
     {
       "argv": [
-        "issue",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        "blockedBy,body,id,labels,milestone,number,state,subIssues,title"
+        "api",
+        "graphql",
+        "-f",
+        "query=query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,states:[OPEN,CLOSED]){pageInfo{hasNextPage endCursor}nodes{number title body state id milestone{number title description dueOn}labels(first:100){pageInfo{hasNextPage}nodes{id name color description}}blockedBy(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}subIssues(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}}}}}",
+        "-F",
+        "owner=syn-owner",
+        "-F",
+        "name=syn-example-repo"
       ],
       "stderr": "Synthetic failure\n",
       "exit": 1
