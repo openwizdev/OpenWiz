@@ -707,24 +707,24 @@ class SkillInstall(unittest.TestCase):
 
 
 class Push(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    def install_push(self):
         sprites = Sprites('run')
         sprites.setUp()
         try:
             code, out = sprites.driver('start', REQUEST)
-            assert code == 0, out
-            cls.installed = tempfile.mkdtemp()
-            shutil.copy(sprites.home(out, '.openwiz', 'bin', 'openwiz-push'), cls.installed)
+            self.assertEqual(code, 0, out)
+            shutil.copy(sprites.home(out, '.openwiz', 'bin', 'openwiz-push'), self.installed)
         finally:
             sprites.tearDown()
 
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.installed)
-
     def setUp(self):
         self.folder = tempfile.mkdtemp()
+        self.installed = tempfile.mkdtemp(dir=self.folder)
+        try:
+            self.install_push()
+        except Exception:
+            shutil.rmtree(self.folder)
+            raise
         self.helper = os.path.join(self.installed, 'openwiz-push')
         self.bare = os.path.join(self.folder, 'remote.git')
         self.log = os.path.join(self.folder, 'gateway.log')
@@ -753,6 +753,7 @@ class Push(unittest.TestCase):
     def tearDown(self):
         self.server.kill()
         self.server.wait()
+        shutil.rmtree(self.installed)
         shutil.rmtree(self.folder, ignore_errors=True)
 
     def git(self, *args, cwd=None):
