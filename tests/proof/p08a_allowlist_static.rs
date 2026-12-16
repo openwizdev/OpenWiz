@@ -2782,7 +2782,10 @@ fn market_search_exception_rejects_planted_widening() {
         (".stderr(std::process::Stdio::null())", ""),
         ("]).env_clear().stdin(", "]).stdin("),
         ("\"status\"]).env_clear();", "\"status\"]);"),
-        ("\"GH_CONFIG_DIR\"", "\"GH_CONFIG_DIR\",\"GH_TOKEN\""),
+        (
+            "\"XDG_CONFIG_HOME\",\"GH_CONFIG_DIR\"",
+            "\"XDG_CONFIG_HOME\",\"GH_CONFIG_DIR\",\"GH_TOKEN\"",
+        ),
     ] {
         let planted = l3_plant(&code, from, to);
         assert!(

@@ -52,14 +52,26 @@ openwiz market search --help | -h
 For each matched hit, `market search` reports read-only local fit:
 
 - `command` and `on_path`: checks whether the hit's command basename (explicit
-  `command`, else `package.driver`, else `id` for `tool`, `harness`, `driver`
-  or `mcp-server` listings; `null` / `not_applicable` for pure skills without a
-  command) exists as an executable file on `PATH` using metadata checks only.
+  `command`, else `package.driver`, else the authoritative program name from
+  OpenWiz's harness/driver catalogue such as `gemini-cli -> gemini`,
+  `boat-dev -> boat`, `cursor-cli -> agent`, else `id` for `tool`, `harness`,
+  `driver`, `mcp-server` or `cli` listings; `null` / `not_applicable` for pure
+  skills or cloud-only drivers without a local CLI) exists as an executable
+  file on `PATH` using metadata checks only.
 - `github_backed` and `github_signed_in`: for GitHub-backed hits (`github.com`
-  URL/proof/key host, `package.repository`, or `github` tag/plug), runs at most
-  one read-only `gh auth status` probe per search with closed stdin and
-  discarded stdout/stderr (no token output, no `GH_TOKEN`/`GITHUB_TOKEN`
-  forwarded). Non-GitHub hits report `github_signed_in: "not_applicable"`.
+  landing URL, `proof.receipt.url`, `proof.skill.url`, `proof.skill.source`,
+  `package.repository`, `key_host`, or `github` tag/plug), runs at most one
+  read-only `gh auth status` probe per search with closed stdin and discarded
+  stdout/stderr (no token output, no `GH_TOKEN`/`GITHUB_TOKEN` forwarded) only
+  when metadata checks confirm no plaintext `gh` `hosts.yml` credential file
+  exists on disk under `GH_CONFIG_DIR`, `XDG_CONFIG_HOME/gh`, or
+  `HOME/.config/gh`. When a `hosts.yml` file is present (or config home is
+  unset/relative/unreadable), `market search` skips `gh` rather than opening a
+  token-bearing file and reports `github_signed_in: "unknown"`. Non-GitHub hits
+  report `github_signed_in: "not_applicable"`.
+- Registry input accepts `plugs_into` as either the producer's string form
+  (normalized to a one-element array in `openwiz.market.v1`) or an array of
+  non-empty strings.
 - Neither probe asks for or opens a password, token or key file.
 
 ## Outcomes and exit codes

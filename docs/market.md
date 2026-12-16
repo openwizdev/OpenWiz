@@ -21,9 +21,12 @@ openwiz market search review --json
   matching `listed` listings.
 - **Listed is never installable:** a `listed` item always reports
   `installable: false` in JSON and `(not installable)` in text output.
-- **Local fit:** for each hit, checks whether its command is already on `PATH`
-  and, for GitHub-backed listings, checks `gh auth status` once as a read-only
-  probe with no token output.
+- **Local fit:** for each hit, checks whether its authoritative executable
+  (e.g. `gemini` for `gemini-cli`, `boat` for `boat-dev`) is on `PATH` via
+  metadata checks and, for GitHub-backed listings (including GitHub proof URLs),
+  checks `gh auth status` once as a read-only probe with no token output only
+  when no plaintext `gh` `hosts.yml` credential file is present on disk
+  (otherwise reporting `github_signed_in: "unknown"` rather than opening it).
 - **Timeouts are unknown:** if the 60-second read times out (or the index is
   unreadable or invalid), `market search` reports `state: "unknown"` with a
   reason and `hits: null` (exit `1`), never zero results.

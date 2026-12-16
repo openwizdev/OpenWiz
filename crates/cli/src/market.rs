@@ -21,8 +21,10 @@ pub const HELP: &str = "market search <need> [--json]
   Verified listings always rank before listed ones, and listed items are never
   shown as installable. Checks read-only local fit per hit: whether its command
   is on PATH and, for GitHub-backed listings, one read-only gh auth status
-  probe with no token output. A read timeout reports unknown, never zero
-  results. --json prints openwiz.market.v1.
+  probe with no token output when no plaintext gh hosts.yml file is present on
+  disk (otherwise github_signed_in reports unknown without opening credentials).
+  A read timeout reports unknown, never zero results. --json prints
+  openwiz.market.v1.
 ";
 pub const EXIT_CODES: &str = "  0  market search: index read and search report printed
   1  market search: index read timed out or failed (state unknown), or output failed
@@ -108,11 +110,15 @@ impl MarketListing {
         {
             return Some(driver);
         }
-        if self
-            .tags
-            .iter()
-            .any(|t| matches!(t.as_str(), "tool" | "harness" | "driver" | "mcp-server"))
-            && is_safe_command_name(&self.id)
+        if let Some(mapped) = known_program(&self.id) {
+            return mapped;
+        }
+        if self.tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "tool" | "harness" | "driver" | "mcp-server" | "cli"
+            )
+        }) && is_safe_command_name(&self.id)
         {
             return Some(self.id.as_str());
         }
@@ -245,12 +251,46 @@ impl LocalProbe for SystemProbe {
     }
 
     fn github_signed_in(&self) -> GithubAuth {
+        if gh_hosts_file_may_exist() {
+            return GithubAuth::Unknown;
+        }
         match probe_gh_auth_status() {
             Ok(status) if status.success() => GithubAuth::Yes,
             Ok(_) => GithubAuth::No,
             Err(_) => GithubAuth::Unknown,
         }
     }
+}
+
+fn gh_hosts_file_may_exist() -> bool {
+    let mut candidates = Vec::new();
+    for (name, suffix) in [
+        ("GH_CONFIG_DIR", &["hosts.yml"][..]),
+        ("XDG_CONFIG_HOME", &["gh", "hosts.yml"][..]),
+        ("HOME", &[".config", "gh", "hosts.yml"][..]),
+    ] {
+        if let Some(base) = std::env::var_os(name)
+            && !base.is_empty()
+        {
+            let mut path = std::path::PathBuf::from(base);
+            if !path.is_absolute() {
+                return true;
+            }
+            for part in suffix {
+                path.push(part);
+            }
+            candidates.push(path);
+        }
+    }
+    if candidates.is_empty() {
+        return true;
+    }
+    candidates.iter().any(|path| {
+        !matches!(
+            std::fs::symlink_metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 fn fetch_registry_curl() -> std::io::Result<std::process::Output> {
@@ -336,11 +376,11 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
     let Some(need) = need else {
         return usage("a search <need> is required");
     };
+    if need.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return usage("<need> must not contain control characters");
+    }
     let trimmed = need.trim();
-    if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || tokenize(trimmed).is_empty()
-    {
+    if trimmed.is_empty() || tokenize(trimmed).is_empty() {
         return usage("<need> must be non-blank text");
     }
     Ok(Parsed::Search(SearchArgs {
@@ -407,7 +447,7 @@ fn parse_listing(value: &Value) -> Result<MarketListing, &'static str> {
         _ => return Err("unsupported listing status"),
     };
     let tags = req_unique_str_array(obj, "tags")?;
-    let plugs_into = req_str_array(obj, "plugs_into")?;
+    let plugs_into = req_str_or_str_array(obj, "plugs_into")?;
 
     let command = match obj.get("command") {
         None | Some(Value::Null) => None,
@@ -430,11 +470,7 @@ fn parse_listing(value: &Value) -> Result<MarketListing, &'static str> {
         Some(Value::Object(map)) => Some(map),
         Some(_) => return Err("invalid listing proof"),
     };
-    let proof_skill_source = proof_obj
-        .and_then(|p| p.get("skill"))
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("source"))
-        .and_then(Value::as_str);
+    let proof_is_github = proof_obj.is_some_and(proof_has_github_url);
 
     let package_obj = match obj.get("package") {
         None | Some(Value::Null) => None,
@@ -452,7 +488,7 @@ fn parse_listing(value: &Value) -> Result<MarketListing, &'static str> {
 
     let github_backed = is_github_url(url)
         || package_repository.is_some()
-        || proof_skill_source.is_some_and(is_github_url)
+        || proof_is_github
         || key_host
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
@@ -808,4 +844,60 @@ fn is_safe_command_name(name: &str) -> bool {
 
 fn is_github_url(url: &str) -> bool {
     url == "https://github.com" || url.starts_with("https://github.com/")
+}
+
+fn known_program(id: &str) -> Option<Option<&'static str>> {
+    match id {
+        "antigravity-cli" => Some(Some("agy")),
+        "boat-dev" => Some(Some("boat")),
+        "claude-code" => Some(Some("claude")),
+        "cline-cli" => Some(Some("cline")),
+        "cloudroom" => Some(Some("room-cli")),
+        "copilot-cli" => Some(Some("copilot")),
+        "cursor-cli" => Some(Some("agent")),
+        "factory" => Some(Some("droid")),
+        "fly-sprites" => Some(Some("sprites")),
+        "gemini-cli" => Some(Some("gemini")),
+        "junie-cli" => Some(Some("junie")),
+        "kilo-code" => Some(Some("kilo")),
+        "kimi-code" => Some(Some("kimi")),
+        "kiro" => Some(Some("kiro-cli")),
+        "mistral-vibe" => Some(Some("vibe")),
+        "openclaw" => Some(Some("acpx")),
+        "qwen-code" => Some(Some("qwen")),
+        "warp-oz" => Some(Some("oz")),
+        "local" | "cursor-cloud-agents" | "openhands-cloud" => Some(None),
+        _ => None,
+    }
+}
+
+fn req_str_or_str_array(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, &'static str> {
+    match obj.get(key) {
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err("empty required string field");
+            }
+            Ok(vec![s.clone()])
+        }
+        Some(Value::Array(_)) => req_str_array(obj, key),
+        _ => Err("missing required string or string array"),
+    }
+}
+
+fn proof_has_github_url(proof: &serde_json::Map<String, Value>) -> bool {
+    let check_entry = |entry: &Value| match entry {
+        Value::String(s) => is_github_url(s),
+        Value::Object(map) => ["url", "source"]
+            .iter()
+            .filter_map(|k| map.get(*k).and_then(Value::as_str))
+            .any(is_github_url),
+        _ => false,
+    };
+    ["receipt", "skill"]
+        .iter()
+        .filter_map(|k| proof.get(*k))
+        .any(check_entry)
 }

@@ -380,7 +380,12 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
             &mut out,
             &mut err,
         );
-        assert_eq!(code, 0, "query {query} failed: {}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            code,
+            0,
+            "query {query} failed: {}",
+            String::from_utf8_lossy(&out)
+        );
         let doc: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(schema::validate(&market_schema, &doc), Vec::<String>::new());
         let hit = &doc["hits"][0];
@@ -388,7 +393,11 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
         assert_eq!(hit["local_fit"]["command"], json!(expected_cmd));
         assert_eq!(
             hit["local_fit"]["on_path"],
-            if expected_cmd.is_some() { "yes" } else { "not_applicable" }
+            if expected_cmd.is_some() {
+                "yes"
+            } else {
+                "not_applicable"
+            }
         );
         assert_eq!(hit["local_fit"]["github_backed"], expected_gh);
         assert_eq!(
@@ -462,7 +471,8 @@ fn market_search_real_system_probe_never_opens_planted_token_files() {
     }
 
     let exe = std::env::current_exe().unwrap();
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    let path_env =
+        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
     let watch_script = r#"
 import ctypes, json, os, struct, subprocess, sys
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -492,8 +502,12 @@ while off + 16 <= len(buf):
 print(json.dumps({"rc": r.returncode, "opened": opened, "stdout": r.stdout, "stderr": r.stderr}))
 "#;
 
-    let cases: [(&str, Vec<(&str, String)>, &str); 4] = [
-        ("home-hosts", vec![("HOME", home.display().to_string())], "unknown"),
+    let cases = [
+        (
+            "home-hosts",
+            vec![("HOME", home.display().to_string())],
+            "unknown",
+        ),
         (
             "gh-config-dir",
             vec![
@@ -517,7 +531,10 @@ print(json.dumps({"rc": r.returncode, "opened": opened, "stdout": r.stdout, "std
         ),
     ];
 
-    let watch_list: Vec<String> = planted_all.iter().map(|p| p.display().to_string()).collect();
+    let watch_list: Vec<String> = planted_all
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     for (label, extra_env, expected_gh_auth) in cases {
         let out_file = sandbox.0.join(format!("r2-{label}.json"));
         let mut env_map = serde_json::Map::new();
