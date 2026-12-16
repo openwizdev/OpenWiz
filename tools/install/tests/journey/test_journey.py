@@ -1096,6 +1096,64 @@ class ParallelRunner(unittest.TestCase):
                 self.assertEqual(run_journey_parallel(['A.test_a', 'B.test_b'], runner=bad, jobs=2, stream=out), 1)
                 self.assertIn(needle, out.getvalue())
 
+    def test_prioritize_journey_plan_front_loads_slow_tests(self):
+        # Catches: cold-consumer and Connect E2E tests dispatched in loader order.
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'prioritize_journey_plan'))
+        heaviest = [
+            'InstallJourney.test_from_the_line_to_a_first_fleet_on_a_cold_consumer',
+            'InstallJourney.test_both_identities_continue_through_the_installed_tools',
+            'InstallJourney.test_a_resumed_connect_repeats_no_effect',
+        ]
+        sample = ['OwnSettings.test_a', heaviest[2], 'InstallJourney.test_z', heaviest[0], heaviest[1]]
+        ordered = mod.prioritize_journey_plan(sample)
+        self.assertEqual(ordered[:3], heaviest)
+        self.assertEqual(ordered[3:], ['OwnSettings.test_a', 'InstallJourney.test_z'])
+
+    def test_templates_clone_published_and_installed_default_and_custom_state_root(self):
+        # Catches: template cloning breaking 0o700 modes, current symlink rewrite,
+        # custom --state-root layout, status verification, or standalone fallback.
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'build_journey_templates'))
+        inst = InstallJourney()
+        with mod.build_journey_templates() as tpl_env:
+            self.assertIn('JOURNEY_PUBLISHED_TEMPLATE', tpl_env)
+            self.assertIn('JOURNEY_INSTALLED_TEMPLATE', tpl_env)
+            with mock.patch.dict(os.environ, tpl_env, clear=False), \
+                    mock.patch.object(mod, 'release', side_effect=AssertionError('must use published template')), \
+                    mock.patch.object(InstallJourney, 'install', side_effect=AssertionError('must use installed template')):
+                c_pub = Consumer(self)
+                pub = inst.clone_published(c_pub)
+                self.assertIn(NAME + '.manifest.json', pub['files'])
+                self.assertIn(pub['archive'], pub['files'])
+                self.assertEqual((c_pub.dir / 'published').stat().st_mode & 0o777, 0o700)
+
+                c_def = Consumer(self)
+                res_def = inst.clone_installed(c_def)
+                self.assertEqual(Path(os.readlink(c_def.root / 'current')), Path(res_def['build']))
+                self.assertEqual(c_def.root.stat().st_mode & 0o777, 0o700)
+                out_def = io.StringIO()
+                self.assertEqual(entry().main(['status', '--root', str(c_def.root)], stdout=out_def), 0, out_def.getvalue())
+
+                c_custom = Consumer(self)
+                custom_state = c_custom.home / 'custom/state'
+                custom_state.parent.mkdir(mode=0o700)
+                res_custom = inst.clone_installed(c_custom, state_root=custom_state)
+                self.assertEqual(Path(res_custom['state_root']), custom_state)
+                self.assertEqual(Path(os.readlink(c_custom.root / 'current')), Path(res_custom['build']))
+                self.assertEqual(Path(res_custom['build']).parent, custom_state / 'service/builds')
+                self.assertEqual(custom_state.stat().st_mode & 0o777, 0o700)
+                out_custom = io.StringIO()
+                self.assertEqual(entry().main(['status', '--root', str(c_custom.root), '--state-root', str(custom_state)],
+                                              stdout=out_custom), 0, out_custom.getvalue())
+        # Fallback when template env vars are absent invokes real release().
+        c_fb = Consumer(self)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('JOURNEY_PUBLISHED_TEMPLATE', None)
+            os.environ.pop('JOURNEY_INSTALLED_TEMPLATE', None)
+            pub_fb = inst.clone_published(c_fb)
+            self.assertIn(NAME + '.manifest.json', pub_fb['files'])
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 1 and os.environ.get('JOURNEY_SERIAL') != '1':

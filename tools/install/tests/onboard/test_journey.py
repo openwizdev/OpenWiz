@@ -1417,6 +1417,138 @@ class ParallelRunner(unittest.TestCase):
                     Journey(self)
                 self.assertGreater(len(calls), 0)
 
+    def test_fake_gh_issue_view_fast_path_matches_fleet_gh_without_subprocesses(self):
+        # Catches: fake_gh.py spawning jq/FLEET_GH for revision.sh issue views,
+        # diverging in stdout/log/repo scoping, or failing to fall back on faults.
+        j = Journey(self)
+        j.plan(next(t['plan'] for t in JOURNEY['turns'] if 'plan' in t))
+        j.world['issues'].append({
+            'number': 900, 'title': 'Foreign spec', 'state': 'OPEN', 'repo': 'synthetic-owner/other',
+            'parent': None, 'labels': [], 'body': 'Foreign body.\n', 'comments': [],
+        })
+        j.world['issues'].append({
+            'number': 999, 'title': 'Foreign child', 'state': 'OPEN', 'repo': 'synthetic-owner/other',
+            'parent': 900, 'parentRepo': 'synthetic-owner/other', 'labels': [], 'blockedBy': [],
+            'body': 'Foreign child.\n', 'comments': [],
+        })
+        j.save_world()
+        fake_gh = module('onboard_fake_gh_fast_path', FAKE_GH)
+        fleet_gh = module('onboard_fleet_gh_ref', fake_gh.FLEET_GH)
+        jq_meta = '"#\\(.number)\\t\\([.blockedBy.nodes[].number] | sort | map("#" + tostring) | join(" ") | if . == "" then "none" else . end)\\t\\(.title)"'
+        cases = (
+            ('subIssues', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues.totalCount, (.subIssues.nodes[].number)'], {}),
+            ('spec-body', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {}),
+            ('ticket-meta-none', ['issue', 'view', '901', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
+            ('ticket-meta-multi', ['issue', 'view', '905', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
+            ('ticket-body', ['issue', 'view', '905', '--json', 'body', '--jq', '.body'], {}),
+            ('foreign-repo', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues.totalCount, (.subIssues.nodes[].number)'], {'GH_REPO': 'synthetic-owner/other'}),
+        )
+        for label, argv, extra in cases:
+            with self.subTest(case=label):
+                ref_log = j.dir / ('ref-%s.log' % label)
+                fast_log = j.dir / ('fast-%s.log' % label)
+                ref_env = dict(j.env(), FAKE_GH_LOG=str(ref_log), **extra)
+                fast_env = dict(j.env(), FAKE_GH_LOG=str(fast_log), **extra)
+                ref_proc = subprocess.run([sys.executable, '-I', str(fake_gh.FLEET_GH), *argv],
+                                          env=ref_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(ref_proc.returncode, 0, ref_proc.stderr)
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, fast_env, clear=False), \
+                        mock.patch('os.execv', side_effect=AssertionError('must not execv')), \
+                        mock.patch('subprocess.run', side_effect=AssertionError('must not spawn jq/subprocess')), \
+                        mock.patch('sys.stdout', buf):
+                    rc = fake_gh.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue(), ref_proc.stdout)
+                self.assertEqual(fast_log.read_text(), ref_log.read_text())
+        for label, argv, extra in (
+            ('missing', ['issue', 'view', '9999', '--json', 'body', '--jq', '.body'], {}),
+            ('other-jq', ['issue', 'view', '900', '--json', 'body', '--jq', '.body | length'], {}),
+            ('fail-env', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {'FAKE_GH_FAIL': 'issue_view'}),
+            ('rev-world', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {'FAKE_GH_REVISION_WORLD': str(j.world_path)}),
+        ):
+            with self.subTest(fallback=label):
+                fb_log = j.dir / ('fb-%s.log' % label)
+                fb_env = dict(j.env(), FAKE_GH_LOG=str(fb_log), **extra)
+                seen = []
+                def stub_run(a, _seen=seen):
+                    _seen.append(list(a))
+                    return 0 if label in ('other-jq', 'rev-world') else 1
+                with mock.patch.dict(os.environ, fb_env, clear=False), \
+                        mock.patch.object(fake_gh, '_load', return_value=type('M', (), {'run': staticmethod(stub_run)})()):
+                    rc = fake_gh.main(argv)
+                self.assertEqual(seen, [argv])
+                self.assertFalse(fb_log.exists(), 'fallback must not double-log')
+                self.assertEqual(rc, 0 if label in ('other-jq', 'rev-world') else 1)
+
+    def test_stage_snapshot_export_restore_and_standalone_fallback(self):
+        # Catches: broken stage snapshot export/restore, previewed overwritten by
+        # later turns, replay(until=None) ignoring write_setup override, or bad ordering.
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'STAGE_PRODUCER'))
+        self.assertTrue(hasattr(mod, 'STAGE_CONSUMERS'))
+        sample_plan = [
+            'DemoToInit.test_a',
+            *mod.STAGE_CONSUMERS,
+            'Launch.test_the_yes_binds_the_preview_the_user_saw',
+            'Launch.test_every_builder_profile_the_fleet_can_use_is_the_users_choice',
+            mod.STAGE_PRODUCER,
+            'RecordedJourney.test_x',
+        ]
+        ordered = prioritize_journey_plan(sample_plan)
+        self.assertEqual(ordered[0], mod.STAGE_PRODUCER)
+        for consumer in mod.STAGE_CONSUMERS:
+            self.assertGreater(ordered.index(consumer), ordered.index(mod.STAGE_PRODUCER))
+        self.assertLess(ordered.index('Launch.test_every_builder_profile_the_fleet_can_use_is_the_users_choice'),
+                        ordered.index('DemoToInit.test_a'))
+        with tempfile.TemporaryDirectory(prefix='onboard-stage-test-') as stage_raw:
+            stage_dir = Path(stage_raw)
+            with build_journey_templates() as tpl_env:
+                with mock.patch.dict(os.environ, {**tpl_env, 'ONBOARD_EXPORT_STAGES': str(stage_dir)}, clear=False), \
+                        mock.patch.object(Journey, 'write_setup', side_effect=AssertionError('replay(until=None) must reuse prelaunch template')):
+                    producer = Journey(self)
+                    results = producer.replay()
+                self.assertEqual(results[-1][1].returncode, 0)
+                for stage in ('previewed', 'authorized', 'started'):
+                    self.assertTrue((stage_dir / stage / 'meta.json').is_file(), stage)
+                self.assertEqual(
+                    json.loads((stage_dir / 'previewed/onboard.json').read_text())['launch']['state'],
+                    'previewed',
+                    'final launch/watch turns must not overwrite previewed stage',
+                )
+                self.assertEqual(
+                    json.loads((stage_dir / 'authorized/onboard.json').read_text())['launch']['state'],
+                    'authorized',
+                )
+                self.assertEqual(
+                    json.loads((stage_dir / 'started/onboard.json').read_text())['launch']['state'],
+                    'started',
+                )
+                # Guard: custom write_setup on instance must bypass ONBOARD_LAUNCH_TEMPLATE.
+                custom = Journey(self)
+                called = []
+                orig_write_setup = Journey.write_setup
+                custom.write_setup = lambda val: (called.append(True), orig_write_setup(custom, val))
+                with mock.patch.dict(os.environ, tpl_env, clear=False):
+                    custom.replay(until='launch')
+                self.assertEqual(called, [True])
+                # Restore each stage into a fresh Journey and verify isolation & standalone fallback.
+                with mock.patch.dict(os.environ, {'ONBOARD_STAGE_DIR': str(stage_dir)}, clear=False):
+                    restored = Journey(self)
+                    self.assertTrue(restored._restore_stage('started'))
+                    self.assertEqual(stat.S_IMODE(restored.state.stat().st_mode), 0o600)
+                    self.assertEqual(
+                        json.loads(restored.state.read_text())['setup']['setup_state'],
+                        str(restored.setup_dir),
+                    )
+                    again = restored.tool(YES)
+                    self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                    self.assertIn('already started', again.stdout)
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop('ONBOARD_STAGE_DIR', None)
+                    plain = Journey(self)
+                    self.assertFalse(plain._restore_stage('started'))
+
 
 if __name__ == '__main__':
     if len(sys.argv) == 1 and os.environ.get('JOURNEY_SERIAL') != '1':
