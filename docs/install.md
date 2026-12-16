@@ -54,7 +54,9 @@ The agent runs each command itself and reads its JSON. `<root>` is the install f
 
    `install` prints `"activated": true`, the version, and the `build` and `state_root` folders, written below as `<build>` and `<state>`. `download --version "$tag"` reads `https://github.com/openwizdev/OpenWiz/releases/download/$tag/` (`v0.1.3`); if it refuses with "could not be completed safely", check the [releases page](https://github.com/openwizdev/OpenWiz/releases). The same three files are under `https://github.com/openwizdev/OpenWiz/releases/download/v0.1.3/`: `openwiz-<target>.sha256`, `openwiz-<target>.manifest.json` and `openwiz-0.1.3-<target>.tar.gz`. Put them in a new private folder (mode 700, files 600), verify `openwiz-<target>.manifest.json` names `"version": "0.1.3"` before activation, and run `install install --assets` on it; it checks every hash the same way.
 
-   Then it proves the build: `<root>/current/openwiz --build-identity` prints the version (`0.1.3`) and the source commit. The `openwiz` program lives at `<root>/current/openwiz`, not on your `PATH` by default. To run `openwiz` by name, preview and create an opt-in `~/.local/bin/openwiz` symlink (never replacing an existing file):
+   Then it proves the build: `<root>/current/openwiz --build-identity` prints the version (`0.1.3`) and the source commit. On builds with default linking, `install install` links `~/.local/bin/openwiz` to `<root>/current/openwiz` unless you pass `--no-link`. It leaves existing files alone. If the link succeeds and `~/.local/bin` is off your `PATH`, the result includes a `path_command` you can run to add it.
+
+   On 0.1.3 the link is opt-in. To preview and create it, run these commands in order.
 
    ```sh no-run: needs an installed build
    python3 -I "$openwiz"/tools/install/install link --root <root>
@@ -99,6 +101,8 @@ The agent runs each command itself and reads its JSON. `<root>` is the install f
    ```sh no-run: needs an installed build and its pinned skills download
    python3 -I "$openwiz"/tools/install/install skills --root <root>
    ```
+
+   **Core skills.** Builds with WizSkills 0.7.0 install the nine skills in `skills/install/core.json` by default. Start with `/wiz`. The other eight are `install`, `setup`, `grill`, `to-spec`, `to-tickets`, `launch-fleet`, `build-ticket` and `review-ticket`. Add `--skill <name>` to the command above for each extra shipped skill, or use `--all` to install every shipped skill. The result lists missing core skills in `not_shipped`. Older builds without the core list copy every shipped skill.
 
    By default, your agent reads its installed copy of `install/SKILL.md` by path and carries on at step 5 in the same session. It also gives you the continuation message for your host (`continue the OpenWiz install with host local and release v0.1.3` for this computer, `with host boat and release v0.1.3` for boat.dev, or `with host cloud and release v0.1.3` for CloudRoom) if this chat ends early, or as a fallback when your agent cannot read files outside the project and must restart into a new session.
 
@@ -151,7 +155,7 @@ python3 -I "$openwiz"/tools/install/install status --root <root>
 
 Then activate the verified build with `python3 -I "$openwiz"/tools/install/install install --assets <that folder> --target <target> --root <root>` (from the early clone for an early install). `install install` verifies and activates the new build, keeps the previous build on disk, and leaves your settings, channel and logins as they are.
 
-**Re-run `install skills` after updating** (step 4). Until you do, your agents keep the previous release's skills, without the newer skills and privacy guards of WizSkills 0.5.1 that this release pins in `wizskills.lock`.
+**Re-run `install skills` after updating** (step 4). Until you do, your agents keep the previous release's skills. When updating to a build that pins WizSkills 0.7.0 in `wizskills.lock`, rerun that command to get the core skills, including `/wiz`.
 
 ## Remove it
 
