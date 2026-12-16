@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import ast
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -548,6 +550,75 @@ class Driver(unittest.TestCase):
         with open(os.path.join(ROOT, 'kernel', 'driver-kit', 'schema.json'), 'rb') as a, \
                 open(os.path.join(HERE, 'schema.json'), 'rb') as b:
             self.assertEqual(a.read(), b.read())
+
+
+FAST_POLL_FILES = (
+    'adapters/openhands/fixtures/fake_openhands.py',
+    'adapters/ona/fixtures/fake_ona.py',
+    'adapters/capy/fixtures/fake_capy.py',
+    'adapters/tembo/fixtures/fake_tembo.py',
+    'tools/memo/test_memo.py',
+    'extensions/chrome/bridge/test_bridge.py',
+)
+
+
+def _fast_poll_interval(call):
+    for kw in call.keywords:
+        if kw.arg == 'kwargs' and isinstance(kw.value, ast.Dict):
+            for key, val in zip(kw.value.keys, kw.value.values):
+                if (isinstance(key, ast.Constant) and key.value == 'poll_interval'
+                        and isinstance(val, ast.Constant) and not isinstance(val.value, bool)
+                        and isinstance(val.value, (int, float))):
+                    return float(val.value)
+    return None
+
+
+def _is_threaded_serve_forever(call):
+    func = call.func
+    is_thread = ((isinstance(func, ast.Name) and func.id == 'Thread')
+                 or (isinstance(func, ast.Attribute) and func.attr == 'Thread'))
+    if not is_thread:
+        return False
+    target = None
+    for kw in call.keywords:
+        if kw.arg == 'target':
+            target = kw.value
+            break
+    if target is None and len(call.args) >= 2:
+        target = call.args[1]
+    return isinstance(target, ast.Attribute) and target.attr == 'serve_forever'
+
+
+class FastPollFixtureTests(unittest.TestCase):
+    def test_http_test_fixtures_pass_fast_poll_interval(self):
+        bare = []
+        checked = 0
+        for rel in FAST_POLL_FILES:
+            path = os.path.join(ROOT, rel)
+            with open(path, encoding='utf-8') as f:
+                tree = ast.parse(f.read(), filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and _is_threaded_serve_forever(node):
+                    checked += 1
+                    interval = _fast_poll_interval(node)
+                    if interval is None or not (0 < interval <= 0.02):
+                        bare.append('%s:%d' % (rel, node.lineno))
+        self.assertEqual(checked, 7)
+        self.assertEqual(bare, [], 'bare serve_forever sites without fast poll_interval: %r' % (bare,))
+        seen = []
+        real_serve = http.server.ThreadingHTTPServer.serve_forever
+
+        def record_serve(server, poll_interval=0.5):
+            seen.append(poll_interval)
+            return real_serve(server, poll_interval=poll_interval)
+
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        with patch.object(http.server.ThreadingHTTPServer, 'serve_forever', record_serve):
+            host = fake.FakeOpenHands(KEY, tracker(folder))
+            host.close()
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], 0.02)
 
 
 if __name__ == '__main__':
