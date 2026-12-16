@@ -51,7 +51,12 @@ impl Installed {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(self.root.join("openwiz"))
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra: &[(&str, &Path)]) -> Output {
+        let mut command = Command::new(self.root.join("openwiz"));
+        command
             .args(args)
             .env_clear()
             .env(
@@ -61,9 +66,11 @@ impl Installed {
             .env("HOME", self.root.join("home"))
             .env("OPENWIZ_STATE_DIR", self.root.join("state"))
             .env("FAKE_GH_WORLD", self.root.join("world.json"))
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        command.output().unwrap()
     }
 
     fn writes(&self) -> usize {
@@ -197,7 +204,7 @@ fn fake_gh_with_auth_status(installed: &Installed, status_code: i32, leak: &str)
     let api_gh = installed.root.join("bin/fake_gh_api.py");
     fs::rename(installed.root.join("bin/gh"), &api_gh).unwrap();
     let script = format!(
-        "#!/usr/bin/python3 -I\nimport os, sys\nif sys.argv[1:] == ['auth', 'status']:\n    sys.stdout.write({leak:?} + '\\n')\n    sys.stderr.write({leak:?} + '\\n')\n    sys.exit({status_code})\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
+        "#!/usr/bin/python3 -I\nimport os, sys\nif sys.argv[1:2] == ['auth']:\n    if sys.argv[1:] != ['auth', 'status', '--hostname', 'github.com']:\n        sys.exit(99)\n    sys.stdout.write({leak:?} + '\\n')\n    sys.stderr.write({leak:?} + '\\n')\n    sys.exit({status_code})\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
         api = api_gh.display().to_string(),
     );
     write_exec(&installed.root.join("bin/gh"), &script);
@@ -269,11 +276,12 @@ fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() 
     let out = missing_gh_and_codex.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        text.lines()
-            .any(|l| l == "  gh: not signed in (run: gh auth login)"),
-        "{text}"
-    );
+    let gh_line = text
+        .lines()
+        .find(|l| l.starts_with("  gh: "))
+        .unwrap_or_else(|| panic!("missing gh login line:\n{text}"));
+    assert_eq!(gh_line, "  gh: unknown", "{catches}\n{text}");
+    assert!(!gh_line.contains("signed in"));
     assert!(
         text.lines()
             .any(|l| l == "  Codex: not signed in (run: codex login)"),
@@ -397,4 +405,168 @@ fn init_login_check_never_opens_planted_home_token_files() {
     );
     assert!(text.lines().any(|l| l == "  Codex: signed in"), "{text}");
     assert!(!text.contains(leak));
+}
+
+fn find_real_gh() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join("gh");
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(&candidate)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
+#[test]
+fn init_gh_probe_scopes_to_github_com_and_ignores_unrelated_hosts() {
+    let catches = "catches: openwiz init probing unrelated GitHub Enterprise hosts in hosts.yml or dropping --hostname github.com";
+
+    let multi = Installed::new("logins-multi-host", true);
+    let multi_gh_cfg = multi.root.join("gh-config");
+    fs::create_dir_all(&multi_gh_cfg).unwrap();
+    fs::write(
+        multi_gh_cfg.join("hosts.yml"),
+        "github.com:\n  user: synthetic-owner\n  oauth_token: syn-github-placeholder\nenterprise.example.invalid:\n  user: synthetic-ent\n  oauth_token: syn-enterprise-placeholder\n",
+    )
+    .unwrap();
+    let api_gh = multi.root.join("bin/fake_gh_api.py");
+    fs::rename(multi.root.join("bin/gh"), &api_gh).unwrap();
+    let args_log = multi.root.join("gh.args");
+    let ent_probed = multi.root.join("ent.probed");
+    let multi_script = format!(
+        "#!/usr/bin/python3 -I\nimport json, os, sys\nif sys.argv[1:2] == ['auth']:\n    open({args_log:?}, 'w').write(json.dumps(sys.argv[1:]))\n    if sys.argv[1:] == ['auth', 'status']:\n        open({ent_probed:?}, 'w').write('enterprise.example.invalid')\n        sys.exit(1)\n    if sys.argv[1:] == ['auth', 'status', '--hostname', 'github.com']:\n        sys.exit(0)\n    sys.exit(99)\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
+        args_log = args_log.display().to_string(),
+        ent_probed = ent_probed.display().to_string(),
+        api = api_gh.display().to_string(),
+    );
+    write_exec(&multi.root.join("bin/gh"), &multi_script);
+
+    let out = multi.run_with_env(
+        &["init", "--repository", "synthetic-owner/synthetic-app"],
+        &[("GH_CONFIG_DIR", &multi_gh_cfg)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded: Vec<String> = serde_json::from_slice(&fs::read(&args_log).unwrap()).unwrap();
+    assert_eq!(
+        recorded,
+        vec!["auth", "status", "--hostname", "github.com"],
+        "{catches}: unexpected gh auth argv"
+    );
+    assert!(
+        !ent_probed.exists(),
+        "{catches}: unrelated Enterprise host was probed"
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.lines().any(|l| l == "  gh: signed in"),
+        "{catches}\n{text}"
+    );
+}
+
+#[test]
+fn init_gh_probe_avoids_unrelated_loopback_host_and_never_falsely_reports_not_signed_in() {
+    let catches = "catches: openwiz init connecting to an unrelated configured Enterprise host or reporting gh: not signed in when init already read github.com";
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let hits_bg = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let loopback = Installed::new("logins-loopback-enterprise", true);
+    let loopback_cfg = loopback.root.join("gh-config");
+    fs::create_dir_all(&loopback_cfg).unwrap();
+    let secret = "syn-enterprise-placeholder-token";
+    fs::write(
+        loopback_cfg.join("hosts.yml"),
+        format!(
+            "127.0.0.1:{port}:\n  user: synthetic-ent\n  oauth_token: {secret}\n  git_protocol: https\n"
+        ),
+    )
+    .unwrap();
+    let api_gh = loopback.root.join("bin/fake_gh_api.py");
+    fs::rename(loopback.root.join("bin/gh"), &api_gh).unwrap();
+    let wrapper = match find_real_gh() {
+        Some(real_gh) => format!(
+            "#!/usr/bin/python3 -I\nimport os, sys\nif sys.argv[1:2] == ['auth']:\n    os.execv({real:?}, [{real:?}, *sys.argv[1:]])\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
+            real = real_gh.display().to_string(),
+            api = api_gh.display().to_string(),
+        ),
+        None => format!(
+            "#!/usr/bin/python3 -I\nimport os, socket, sys\nif sys.argv[1:2] == ['auth']:\n    if '--hostname' not in sys.argv[1:]:\n        try:\n            s = socket.create_connection(('127.0.0.1', {port}), timeout=1)\n            s.close()\n        except OSError:\n            pass\n    sys.exit(1)\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
+            port = port,
+            api = api_gh.display().to_string(),
+        ),
+    };
+    write_exec(&loopback.root.join("bin/gh"), &wrapper);
+
+    let out = loopback.run_with_env(
+        &["init", "--repository", "synthetic-owner/synthetic-app"],
+        &[("GH_CONFIG_DIR", &loopback_cfg)],
+    );
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "{catches}: gh auth probe connected to unrelated configured Enterprise host"
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(text.lines().any(|l| l == "Outcome: proposed"), "{text}");
+    let gh_line = text
+        .lines()
+        .find(|l| l.starts_with("  gh: "))
+        .unwrap_or_else(|| panic!("missing gh login line:\n{text}"));
+    assert_eq!(gh_line, "  gh: unknown", "{catches}\n{text}");
+    assert!(!gh_line.contains("signed in"));
+    assert!(!text.contains(secret) && !stderr.contains(secret));
 }
