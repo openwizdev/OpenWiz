@@ -25,8 +25,13 @@
       "source": "usage-history",
       "window": {"days": 14, "from": "2026-12-01T12:00:00Z", "to": "2026-12-15T12:00:00Z"},
       "lanes": [
-        {"lane": "local:claude:demo", "window": "5h", "readings": 6, "latest_used_percent": 12, "max_used_percent": 71, "last_checked_at": "2026-12-15T11:00:00Z"},
-        {"lane": "local:codex:demo", "window": "weekly", "readings": 3, "latest_used_percent": 0, "max_used_percent": 40.5, "last_checked_at": "2026-12-14T08:00:00Z"}
+        {"lane": "local:claude:demo", "readings": 6, "windows": [
+          {"label": "5h", "readings": 6, "latest_used_percent": 12, "max_used_percent": 71, "last_checked_at": "2026-12-15T11:00:00Z"},
+          {"label": "weekly", "readings": 4, "latest_used_percent": 30, "max_used_percent": 30, "last_checked_at": "2026-12-15T11:00:00Z"}
+        ]},
+        {"lane": "local:codex:demo", "readings": 3, "windows": [
+          {"label": "weekly", "readings": 3, "latest_used_percent": 0, "max_used_percent": 40.5, "last_checked_at": "2026-12-14T08:00:00Z"}
+        ]}
       ]
     },
     "waste_avoided": {
@@ -49,7 +54,7 @@
       "tickets": [
         {"repository": "example-org/example-repo", "ticket": 11, "state": "metered", "credits": 1000, "reason": null},
         {"repository": "example-org/example-repo", "ticket": 12, "state": "metered", "credits": 234.5, "reason": null},
-        {"repository": "example-org/example-repo", "ticket": 13, "state": "unmetered", "credits": null, "reason": "no cost record"}
+        {"repository": "example-org/example-repo", "ticket": 13, "state": "unmetered", "credits": null, "reason": "no-cost-record"}
       ]
     }
   },

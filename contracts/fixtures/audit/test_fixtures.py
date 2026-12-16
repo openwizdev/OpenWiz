@@ -31,8 +31,15 @@ def bad_constant(name):
     raise ValueError("non-finite number " + name)
 
 
+def finite(text):
+    number = float(text)
+    if not math.isfinite(number):
+        bad_constant(text)
+    return number
+
+
 def loads(text):
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=bad_constant)
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=bad_constant, parse_float=finite)
 
 
 def load(path):
@@ -237,7 +244,7 @@ INVALID_BY_CATCH = {
         ("context no rows", put([], *SEC, "context_trimmed", "applied"), "context_trimmed: matches 0 of oneOf"),
         ("usage no lanes", put([], *SEC, "usage", "lanes"), "usage: matches 0 of oneOf"),
         ("waste no receipts", put(0, *SEC, "waste_avoided", "receipts"), "waste_avoided: matches 0 of oneOf"),
-        ("usage reading after window", put("2026-12-15T12:00:01Z", *SEC, "usage", "lanes", 0, "last_checked_at"),
+        ("usage reading after window", put("2026-12-15T12:00:01Z", *SEC, "usage", "lanes", 0, "windows", 0, "last_checked_at"),
          "usage: a reading outside the window"),
         ("context applied after measured", put("2026-12-15T12:00:01Z", *SEC, "context_trimmed", "applied", 0, "applied_at"),
          "context_trimmed: applied after measured_at"),
@@ -263,10 +270,18 @@ INVALID_BY_CATCH = {
         ("usage count", put(10, *SEC, "usage", "value"), "usage: value is not the number of readings"),
         ("usage 7 days", put("2026-12-08T12:00:00Z", *SEC, "usage", "window", "from"), "not the 14 days"),
         ("usage days 7", put(7, *SEC, "usage", "window", "days"), "usage: matches 0 of oneOf"),
-        ("usage latest above max", put(90, *SEC, "usage", "lanes", 0, "latest_used_percent"), "latest reading"),
-        ("usage over 100", put(101, *SEC, "usage", "lanes", 0, "max_used_percent"), "usage: matches 0 of oneOf"),
-        ("usage duplicate lane", lambda d: d["sections"]["usage"]["lanes"][1].update(lane="local:claude:demo", window="5h"),
-         "usage: a lane window is listed twice"),
+        ("usage latest above max", put(90, *SEC, "usage", "lanes", 0, "windows", 0, "latest_used_percent"), "latest reading"),
+        ("usage over 100", put(101, *SEC, "usage", "lanes", 0, "windows", 0, "max_used_percent"), "usage: matches 0 of oneOf"),
+        ("usage window above lane", put(7, *SEC, "usage", "lanes", 0, "windows", 0, "readings"),
+         "usage: a window counts more readings than its lane"),
+        ("usage lane above windows", put(11, *SEC, "usage", "lanes", 0, "readings"),
+         "usage: a lane counts a reading with no window"),
+        ("usage duplicate window", put("5h", *SEC, "usage", "lanes", 0, "windows", 1, "label"),
+         "usage: a window label is listed twice in a lane"),
+        ("usage duplicate lane", put("local:claude:demo", *SEC, "usage", "lanes", 1, "lane"),
+         "usage: a lane is listed twice"),
+        ("one reading counted per window", lambda d: d["sections"]["usage"].update(value=2, lanes=[ONE_READING_TWO_WINDOWS]),
+         "usage: value is not the number of readings"),
         ("waste sum", put(5, *SEC, "waste_avoided", "value"), "waste_avoided: value is not the sum"),
         ("waste negative", put(-1, *SEC, "waste_avoided", "counts", "left_running"), "waste_avoided: matches 0"),
         ("spend sum", put(1000, *SEC, "spend", "value"), "spend: value is not the sum of metered credits"),
@@ -275,14 +290,26 @@ INVALID_BY_CATCH = {
         ("spend duplicate ticket", put(11, *SEC, "spend", "tickets", 1, "ticket"), "spend: a ticket is listed twice"),
     ],
     "comparison wording carried into the report through any text field.": [
-        ("comparison in reason", put("cheaper vs a single agent", *SEC, "spend", "tickets", 2, "reason"),
+        ("comparison in window label", put("vs single agent", *SEC, "usage", "lanes", 0, "windows", 0, "label"),
          "comparison wording"),
     ],
+    "a private value (email, account id, free text) accepted in a report field.": [
+        ("email as unmetered reason", put("ask a@example.com", *SEC, "spend", "tickets", 2, "reason"), "spend: matches 0"),
+        ("free text unmetered reason", put("no cost record", *SEC, "spend", "tickets", 2, "reason"), "spend: matches 0"),
+        ("account id in lane", put("local:claude:acct_syn12", *SEC, "usage", "lanes", 0, "lane"), "usage: matches 0"),
+        ("email in window label", put("a@example.com", *SEC, "usage", "lanes", 0, "windows", 0, "label"), "usage: matches 0"),
+        ("token in window label", put("sk-" + "A" * 20, *SEC, "usage", "lanes", 0, "windows", 0, "label"), "usage: matches 0"),
+    ],
 }
+ONE_READING_TWO_WINDOWS = {"lane": "local:claude:demo", "readings": 1, "windows": [
+    {"label": "5h", "readings": 1, "latest_used_percent": 9, "max_used_percent": 9, "last_checked_at": "2026-12-15T11:00:00Z"},
+    {"label": "weekly", "readings": 1, "latest_used_percent": 30, "max_used_percent": 30, "last_checked_at": "2026-12-15T11:00:00Z"}]}
 VALID_EDGES = [
-    ("percent at 100", put(100, *SEC, "usage", "lanes", 0, "max_used_percent")),
-    ("reading at window start", put("2026-12-01T12:00:00Z", *SEC, "usage", "lanes", 0, "last_checked_at")),
-    ("reading at window end", put("2026-12-15T12:00:00Z", *SEC, "usage", "lanes", 0, "last_checked_at")),
+    ("one reading with two windows counts once", lambda d: d["sections"]["usage"].update(value=1, lanes=[ONE_READING_TWO_WINDOWS])),
+    ("window days as 14.0", put(14.0, *SEC, "usage", "window", "days")),
+    ("percent at 100", put(100, *SEC, "usage", "lanes", 0, "windows", 0, "max_used_percent")),
+    ("reading at window start", put("2026-12-01T12:00:00Z", *SEC, "usage", "lanes", 0, "windows", 0, "last_checked_at")),
+    ("reading at window end", put("2026-12-15T12:00:00Z", *SEC, "usage", "lanes", 0, "windows", 0, "last_checked_at")),
     ("applied at measured_at", put("2026-12-15T12:00:00Z", *SEC, "context_trimmed", "applied", 0, "applied_at")),
     ("measured zero events", lambda d: d["sections"]["waste_avoided"].update(
         value=0, counts=dict.fromkeys(d["sections"]["waste_avoided"]["counts"], 0))),
@@ -299,7 +326,7 @@ CATCHES = {
     "test_boundary_values_pass": "an edge value the contract allows (100 percent, a measured 0, a window edge) refused.",
     "test_fixtures_cover_every_section_both_ways": 'a "complete" fixture with an unknown section, or an "all unknown" one with a number.',
     "test_invalid_documents_fail": "a forbidden document accepted; each case's own catch is its INVALID_BY_CATCH key.",
-    "test_parser_refusals": 'a repeated key silently replaced, or NaN read as a number.',
+    "test_parser_refusals": 'a repeated key silently replaced, or NaN or an overflowing 1e400 read as a number.',
     "test_contract_pin_matches_schema": 'the prose pin and the schema naming different units, methods, sources, reasons or footer.',
     "test_contract_has_no_comparison_claim": 'comparison wording against another product or a single agent in the contract prose.',
     "test_planted_comparison_is_caught": 'a scan that passes clean text but misses a real comparison claim.',
@@ -360,6 +387,8 @@ class AuditFixtures(unittest.TestCase):
             loads(json.dumps(self.complete).replace('"value": 9,', '"value": NaN,'))
         with self.assertRaisesRegex(ValueError, "non-finite number Infinity"):
             loads(json.dumps(self.complete).replace('"value": 9,', '"value": Infinity,'))
+        with self.assertRaisesRegex(ValueError, "non-finite number 1e400"):
+            loads(json.dumps(self.complete).replace('"value": 1234.5,', '"value": 1e400,'))
 
     def test_contract_pin_matches_schema(self):
         p, defs = self.pin, self.schema.get("$defs", {})

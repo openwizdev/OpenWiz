@@ -1,0 +1,24 @@
+# Red run for review R1 and R2 (two blocking findings at 809ecee)
+
+## Probe against the 809ecee schema and rules (synthetic report)
+
+$ python3 -I probe.py old_test_fixtures.py old_schema.json old_complete.json
+one reading, two windows, value 1 -> ['usage: value is not the number of readings']
+one reading, two windows, value 2 -> []
+email reason accepted: True
+account id lane accepted: True
+
+R1: one usage history reading with two windows is refused at value 1 and accepted at value 2.
+R2: an email as an unmetered reason and an account id in a lane are accepted.
+
+## The new proof against the 809ecee schema
+
+$ python3 -I contracts/fixtures/audit/test_fixtures.py
+(failures for the review's cases, of 45; the rest fail because the 809ecee schema refuses the new usage shape)
+FAIL: test_boundary_values_pass (__main__.AuditFixtures.test_boundary_values_pass) (name='one reading with two windows counts once')
+FAIL: test_boundary_values_pass (__main__.AuditFixtures.test_boundary_values_pass) (name='window days as 14.0')
+FAIL: test_invalid_documents_fail (__main__.AuditFixtures.test_invalid_documents_fail) (name='one reading counted per window', catches='totals that disagree with the rows they are made of.')
+FAIL: test_invalid_documents_fail (__main__.AuditFixtures.test_invalid_documents_fail) (name='email as unmetered reason', catches='a private value (email, account id, free text) accepted in a report field.')
+FAIL: test_invalid_documents_fail (__main__.AuditFixtures.test_invalid_documents_fail) (name='free text unmetered reason', catches='a private value (email, account id, free text) accepted in a report field.')
+Ran 10 tests in 0.101s
+FAILED (failures=45)
