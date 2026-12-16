@@ -1016,7 +1016,7 @@ class ParallelRunner(unittest.TestCase):
                 '        rc_one = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf_one)\n'
                 '        pids_one = [int((out / name).read_text()) for name in ("a", "b")]\n'
                 '        assert rc_one == 0 and all(pid == parent for pid in pids_one), (rc_one, parent, pids_one, buf_one.getvalue())\n'
-                '    if mod._worker_count(2) >= 2:\n'
+                '    if mod._worker_count(2, workers=2) >= 2:\n'
                 '        buf = io.StringIO()\n'
                 '        rc = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf)\n'
                 '        pids = [int((out / name).read_text()) for name in ("a", "b")]\n'
@@ -1081,7 +1081,7 @@ def _worker_count(task_count, workers=None, *, env=None, cgroup_path=Path('/sys/
         except ValueError:
             parsed = 0
         if parsed > 0:
-            return max(1, min(parsed, 8, task_count))
+            return max(1, min(parsed, detected, 8, task_count))
     return max(1, min(detected, 8, task_count))
 
 
