@@ -560,6 +560,57 @@ class LinuxArm(Bundles):
             installer.install_project_loops(link_project, ROOT / 'loops')
 
 
+class RunnerAndBundle(Bundles):
+    def test_worker_count_respects_cgroup_cpu_cap_and_covers_all_test_classes(self):
+        worker_count = globals().get('_worker_count')
+        groups = globals().get('_PARALLEL_GROUPS')
+        self.assertIsNotNone(worker_count, '_worker_count must be defined')
+        self.assertIsNotNone(groups, '_PARALLEL_GROUPS must be defined')
+        cases = (
+            ('100000 100000\n', 4, 5, 1),
+            ('50000 100000\n', 4, 5, 1),
+            ('200000 100000\n', 8, 5, 2),
+            ('max 100000\n', 16, 12, 8),
+            ('max 100000\n', 4, 3, 3),
+            ('200000 0\n', 4, 5, 4),
+            ('', 4, 5, 4),
+            ('bad\n', 4, 5, 4),
+        )
+        for idx, (text, cpus, tasks, expected) in enumerate(cases):
+            with self.subTest(cgroup=text.strip() or 'empty', cpus=cpus, tasks=tasks):
+                cg = self.base / f'cpu-{idx}.max'
+                cg.write_text(text, encoding='utf-8')
+                self.assertEqual(worker_count(tasks, cgroup_path=cg, cpu_count=cpus), expected)
+        self.assertEqual(worker_count(5, cgroup_path=self.base / 'missing', cpu_count=4), 4)
+        self.assertEqual(worker_count(5, cgroup_path=self.base / 'missing', cpu_count=1), 1)
+
+        mod = sys.modules[__name__]
+        expected_groups = sorted(
+            name for name, obj in vars(mod).items()
+            if isinstance(obj, type) and issubclass(obj, unittest.TestCase)
+            and any(attr.startswith('test_') for attr in dir(obj))
+        )
+        self.assertEqual(sorted(groups), expected_groups)
+
+    def test_bundle_produces_valid_deflate_tar_gz_at_fast_compresslevel(self):
+        payload = b'A' * 65536 + b'B' * 65536
+        manifest_path, archive_path, files = self.bundle(override={'openwiz': payload})
+        raw = archive_path.read_bytes()
+        self.assertEqual(raw[:3], b'\x1f\x8b\x08')
+        self.assertEqual(raw[8], 4)
+        self.assertLess(len(raw), len(payload))
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        self.assertEqual(manifest['archive_sha256'], sha(raw))
+        self.assertEqual(manifest['archive_bytes'], len(raw))
+        self.run_install((manifest_path, archive_path, files))
+        self.assertEqual((self.root / 'current/openwiz').read_bytes(), payload)
+        before = self.installed()
+        corrupt = self.bundle(source='2' * 40, override={'openwiz': payload})
+        corrupt[1].write_bytes(corrupt[1].read_bytes()[:-1] + bytes([corrupt[1].read_bytes()[-1] ^ 1]))
+        self.run_install(corrupt, ok=False)
+        self.assertEqual(self.installed(), before)
+
+
 def run_parallel():
     groups = ('Install', 'HarnessSkills', 'InstalledCommand', 'LinuxArm')
     env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')

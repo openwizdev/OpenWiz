@@ -898,5 +898,108 @@ def pin_gate_bundled_repo(base, pin_doc, schema_bytes, driver_bytes, *, existing
     return work, {'release_version': '0.2.0', 'source': {'commit': sha_commit}}, remote
 
 
+class ParallelRunner(unittest.TestCase):
+    def test_parallel_runner_executes_caps_cgroup_and_fails_closed(self):
+        runner = globals().get('run_parallel')
+        worker_count = globals().get('_worker_count')
+        ordered_ids = globals().get('_ordered_ids')
+        should_parallel = globals().get('_should_run_parallel')
+        self.assertIsNotNone(runner, 'run_parallel must be defined')
+        self.assertIsNotNone(worker_count, '_worker_count must be defined')
+        self.assertIsNotNone(ordered_ids, '_ordered_ids must be defined')
+        self.assertIsNotNone(should_parallel, '_should_run_parallel must be defined')
+
+        with tempfile.TemporaryDirectory(prefix='openwiz-cgroup-') as temporary:
+            tmp = Path(temporary)
+            cases = (
+                ('200000 100000\n', 8, 19, 2),
+                ('50000 100000\n', 4, 19, 1),
+                ('100000 100000\n', 4, 19, 1),
+                ('max 100000\n', 16, 19, 8),
+                ('max 100000\n', 4, 2, 2),
+                ('200000 0\n', 4, 19, 4),
+                ('', 4, 19, 4),
+                ('not-a-quota\n', 4, 19, 4),
+            )
+            for idx, (text, cpus, tasks, expected) in enumerate(cases):
+                with self.subTest(cgroup=text.strip() or 'empty', cpus=cpus, tasks=tasks):
+                    cg = tmp / f'cpu-{idx}.max'
+                    cg.write_text(text, encoding='utf-8')
+                    self.assertEqual(worker_count(tasks, env={}, cgroup_path=cg, cpu_count=cpus), expected)
+            self.assertEqual(worker_count(19, env={}, cgroup_path=tmp / 'missing', cpu_count=4), 4)
+            cg2 = tmp / 'cpu-override.max'
+            cg2.write_text('200000 100000\n', encoding='utf-8')
+            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': '3'}, cgroup_path=cg2, cpu_count=8), 3)
+            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': '0'}, cgroup_path=cg2, cpu_count=8), 2)
+            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': 'bad'}, cgroup_path=cg2, cpu_count=8), 2)
+            self.assertEqual(worker_count(2, env={'OPENWIZ_TEST_WORKERS': '6'}, cgroup_path=cg2, cpu_count=8), 2)
+
+        self.assertTrue(should_parallel(['test_package.py'], {}))
+        self.assertFalse(should_parallel(['test_package.py'], {'OPENWIZ_SERIAL_TESTS': '1'}))
+        self.assertFalse(should_parallel(['test_package.py', 'Package'], {}))
+
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Package)
+        ordered = ordered_ids(suite)
+        slow = (
+            'test_installed_boat_driver_finds_the_wizskills_pin',
+            'test_installed_build_carries_the_wizskills_root_files_its_skills_read',
+            'test_a_malformed_release_json_stops_the_build_and_is_named',
+            'test_native_product_collector_checks_the_executable_architecture',
+            'test_runtime_carries_exactly_the_selected_drivers_and_kit_where_the_caller_finds_them',
+        )
+        self.assertEqual([tid.rsplit('.', 1)[-1] for tid in ordered[:len(slow)]], list(slow))
+        self.assertEqual(len(ordered), 19)
+
+        class Passing(unittest.TestCase):
+            def test_one(self): self.assertEqual(1 + 1, 2)
+            def test_two(self): self.assertTrue(True)
+
+        class Broken(unittest.TestCase):
+            def test_subtest_fail(self):
+                with self.subTest('planted'): self.fail('planted subtest failure')
+            def test_boom(self): raise RuntimeError('planted boom')
+
+        import io
+        empty_buf = io.StringIO()
+        self.assertEqual(runner(unittest.TestSuite(), workers=2, stream=empty_buf), 0)
+        self.assertIn('Ran 0 tests in', empty_buf.getvalue())
+
+        for workers in (2, 1):
+            buf = io.StringIO()
+            self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Passing), workers=workers, stream=buf), 0)
+            self.assertIn('Ran 2 tests in', buf.getvalue())
+            self.assertTrue(buf.getvalue().rstrip().endswith('OK'))
+        bad = io.StringIO()
+        self.assertEqual(runner(unittest.defaultTestLoader.loadTestsFromTestCase(Broken), workers=2, stream=bad), 1)
+        self.assertIn('planted subtest failure', bad.getvalue())
+        self.assertIn('planted boom', bad.getvalue())
+        self.assertIn('FAILED (', bad.getvalue())
+        if sys.platform == 'linux':
+            probe = (
+                'import importlib.util, io, os, pathlib, sys, tempfile, unittest\n'
+                'spec = importlib.util.spec_from_file_location("mod", sys.argv[1])\n'
+                'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+                'parent = os.getpid()\n'
+                'with tempfile.TemporaryDirectory() as td:\n'
+                '    out = pathlib.Path(td)\n'
+                '    class Forked(unittest.TestCase):\n'
+                '        def test_a(self): (out / "a").write_text(str(os.getpid()))\n'
+                '        def test_b(self): (out / "b").write_text(str(os.getpid()))\n'
+                '    buf = io.StringIO()\n'
+                '    rc = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf)\n'
+                '    pids = [int((out / name).read_text()) for name in ("a", "b")]\n'
+                '    assert rc == 0 and all(pid != parent for pid in pids), (rc, parent, pids, buf.getvalue())\n'
+                'class Crash(unittest.TestCase):\n'
+                '    def test_a(self): os._exit(2)\n'
+                '    def test_b(self): self.assertTrue(True)\n'
+                'buf2 = io.StringIO()\n'
+                'rc2 = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Crash), workers=2, stream=buf2)\n'
+                'assert rc2 == 1 and "FAILED (" in buf2.getvalue(), (rc2, buf2.getvalue())\n'
+            )
+            p = subprocess.run([sys.executable, '-I', '-c', probe, os.path.abspath(__file__)],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
