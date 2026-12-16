@@ -65,13 +65,40 @@ def _run_hostkey_inproc(argv, payload, env, text=True):
         raw = payload
     else:
         raw = payload.encode('utf-8')
+    run_env = {} if env is None else dict(env)
     old_native = hk.NATIVE_TLS
     old_keys = list(hk._key)
-    hk.NATIVE_TLS = ()
     hk._key[:] = []
     try:
         try:
-            out, code = hk.run(io.BytesIO(raw), dict(env)), 0
+            if not _isolated_mode():
+                raise hk.Refused(
+                    "the helper runs only in Python's isolated mode",
+                    'run it as python3 -I kernel/driver-kit/hostkey.py',
+                )
+            if hk.OVERRIDE not in run_env:
+                if any(m in sys.modules for m in hk.NATIVE_TLS):
+                    raise hk.Refused(
+                        'native TLS loaded before the helper cleared its environment',
+                        'report it to OpenWiz',
+                    )
+                raise hk.Refused(
+                    'OPENWIZ_HOSTKEY_TEST_ORIGIN is not set, so the in-process helper will not run',
+                    'set OPENWIZ_HOSTKEY_TEST_ORIGIN to the loopback fake host',
+                )
+            if not isinstance(run_env[hk.OVERRIDE], str):
+                raise hk.Refused(
+                    'OPENWIZ_HOSTKEY_TEST_ORIGIN is not http://127.0.0.1:<port>, so the helper will not run',
+                    "unset it: it is only for the kit's tests, which point it at a loopback fake host",
+                )
+            override = hk.test_origin(run_env)
+            if not override:
+                raise hk.Refused(
+                    'OPENWIZ_HOSTKEY_TEST_ORIGIN is not http://127.0.0.1:<port>, so the helper will not run',
+                    "unset it: it is only for the kit's tests, which point it at a loopback fake host",
+                )
+            hk.NATIVE_TLS = ()
+            out, code = hk.run(io.BytesIO(raw), run_env), 0
         except hk.Refused as e:
             out, code = {'error': e.args[0], 'next': e.args[1]}, 1
         except BaseException as e:
