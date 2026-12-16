@@ -5,7 +5,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'kernel', 'driver-kit'))
-from adapter_tests import module
+from adapter_tests import call_driver, module
 sys.path.pop(0)
 ROOT, DRIVER = os.path.join(HERE, '..', '..'), os.path.join(HERE, 'driver')
 KIT = os.path.join(ROOT, 'kernel', 'driver-kit', 'kit.py')
@@ -17,11 +17,18 @@ NO_EFFORT = "this host can't set effort: remove the effort for this harness in y
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 
 fake = module(os.path.join(HERE, 'fixtures', 'fake_capy.py'), 'fake_capy')
+driver_mod = module(DRIVER, 'capy_driver_inproc')
+CAPY_ATTRS = (
+    ('POLL', lambda e: float(e.get('OPENWIZ_CAPY_POLL') or 3)),
+    ('WAKE_SETTLE', lambda e: max(0.0, float(e.get('OPENWIZ_CAPY_WAKE_SETTLE') or 120))),
+    ('STATE', lambda e: e.get('OPENWIZ_CAPY_STATE') or os.path.expanduser('~/.local/state/openwiz/capy')),
+)
 
 class Driver(unittest.TestCase):
     def setUp(self):
         self.folder, self.mark = tempfile.mkdtemp(), secrets.token_hex(8)
         self.addCleanup(shutil.rmtree, self.folder, True)
+        self._used_subprocess = False
         self.tracker = fake.tracker(self.folder)
         self.env = dict(os.environ, KIT_TEST=self.mark, OPENWIZ_CAPY_POLL='0.01', OPENWIZ_CAPY_STATE=os.path.join(self.folder, 'state'))
         self.use()
@@ -32,6 +39,8 @@ class Driver(unittest.TestCase):
         self.env['OPENWIZ_HOSTKEY_TEST_ORIGIN'] = self.host.origin
 
     def tearDown(self):
+        if not self._used_subprocess:
+            return
         for pid in filter(str.isdigit, os.listdir('/proc')):
             try:
                 with open('/proc/%s/environ' % pid, 'rb') as f:
@@ -41,16 +50,17 @@ class Driver(unittest.TestCase):
                 pass
 
     def driver(self, cmd, request=None):
-        p = subprocess.run([DRIVER, cmd], input='' if request is None else json.dumps(request), env=self.env,
-                           capture_output=True, text=True, timeout=120)
-        self.assertEqual(p.stderr, '')
-        self.assertIn(p.returncode, (0, 1))
-        out = json.loads(p.stdout)
-        if p.returncode:
+        if not sys.flags.isolated:
+            self._used_subprocess = True
+        code, stdout, stderr = call_driver(driver_mod, DRIVER, cmd, request, self.env, CAPY_ATTRS)
+        self.assertEqual(stderr, '')
+        self.assertIn(code, (0, 1))
+        out = json.loads(stdout)
+        if code:
             self.assertEqual(set(out), {'error', 'next'}, out)
             for line in out.values():
                 self.assertTrue(isinstance(line, str) and 1 <= len(line) <= 300 and '\n' not in line, out)
-        return p.returncode, out
+        return code, out
 
     def refused(self, cmd, request, shows=None):
         code, out = self.driver(cmd, request)
@@ -72,6 +82,7 @@ class Driver(unittest.TestCase):
         return [p for m, p in self.host.calls() if m == 'POST']
 
     def test_kit_passes_for_both_supported_and_refused_effort(self):
+        self._used_subprocess = True
         for word, proof in (('medium', 'medium reached'), ('ultra', 'refused ultra with the refusal text')):
             with self.subTest(effort=word):
                 p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site', '--ticket', '7',
@@ -274,6 +285,7 @@ class Driver(unittest.TestCase):
         run = self.started()
         self.host.hold = ('GET', '/api/v1/threads/' + run)
         def begin(cmd):
+            self._used_subprocess = True
             p = subprocess.Popen([DRIVER, cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env, text=True)
             p.stdin.write(json.dumps({'run': run}))
             p.stdin.close()

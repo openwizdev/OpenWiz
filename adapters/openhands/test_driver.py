@@ -48,6 +48,12 @@ fixture = importlib.machinery.SourceFileLoader('fake_openhands', os.path.join(HE
 spec = importlib.util.spec_from_loader(fixture.name, fixture)
 fake = importlib.util.module_from_spec(spec)
 fixture.exec_module(fake)
+driver_mod = adapter_tests.module(DRIVER, 'openhands_driver')
+OPENHANDS_ATTRS = (
+    ('STATE', lambda e: e.get('OPENWIZ_OPENHANDS_STATE') or os.path.expanduser('~/.local/state/openwiz/openhands')),
+    ('POLL', lambda e: float(e.get('OPENWIZ_OPENHANDS_POLL') or 3)),
+    ('WAIT', lambda e: float(e.get('OPENWIZ_OPENHANDS_WAIT') or 90)),
+)
 
 
 class Driver(unittest.TestCase):
@@ -55,6 +61,7 @@ class Driver(unittest.TestCase):
         self.folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.folder, True)
         self.mark = secrets.token_hex(8)
+        self._used_subprocess = False
         self.tracker = tracker(self.folder)
         self.host = self.fake()
         self.env = dict(os.environ, KIT_TEST=self.mark, OPENWIZ_OPENHANDS_POLL='0.01',
@@ -70,6 +77,8 @@ class Driver(unittest.TestCase):
         self.env['OPENWIZ_HOSTKEY_TEST_ORIGIN'] = self.host.origin
 
     def tearDown(self):
+        if not self._used_subprocess:
+            return
         try:
             pids = os.listdir('/proc')
         except FileNotFoundError:
@@ -83,14 +92,16 @@ class Driver(unittest.TestCase):
                 pass
 
     def driver(self, cmd, request=None, **env):
-        p = subprocess.run([DRIVER, cmd], input='' if request is None else json.dumps(request),
-                           env=dict(self.env, **env), capture_output=True, text=True, timeout=120)
-        self.assertEqual(p.stderr, '')
-        self.assertIn(p.returncode, (0, 1))
-        out = json.loads(p.stdout)
-        if p.returncode:
+        if not sys.flags.isolated:
+            self._used_subprocess = True
+        code, stdout, stderr = adapter_tests.call_driver(
+            driver_mod, DRIVER, cmd, request, dict(self.env, **env), OPENHANDS_ATTRS)
+        self.assertEqual(stderr, '')
+        self.assertIn(code, (0, 1))
+        out = json.loads(stdout)
+        if code:
             self.assertEqual(set(out), {'error', 'next'}, out)
-        return p.returncode, out
+        return code, out
 
     def started(self, **kw):
         code, out = self.driver('start', dict(START, **kw))
@@ -102,6 +113,7 @@ class Driver(unittest.TestCase):
             return [c for c in json.load(f)['comments'] if 'state: working' in c['body']]
 
     def kit(self, model):
+        self._used_subprocess = True
         p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site', '--ticket', '7',
                             '--harness', 'claude-code', '--model', model, '--tracker', self.tracker,
                             '--wait', '8'], env=self.env, capture_output=True, text=True, timeout=300)
@@ -373,8 +385,10 @@ class Driver(unittest.TestCase):
             self.assertLessEqual(timeout, 110.0, kind)
 
     def test_teardown_without_proc(self):
-        with patch.object(os, 'listdir', side_effect=FileNotFoundError):
+        self._used_subprocess = True
+        with patch.object(os, 'listdir', side_effect=FileNotFoundError) as mocked:
             self.tearDown()
+        mocked.assert_called_once_with('/proc')
 
     def refused(self, cmd, run, **env):
         code, out = self.driver(cmd, {'run': run}, **env)
@@ -649,7 +663,8 @@ class InProcessDriverTests(unittest.TestCase):
         body = json.loads(out)
         self.assertEqual((code, err), (1, ''))
         self.assertEqual(set(body), {'error', 'next'}, body)
-        self.assertTrue(body['next'].startswith('unset OPENWIZ_HOSTKEY_TEST_ORIGIN'), body)
+        self.assertIn('OPENWIZ_HOSTKEY_TEST_ORIGIN', body['error'])
+        self.assertTrue(body['next'].startswith('unset it:'), body)
         self.assertEqual(host.requests, [])
 
         wrong_key = 'synthetic-wrong-' + 'Kit0Value' * 2
@@ -669,10 +684,16 @@ class InProcessDriverTests(unittest.TestCase):
         self.assertEqual(os.environ, saved_env)
         self.assertEqual(sys.argv, saved_argv)
         self.assertEqual((driver_mod.STATE, driver_mod.POLL, driver_mod.WAIT, driver_mod.subprocess.run), saved_attrs)
-        hk = adapter_tests._HOSTKEY_MOD
-        self.assertIsNotNone(hk)
-        self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
-        self.assertEqual(hk._key, [])
+        if sys.flags.isolated:
+            hk = adapter_tests._HOSTKEY_MOD
+            self.assertIsNotNone(hk)
+            self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+            self.assertEqual(hk._key, [])
+        else:
+            self.assertIsNone(adapter_tests._HOSTKEY_MOD)
+        self.assertFalse(adapter_tests._is_hostkey_cmd([sys.executable, adapter_tests.HOSTKEY_PATH]))
+        self.assertFalse(adapter_tests._is_hostkey_cmd([sys.executable, '-I', DRIVER]))
+        self.assertFalse(adapter_tests._is_hostkey_cmd([sys.executable, '-I', adapter_tests.HOSTKEY_PATH, '--extra']))
 
         code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, env, attrs)
         self.assertEqual((code, err), (0, ''), out)

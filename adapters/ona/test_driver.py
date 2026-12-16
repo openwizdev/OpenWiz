@@ -12,7 +12,7 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'kernel', 'driver-kit'))
-from adapter_tests import module, tracker
+from adapter_tests import call_driver, module, tracker
 sys.path.pop(0)
 ROOT = os.path.join(HERE, '..', '..')
 DRIVER = os.path.join(HERE, 'driver')
@@ -37,6 +37,7 @@ KIT_PASS = ['pass version: openwiz:records v1, and the schema is driver v1',
 
 
 fake = module(os.path.join(HERE, 'fixtures', 'fake_ona.py'), 'fake_ona')
+driver_mod = module(DRIVER, 'ona_driver')
 
 
 class Driver(unittest.TestCase):
@@ -44,6 +45,7 @@ class Driver(unittest.TestCase):
         self.folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.folder, True)
         self.mark = secrets.token_hex(8)
+        self._used_subprocess = False
         self.tracker = tracker(self.folder)
         self.use()
 
@@ -53,7 +55,7 @@ class Driver(unittest.TestCase):
         self.env = dict(os.environ, KIT_TEST=self.mark, OPENWIZ_HOSTKEY_TEST_ORIGIN=self.host.origin)
 
     def tearDown(self):
-        if not os.path.isdir('/proc'):
+        if not self._used_subprocess or not os.path.isdir('/proc'):
             return
         for pid in filter(str.isdigit, os.listdir('/proc')):
             try:
@@ -64,14 +66,15 @@ class Driver(unittest.TestCase):
                 pass
 
     def driver(self, cmd, request=None):
-        p = subprocess.run([DRIVER, cmd], input='' if request is None else json.dumps(request), env=self.env,
-                           capture_output=True, text=True, timeout=120)
-        self.assertEqual(p.stderr, '')
-        self.assertIn(p.returncode, (0, 1))
-        out = json.loads(p.stdout)
-        if p.returncode:
+        if not sys.flags.isolated:
+            self._used_subprocess = True
+        code, stdout, stderr = call_driver(driver_mod, DRIVER, cmd, request, self.env)
+        self.assertEqual(stderr, '')
+        self.assertIn(code, (0, 1))
+        out = json.loads(stdout)
+        if code:
             self.assertEqual(set(out), {'error', 'next'}, out)
-        return p.returncode, out
+        return code, out
 
     def started(self, **kw):
         code, out = self.driver('start', dict(START, **kw))
@@ -83,6 +86,7 @@ class Driver(unittest.TestCase):
             return [c for c in json.load(f)['comments'] if 'state: working' in c['body']]
 
     def kit(self):
+        self._used_subprocess = True
         p = subprocess.run([sys.executable, '-I', KIT, '--driver', DRIVER, '--repo', 'example/site', '--ticket', '7',
                             '--harness', 'codex', '--model', 'gpt-6.1-sol', '--tracker', self.tracker,
                             '--wait', '8'], env=self.env, capture_output=True, text=True, timeout=300)
