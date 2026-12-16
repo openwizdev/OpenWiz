@@ -196,6 +196,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         ("usage", "--json --record"),
         ("receipt", "--json"),
         ("market.search", "--json --help"),
+        ("market.install", "--yes --help"),
         ("version", ""),
     ];
     let commands = catalogue["commands"].as_array().unwrap();
@@ -517,6 +518,7 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 continue;
             }
             "market.search" => "market search review",
+            "market.install" => "market install wizskills-grill",
             other => panic!("unmapped form {other}"),
         };
         for flag in command["flags"].as_array().unwrap() {
@@ -700,6 +702,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "usage",
             "receipt",
             "market.search",
+            "market.install",
             "version"
         ]
     );
