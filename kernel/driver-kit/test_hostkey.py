@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +30,13 @@ def module(path, name):
 
 
 kit = module(os.path.join(HERE, 'kit.py'), 'kit')
+
+
+class FakeHostServer(kit.http.server.ThreadingHTTPServer):
+    def serve_forever(self, poll_interval=0.01):
+        return super().serve_forever(poll_interval=poll_interval)
+
+
 FAKE_TOOL = """#!/bin/sh
 printf '%s\\n' "$0 $*" >> "$TOOL_LOG"
 env >> "$TOOL_LOG"
@@ -53,7 +61,8 @@ class Base(unittest.TestCase):
         self.host = self.fake()
 
     def fake(self, *answer, test_key=KEY):
-        host = kit.FakeHost(*answer, test_key=test_key)
+        with patch.object(kit.http.server, 'ThreadingHTTPServer', FakeHostServer):
+            host = kit.FakeHost(*answer, test_key=test_key)
         self.addCleanup(host.close)
         return host
 
@@ -90,6 +99,22 @@ class Base(unittest.TestCase):
         self.assertIn(why, out['error'])
         self.assertEqual(self.host.requests, [], 'a refused request reached the host')
         return out
+
+
+class FakeHostPolling(Base):
+    def test_fake_host_polls_for_shutdown_every_ten_milliseconds(self):
+        self.host.server.shutdown()
+        seen = []
+        real_serve = http.server.ThreadingHTTPServer.serve_forever
+
+        def record_serve(server, poll_interval=0.5):
+            seen.append(poll_interval)
+            return real_serve(server, poll_interval=poll_interval)
+
+        with patch.object(http.server.ThreadingHTTPServer, 'serve_forever', record_serve):
+            host = self.fake()
+            host.server.shutdown()
+        self.assertEqual(seen, [0.01])
 
 
 class KeyUse(Base):
