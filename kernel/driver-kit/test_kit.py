@@ -257,8 +257,8 @@ def run(argv, split):
         unittest.main(module=main, argv=[argv[0], argv[2]], verbosity=2)
     if argv[1:] not in ([], ['--plan']):
         unittest.main(module=main, argv=argv, verbosity=2)
-    names = test_names(unittest.defaultTestLoader.loadTestsFromModule(main))
-    names = sorted(names, key=lambda name: (name not in SLOW, name))
+    suite = unittest.defaultTestLoader.loadTestsFromModule(main)
+    names = sorted(test_names(suite), key=lambda name: (name not in SLOW, name))
     if set(split) - set(names):
         print('the split names no test: %s' % ', '.join(sorted(set(split) - set(names))), file=sys.stderr)
         return 1
@@ -269,8 +269,8 @@ def run(argv, split):
     if argv[1:] == ['--plan']:
         print('\n'.join(json.dumps(unit) for unit in todo))
         return 0
-    jobs, lock, failed, units, begun = int(os.environ.get('KIT_JOBS') or default_jobs()), threading.Lock(), [], \
-        iter(todo), time.monotonic()
+    jobs = int(os.environ.get('KIT_JOBS') or default_jobs())
+    lock, failed, units, begun = threading.Lock(), [], iter(todo), time.monotonic()
 
     def work():
         while True:
