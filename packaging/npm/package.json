@@ -1,0 +1,43 @@
+{
+  "name": "openwiz-cli",
+  "version": "0.1.4",
+  "description": "Run OpenWiz, the open source agent factory, from its official GitHub Release binaries (SHA-256 verified, zero dependencies, zero telemetry).",
+  "license": "Apache-2.0",
+  "homepage": "https://openwiz.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openwizdev/OpenWiz.git"
+  },
+  "bugs": "https://github.com/openwizdev/OpenWiz/issues",
+  "type": "module",
+  "bin": {
+    "openwiz": "bin/openwiz.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/launcher.mjs",
+    "lib/release.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.mjs"
+  },
+  "keywords": [
+    "openwiz",
+    "agents",
+    "coding-agents",
+    "cli"
+  ]
+}
