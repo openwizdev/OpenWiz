@@ -40,10 +40,38 @@ CHECKOUT = ['kernel/live-rig/heads.py', 'kernel/live-rig/rig.py', 'kernel/live-r
 DRIVER_PR_HEAD = {'adapters/template/driver': os.path.join(ROOT, 'adapters', 'template', 'driver'),
            'adapters/template/README.md': os.path.join(ROOT, 'adapters', 'template', 'README.md'),
            'adapters/template/schema.json': os.path.join(ROOT, 'adapters', 'template', 'schema.json'),
-           'adapters/four/driver': os.path.join(FIX, 'four-driver'),
            'adapters/four/README.md': os.path.join(ROOT, 'adapters', 'template', 'README.md'),
            'adapters/quoting/driver': os.path.join(FIX, 'quoting-driver'),
            'adapters/quoting/README.md': os.path.join(ROOT, 'adapters', 'template', 'README.md')}
+
+
+FAST_FOUR_DRIVER = """#!/usr/bin/env python3
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'template', 'driver')
+spec = importlib.util.spec_from_loader('template', importlib.machinery.SourceFileLoader('template', path))
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+answer = t.answer
+
+
+def refuse_wake(cmd):
+    if cmd != 'wake':
+        return answer(cmd)
+    run = t.read(t.RUN)['run']
+    t.lock(run)
+    if t.saved(run)['stopped']:
+        raise t.Refused('run %s is stopped' % run, 'start a new run')
+    raise t.Refused('cannot wake', 'fix the fixture')
+
+
+t.answer = refuse_wake
+t.main()
+"""
 
 
 def git(cwd, *args):
@@ -142,6 +170,10 @@ class Heads(unittest.TestCase):
         git(cls._template_dir, 'clone', '-q', cls._template_remote, work)
         for dst, src in DRIVER_PR_HEAD.items():
             copy(src, os.path.join(work, dst))
+        four = os.path.join(work, 'adapters', 'four', 'driver')
+        with open(four, 'x') as f:
+            f.write(FAST_FOUR_DRIVER)
+        os.chmod(four, 0o755)
         git(work, 'add', '-A')
         git(work, 'commit', '-q', '-m', 'driver PR head')
         cls._template_head = git(work, 'rev-parse', 'HEAD')
@@ -337,7 +369,7 @@ class Heads(unittest.TestCase):
         self.assertEqual(lines[:3], ['ran fixture-four: 4 of 5 at %s' % self.head[:12],
                                      'would post on openwizdev/OpenWiz#202:',
                                      '**FX2L live kit run: 4 of 5 pass**, at head `%s`' % self.head])
-        self.assertIn('fail wake: builder status note 2 did not change after the wake', lines)
+        self.assertIn('fail wake: cannot wake; next: fix the fixture', lines)
         self.assertNotIn('would add', out)
         self.assertEqual((self.found('.txt'), self.writes()), ([], []))
 
@@ -578,10 +610,14 @@ def run_parallel():
         else:
             names.append(item.id().removeprefix('__main__.'))
     collect(suite)
-    slow = ('four_of_five', 'post_reaches', 'post_retried')
-    ordered = [n for n in names if any(k in n for k in slow)] + [n for n in names if not any(k in n for k in slow)]
-    workers = min(4, len(ordered))
-    buckets = [ordered[i::workers] for i in range(workers)]
+    slow = ('post_retried', 'lost_comment', 'kit_line_quoting', 'post_reaches', 'edited_comment',
+            'five_of_five', 'four_of_five')
+    names.sort(key=lambda name: next((i for i, key in enumerate(slow) if key in name), len(slow)))
+    workers = min(4, len(names))
+    buckets = [[] for _ in range(workers)]
+    for i, name in enumerate(names):
+        row, column = divmod(i, workers)
+        buckets[column if row % 2 == 0 else -1 - column].append(name)
     env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
     def run_bucket(bucket):
         return subprocess.run([sys.executable, '-I', __file__, '-v', *bucket], env=env, capture_output=True, text=True)
