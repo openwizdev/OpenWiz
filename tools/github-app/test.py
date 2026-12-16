@@ -1914,7 +1914,55 @@ with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fi
                     self.assertEqual(json.loads(mints(calls)[-1][2]),
                                      {"permissions": SERVICE, "repositories": ["work"]})
             self.assertEqual(len(mints(calls)), 5)
-            self.assert_hidden("synthetic-installation-token", repr(calls))
+            self.assertEqual(revoked(calls), ["Bearer synthetic-installation-token"] * 4)
+            non_revoke = [c for c in calls if c[0] != "/installation/token"]
+            self.assert_hidden("synthetic-installation-token", repr(non_revoke))
+
+    def test_refresh_revokes_token_refused_after_minting_or_failed_save(self):
+        later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+        cases = (
+            ("extra permission", {"permissions": dict(SERVICE, workflows="write")}),
+            ("too long", {"expires_at": later}),
+            ("too short", {"expires_at": soon}),
+            ("other repository", {"permissions": SERVICE, "read_profile": {
+                "repository_selection": "selected",
+                "repositories": [{"full_name": "synthetic-owner/x"}]}}),
+            ("all repositories", {"permissions": SERVICE, "read_profile": {
+                "repository_selection": "all",
+                "repositories": [{"full_name": "synthetic-owner/work"}]}}),
+        )
+        for name, change in cases:
+            with self.subTest(name), fake_github(self.pem) as (endpoint, calls, behavior):
+                behavior["permissions"] = SERVICE
+                behavior.update(change)
+                shutil.rmtree(self.state / "tokens", ignore_errors=True)
+                result = self.run_tool("refresh-token.py", endpoint, "--write")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", self.REFUSED))
+                self.assertEqual(revoked(calls), ["Bearer " + behavior["token"]])
+        if os.geteuid() != 0:
+            with self.subTest("save failure"), fake_github(self.pem) as (endpoint, calls, behavior):
+                behavior["permissions"] = SERVICE
+                tokens_dir = self.state / "tokens"
+                shutil.rmtree(tokens_dir, ignore_errors=True)
+                tokens_dir.mkdir(mode=0o700)
+                lock = tokens_dir / ".lock"
+                lock.write_bytes(b"")
+                lock.chmod(0o600)
+                tokens_dir.chmod(0o500)
+                try:
+                    result = self.run_tool("refresh-token.py", endpoint, "--write")
+                finally:
+                    tokens_dir.chmod(0o700)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", self.REFUSED))
+                self.assertEqual(revoked(calls), ["Bearer " + behavior["token"]])
+        with self.subTest("good token kept"), fake_github(self.pem) as (endpoint, calls, behavior):
+            behavior["permissions"] = SERVICE
+            shutil.rmtree(self.state / "tokens", ignore_errors=True)
+            result = self.run_tool("refresh-token.py", endpoint, "--write")
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, b"synthetic-installation-token\n", b""))
+            self.assertEqual(revoked(calls), [])
 
     def test_secret_key_mints_with_no_key_file_and_never_reaches_the_signer_environment(self):
         shutil.rmtree(self.app)
