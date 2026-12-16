@@ -1018,7 +1018,14 @@ def plan_buckets(names, workers=None):
     priority = {name: index for index, name in enumerate(SLOW_TESTS)}
     ordered = sorted(names, key=lambda name: priority.get(name, len(priority)))
     if workers is None:
-        workers = max(8, (os.cpu_count() or 1) * 2)
+        workers = os.cpu_count() or 1
+        try:
+            quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())
+        except (OSError, ValueError):
+            pass  # Missing, unlimited ('max') or malformed quota.
+        else:
+            if quota > 0 and period > 0:
+                workers = min(workers, max(1, quota // period))
     if workers < 1:
         raise ValueError('workers must be positive')
     workers = min(workers, len(ordered))
