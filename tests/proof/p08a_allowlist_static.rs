@@ -1836,23 +1836,32 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
         &mut problems,
         &code,
         &[
-            ("Command", 2),
-            ("Command::new(", 1),
+            ("Command", 3),
+            ("Command::new(", 2),
             ("init_process", 2),
-            (".arg(", 2),
+            ("login_status_process", 2),
+            (".arg(", 4),
             (".args(", 1),
-            (".env_clear(", 1),
-            (".env(", 1),
+            (".env_clear(", 2),
+            (".env(", 2),
             (".envs(", 0),
             (".env_remove(", 0),
             (".current_dir(", 0),
             (".output(", 1),
-            (".spawn(", 0),
+            (".spawn(", 1),
             (".status(", 0),
             (".exec(", 0),
             ("std::env::current_exe(", 1),
-            ("std::env::var_os(", 1),
+            ("std::env::var_os(", 3),
             ("letSome(result)=init_process(args)else", 1),
+            ("login_status_process(tool,deadline)", 1),
+            ("TcpStream", 0),
+            ("UdpSocket", 0),
+            ("ToSocketAddrs", 0),
+            ("std::net", 0),
+            ("reqwest", 0),
+            ("ureq", 0),
+            ("hyper", 0),
         ],
     );
     l3_exact_function(
@@ -1887,6 +1896,68 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
         }
     }
     command.stdin(std::process::Stdio::null()).output().ok()
+}
+"#,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn login_status_process(tool: LoginTool, deadline: std::time::Instant,) -> Option<std::process::ExitStatus>",
+        r#"fn login_status_process(
+    tool: LoginTool,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    let (program, arg1, arg2) = match tool {
+        LoginTool::Gh => ("gh", "auth", "status"),
+        LoginTool::Claude => ("claude", "auth", "status"),
+        LoginTool::Codex => ("codex", "login", "status"),
+    };
+    let mut command = Command::new(program);
+    command.arg(arg1).arg(arg2).env_clear();
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+        "GH_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let per_call = std::time::Instant::now() + LOGIN_PROBE_TIMEOUT;
+    let stop = if per_call < deadline {
+        per_call
+    } else {
+        deadline
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= stop {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 "#,
     );
@@ -1978,7 +2049,7 @@ fn j306_models_lister_exception_rejects_planted_widening() {
 
 fn init_interpreter_exception_rejects_planted_widening() {
     let code = l3_compact(include_str!("../../crates/cli/src/init.rs"));
-    assert!(init_launcher_problems(&code).is_empty());
+    assert_eq!(init_launcher_problems(&code), Vec::<String>::new());
     let list = r#"["HOME","XDG_STATE_HOME","OPENWIZ_STATE_DIR","PATH","GH_CONFIG_DIR",]"#;
     for (from, to) in [
         (
@@ -1990,12 +2061,20 @@ fn init_interpreter_exception_rejects_planted_widening() {
             r#"Command::new("/bin/sh")"#,
         ),
         (r#".arg("-I")"#, r#".arg("-c")"#),
-        (".env_clear()", ""),
+        (".args(args).env_clear()", ".args(args)"),
         (
-            ".env_clear()",
-            r#".env_clear().env("PYTHONPATH", "/synthetic")"#,
+            ".args(args).env_clear()",
+            r#".args(args).env_clear().env("PYTHONPATH", "/synthetic")"#,
         ),
-        (".env_clear()", r#".env_clear().current_dir("/synthetic")"#),
+        (
+            ".args(args).env_clear()",
+            r#".args(args).env_clear().current_dir("/synthetic")"#,
+        ),
+        (".arg(arg2).env_clear()", ".arg(arg2)"),
+        (
+            ".arg(arg2).env_clear()",
+            r#".arg(arg2).env_clear().current_dir("/synthetic")"#,
+        ),
         (".args(args)", r#".arg("--extra").args(args)"#),
         ("std::env::current_exe()", "std::env::current_dir()"),
         (
@@ -2027,8 +2106,30 @@ fn init_interpreter_exception_rejects_planted_widening() {
             list,
             r#"["HOME","XDG_STATE_HOME","OPENWIZ_STATE_DIR","PATH","GH_CONFIG_DIR","GH_HOST",]"#,
         ),
-        (".stdin(std::process::Stdio::null())", ""),
+        (".stdin(std::process::Stdio::null()).output()", ".output()"),
+        (".stdin(std::process::Stdio::null()).stdout(", ".stdout("),
         (".output().ok()", ".status().ok()"),
+        (r#"("gh", "auth", "status")"#, r#"("gh", "auth", "token")"#),
+        (r#"("gh", "auth", "status")"#, r#"("gh", "api", "user")"#),
+        (
+            r#"("claude", "auth", "status")"#,
+            r#"("claude", "mcp", "list")"#,
+        ),
+        (
+            r#"("codex", "login", "status")"#,
+            r#"("codex", "exec", "status")"#,
+        ),
+        (
+            ".arg(arg1).arg(arg2)",
+            r#".arg(arg1).arg(arg2).arg("--show-token")"#,
+        ),
+        (
+            ".stdout(std::process::Stdio::null())",
+            ".stdout(std::process::Stdio::piped())",
+        ),
+        (".stderr(std::process::Stdio::null())", ""),
+        (r#""CODEX_HOME","#, r#""CODEX_HOME","GH_TOKEN","#),
+        (r#""CODEX_HOME","#, r#""CODEX_HOME","ANTHROPIC_API_KEY","#),
     ] {
         let planted = l3_plant(&code, from, to);
         assert!(
@@ -2038,10 +2139,14 @@ fn init_interpreter_exception_rejects_planted_widening() {
     }
     for extra in [
         r#"fn extra() { Command::new("/usr/bin/python3").output(); }"#,
+        r#"fn extra() { Command::new("gh").arg("auth").arg("token").output(); }"#,
         r#"use std::process::Command as C; fn extra() { C::new("/bin/sh").spawn(); }"#,
         r#"type C = Command; fn extra() { C::new("/bin/sh").spawn(); }"#,
         r#"fn extra(c: &mut Command) { let _ = Command::spawn(c); }"#,
         r#"fn extra() { let f = init_process; let _ = f(&[]); }"#,
+        r#"fn extra() { let f = login_status_process; let _ = f; }"#,
+        r#"fn extra() { let _ = std::net::TcpStream::connect("127.0.0.1:1"); }"#,
+        r#"fn extra() { let _ = reqwest::get("https://example.com"); }"#,
     ] {
         assert!(
             !init_launcher_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),

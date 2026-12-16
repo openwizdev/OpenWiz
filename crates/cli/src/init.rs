@@ -4,6 +4,22 @@ pub const USAGE: &str = "  openwiz init [--repository OWNER/NAME] [--state-dir D
 pub const HELP: &str = "Place the factory's private brain from the repository's GitHub visibility\nPrivate code keeps the brain in its own .openwiz/brain; public code gets a private\ncompanion OWNER/NAME-brain linked back to it. There is no placement question.\nThe preview reads GitHub through your gh login and saves one proposal; it writes\nnothing on GitHub. --yes --operation applies exactly that proposal: create and link\nthe companion, create the openwiz label and records v1's five workflow labels,\nopen one visible pull request with the brain's records. An uncertain apply is\nreconciled by applying the same operation. Change the location later through the\nbrain_location setting, with the same rules.\n";
 
 const OPTIONS: [&str; 3] = ["--repository", "--state-dir", "--operation"];
+const LOGIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOGIN_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+enum LoginTool {
+    Gh,
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginState {
+    SignedIn,
+    NotSignedIn,
+    Unknown,
+}
 
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let json = args.iter().any(|a| a == "--json");
@@ -154,7 +170,63 @@ fn text(report: &serde_json::Value, out: &mut dyn Write) -> std::io::Result<()> 
             report["repository"]["full_name"].as_str().unwrap_or("")
         )?;
     }
+    write_logins(out)?;
     Ok(())
+}
+
+fn write_logins(out: &mut dyn Write) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + LOGIN_TOTAL_TIMEOUT;
+    writeln!(out, "Logins:")?;
+    write_login_line(out, LoginTool::Gh, probe_login(LoginTool::Gh, deadline))?;
+    for (tool, program) in [(LoginTool::Claude, "claude"), (LoginTool::Codex, "codex")] {
+        if on_path(program) {
+            write_login_line(out, tool, probe_login(tool, deadline))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_login_line(
+    out: &mut dyn Write,
+    tool: LoginTool,
+    state: LoginState,
+) -> std::io::Result<()> {
+    let (label, fix) = match tool {
+        LoginTool::Gh => ("gh", "gh auth login"),
+        LoginTool::Claude => ("Claude Code", "claude auth login"),
+        LoginTool::Codex => ("Codex", "codex login"),
+    };
+    match state {
+        LoginState::SignedIn => writeln!(out, "  {label}: signed in"),
+        LoginState::NotSignedIn => writeln!(out, "  {label}: not signed in (run: {fix})"),
+        LoginState::Unknown => writeln!(out, "  {label}: unknown"),
+    }
+}
+
+fn probe_login(tool: LoginTool, deadline: std::time::Instant) -> LoginState {
+    let program = match tool {
+        LoginTool::Gh => "gh",
+        LoginTool::Claude => "claude",
+        LoginTool::Codex => "codex",
+    };
+    if !on_path(program) {
+        return LoginState::Unknown;
+    }
+    match login_status_process(tool, deadline).and_then(|status| status.code()) {
+        Some(0) => LoginState::SignedIn,
+        Some(1) => LoginState::NotSignedIn,
+        _ => LoginState::Unknown,
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let candidate = dir.join(program);
+            candidate.is_file()
+                && rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_ok()
+        })
+    })
 }
 
 fn failure(
@@ -265,4 +337,61 @@ fn init_process(args: &[OsString]) -> Option<std::process::Output> {
         }
     }
     command.stdin(std::process::Stdio::null()).output().ok()
+}
+
+fn login_status_process(
+    tool: LoginTool,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    let (program, arg1, arg2) = match tool {
+        LoginTool::Gh => ("gh", "auth", "status"),
+        LoginTool::Claude => ("claude", "auth", "status"),
+        LoginTool::Codex => ("codex", "login", "status"),
+    };
+    let mut command = Command::new(program);
+    command.arg(arg1).arg(arg2).env_clear();
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+        "GH_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let per_call = std::time::Instant::now() + LOGIN_PROBE_TIMEOUT;
+    let stop = if per_call < deadline {
+        per_call
+    } else {
+        deadline
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= stop {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }

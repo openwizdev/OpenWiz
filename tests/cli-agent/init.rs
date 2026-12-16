@@ -213,11 +213,9 @@ fn fake_agent(installed: &Installed, name: &str, expected: &[&str], exit_code: i
     write_exec(&installed.root.join("bin").join(name), &script);
 }
 
-// catches: openwiz init omitting the Logins block, misclassifying signed-in/not-signed-in/unknown
-// exit codes, printing unknown as signed in, dropping login fix commands, leaking probe output,
-// or altering openwiz.setup-onboard.v1 JSON output.
 #[test]
 fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() {
+    let catches = "catches: openwiz init omitting Logins, misclassifying exit codes or timeouts, printing unknown as signed in, dropping fix commands, leaking probe output, or changing JSON output";
     let installed = Installed::new("logins-mixed", true);
     let leak = "syn-secret-account-token-0123456789";
     fake_gh_with_auth_status(&installed, 0, leak);
@@ -234,7 +232,7 @@ fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() 
     let text = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!text.contains(leak) && !stderr.contains(leak), "{text}");
-    assert!(text.lines().any(|l| l == "Logins:"), "{text}");
+    assert!(text.lines().any(|l| l == "Logins:"), "{catches}\n{text}");
     assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
     assert!(
         text.lines()
@@ -301,12 +299,33 @@ fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() 
         .unwrap_or_else(|| panic!("missing Claude Code line:\n{text}"));
     assert_eq!(claude_line, "  Claude Code: unknown");
     assert!(!claude_line.contains("signed in"));
+
+    let refused = Installed::new("logins-refused-timeout", true);
+    fake_gh_with_auth_status(&refused, 1, leak);
+    write_exec(
+        &refused.root.join("bin/codex"),
+        "#!/usr/bin/python3 -I\nimport time\ntime.sleep(30)\n",
+    );
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(refused.root.join("world.json")).unwrap()).unwrap();
+    world["faults"] =
+        serde_json::json!([{"method": "GET", "path": "repos/", "mode": 401, "times": 1}]);
+    fs::write(refused.root.join("world.json"), world.to_string()).unwrap();
+    let out = refused.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(out.status.code(), Some(5));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == "  gh: not signed in (run: gh auth login)"),
+        "{text}"
+    );
+    assert!(text.lines().any(|l| l == "  Codex: unknown"), "{text}");
+    assert!(!text.contains(leak));
 }
 
-// catches: openwiz init opening or reading planted token/credential files in HOME instead of
-// delegating solely to read-only status commands.
 #[test]
 fn init_login_check_never_opens_planted_home_token_files() {
+    let catches = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -368,7 +387,7 @@ fn init_login_check_never_opens_planted_home_token_files() {
     );
     assert!(
         !opened.load(Ordering::SeqCst),
-        "planted HOME token file was opened during openwiz init"
+        "{catches}: planted HOME token file was opened during openwiz init"
     );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
