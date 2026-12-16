@@ -968,5 +968,73 @@ def runpy_path(name):
     return runpy.run_path(str(RUNNER.with_name(name)))
 
 
+SLOW_TESTS = (
+    'Smoke.test_only_a_write_step_may_wait_longer_up_to_130_seconds',
+    'Sheet.test_teardown_stops_only_the_runs_this_kit_started',
+    'Sheet.test_a_wake_the_thread_never_shows_fails_send_and_still_tears_down',
+    'Sheet.test_every_step_passes_on_a_local_and_a_cloud_room_cli',
+    'Sheet.test_a_refused_wake_fails_send_on_both_room_clis_and_still_tears_down',
+    'Smoke.test_timeout_write_cannot_be_replayed',
+    'Smoke.test_fleet_sitting_and_time_caps_allow_no_more_sittings',
+    'Smoke.test_fleet_block_rereads_once_per_event_until_readback',
+)
+
+
+def collect_test_names(suite):
+    names = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            names.extend(collect_test_names(item))
+        else:
+            names.append(item.id().removeprefix(__name__ + '.'))
+    return names
+
+
+def plan_buckets(names, workers=None):
+    priority = {name: index for index, name in enumerate(SLOW_TESTS)}
+    ordered = sorted(names, key=lambda name: priority.get(name, len(priority)))
+    if workers is None:
+        workers = max(8, (os.cpu_count() or 1) * 2)
+    if workers < 1:
+        raise ValueError('workers must be positive')
+    workers = min(workers, len(ordered))
+    return [ordered[index::workers] for index in range(workers)]
+
+
+def verify_bucket_result(returncode, stderr, expected_count):
+    report = re.search(r'^Ran (\d+) tests? in [0-9.]+s\n\nOK\n?\Z', stderr, re.MULTILINE)
+    return returncode == 0 and report is not None and report[1] == str(expected_count)
+
+
+def run_parallel(workers=None):
+    from concurrent.futures import ThreadPoolExecutor
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = collect_test_names(suite)
+    buckets = plan_buckets(names, workers)
+    if not buckets:
+        print('No live-smoke tests discovered', file=sys.stderr)
+        return 1
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+
+    def run_bucket(bucket):
+        return subprocess.run([sys.executable, '-I', __file__, *bucket], env=env,
+                              capture_output=True, text=True)
+
+    verified = 0
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        for bucket, result in zip(buckets, pool.map(run_bucket, buckets)):
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if verify_bucket_result(result.returncode, result.stderr, len(bucket)):
+                verified += len(bucket)
+            else:
+                print(f'Unverified bucket (exit {result.returncode}): {bucket}', file=sys.stderr)
+    print(f'Verified {verified}/{len(names)} live-smoke tests', file=sys.stderr)
+    return 0 if verified == len(names) else 1
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main()
