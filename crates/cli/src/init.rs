@@ -170,17 +170,23 @@ fn text(report: &serde_json::Value, out: &mut dyn Write) -> std::io::Result<()> 
             report["repository"]["full_name"].as_str().unwrap_or("")
         )?;
     }
-    write_logins(out)?;
+    let gh_read_succeeded =
+        report["outcome"] != "refused" || report["reason_code"] != "visibility_unknown";
+    write_logins(out, gh_read_succeeded)?;
     Ok(())
 }
 
-fn write_logins(out: &mut dyn Write) -> std::io::Result<()> {
+fn write_logins(out: &mut dyn Write, gh_read_succeeded: bool) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + LOGIN_TOTAL_TIMEOUT;
     writeln!(out, "Logins:")?;
-    write_login_line(out, LoginTool::Gh, probe_login(LoginTool::Gh, deadline))?;
+    write_login_line(
+        out,
+        LoginTool::Gh,
+        probe_login(LoginTool::Gh, gh_read_succeeded, deadline),
+    )?;
     for (tool, program) in [(LoginTool::Claude, "claude"), (LoginTool::Codex, "codex")] {
         if on_path(program) {
-            write_login_line(out, tool, probe_login(tool, deadline))?;
+            write_login_line(out, tool, probe_login(tool, false, deadline))?;
         }
     }
     Ok(())
@@ -203,7 +209,11 @@ fn write_login_line(
     }
 }
 
-fn probe_login(tool: LoginTool, deadline: std::time::Instant) -> LoginState {
+fn probe_login(
+    tool: LoginTool,
+    gh_read_succeeded: bool,
+    deadline: std::time::Instant,
+) -> LoginState {
     let program = match tool {
         LoginTool::Gh => "gh",
         LoginTool::Claude => "claude",
@@ -214,6 +224,7 @@ fn probe_login(tool: LoginTool, deadline: std::time::Instant) -> LoginState {
     }
     match login_status_process(tool, deadline).and_then(|status| status.code()) {
         Some(0) => LoginState::SignedIn,
+        Some(1) if matches!(tool, LoginTool::Gh) && gh_read_succeeded => LoginState::Unknown,
         Some(1) => LoginState::NotSignedIn,
         _ => LoginState::Unknown,
     }
@@ -343,13 +354,13 @@ fn login_status_process(
     tool: LoginTool,
     deadline: std::time::Instant,
 ) -> Option<std::process::ExitStatus> {
-    let (program, arg1, arg2) = match tool {
-        LoginTool::Gh => ("gh", "auth", "status"),
-        LoginTool::Claude => ("claude", "auth", "status"),
-        LoginTool::Codex => ("codex", "login", "status"),
+    let (program, probe_args): (&str, &[&str]) = match tool {
+        LoginTool::Gh => ("gh", &["auth", "status", "--hostname", "github.com"]),
+        LoginTool::Claude => ("claude", &["auth", "status"]),
+        LoginTool::Codex => ("codex", &["login", "status"]),
     };
     let mut command = Command::new(program);
-    command.arg(arg1).arg(arg2).env_clear();
+    command.args(probe_args).env_clear();
     for name in [
         "HOME",
         "XDG_CONFIG_HOME",

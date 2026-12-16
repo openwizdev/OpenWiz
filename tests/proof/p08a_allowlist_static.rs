@@ -1840,8 +1840,8 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
             ("Command::new(", 2),
             ("init_process", 2),
             ("login_status_process", 2),
-            (".arg(", 4),
-            (".args(", 1),
+            (".arg(", 2),
+            (".args(", 2),
             (".env_clear(", 2),
             (".env(", 2),
             (".envs(", 0),
@@ -1907,13 +1907,13 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
     tool: LoginTool,
     deadline: std::time::Instant,
 ) -> Option<std::process::ExitStatus> {
-    let (program, arg1, arg2) = match tool {
-        LoginTool::Gh => ("gh", "auth", "status"),
-        LoginTool::Claude => ("claude", "auth", "status"),
-        LoginTool::Codex => ("codex", "login", "status"),
+    let (program, probe_args): (&str, &[&str]) = match tool {
+        LoginTool::Gh => ("gh", &["auth", "status", "--hostname", "github.com"]),
+        LoginTool::Claude => ("claude", &["auth", "status"]),
+        LoginTool::Codex => ("codex", &["login", "status"]),
     };
     let mut command = Command::new(program);
-    command.arg(arg1).arg(arg2).env_clear();
+    command.args(probe_args).env_clear();
     for name in [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -2070,10 +2070,10 @@ fn init_interpreter_exception_rejects_planted_widening() {
             ".args(args).env_clear()",
             r#".args(args).env_clear().current_dir("/synthetic")"#,
         ),
-        (".arg(arg2).env_clear()", ".arg(arg2)"),
+        (".args(probe_args).env_clear()", ".args(probe_args)"),
         (
-            ".arg(arg2).env_clear()",
-            r#".arg(arg2).env_clear().current_dir("/synthetic")"#,
+            ".args(probe_args).env_clear()",
+            r#".args(probe_args).env_clear().current_dir("/synthetic")"#,
         ),
         (".args(args)", r#".arg("--extra").args(args)"#),
         ("std::env::current_exe()", "std::env::current_dir()"),
@@ -2109,19 +2109,41 @@ fn init_interpreter_exception_rejects_planted_widening() {
         (".stdin(std::process::Stdio::null()).output()", ".output()"),
         (".stdin(std::process::Stdio::null()).stdout(", ".stdout("),
         (".output().ok()", ".status().ok()"),
-        (r#"("gh", "auth", "status")"#, r#"("gh", "auth", "token")"#),
-        (r#"("gh", "auth", "status")"#, r#"("gh", "api", "user")"#),
         (
-            r#"("claude", "auth", "status")"#,
-            r#"("claude", "mcp", "list")"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status"])"#,
         ),
         (
-            r#"("codex", "login", "status")"#,
-            r#"("codex", "exec", "status")"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "enterprise.example.invalid"])"#,
         ),
         (
-            ".arg(arg1).arg(arg2)",
-            r#".arg(arg1).arg(arg2).arg("--show-token")"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com", "--active"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com", "--show-token"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "token"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["api", "user"])"#,
+        ),
+        (
+            r#"("claude", &["auth", "status"])"#,
+            r#"("claude", &["mcp", "list"])"#,
+        ),
+        (
+            r#"("codex", &["login", "status"])"#,
+            r#"("codex", &["exec", "status"])"#,
+        ),
+        (
+            ".args(probe_args)",
+            r#".args(probe_args).arg("--show-token")"#,
         ),
         (
             ".stdout(std::process::Stdio::null())",
