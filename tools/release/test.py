@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 import atexit
+import contextlib
+import importlib.util
+import io
+import signal
+import socket
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import functools
 import hashlib
@@ -54,8 +60,217 @@ def copy_fixture(dest):
 VERSION = "0.0.99"
 
 
+_WORKERS = threading.local()
+_PRIVACY = ROOT / "tools/privacy-check/check.py"
+_REAL_RUN = subprocess.run
+
+
+def _stop(proc):
+    proc.channel.close()
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def _start():
+    channel, child = socket.socketpair()
+    with child, contextlib.ExitStack() as cleanup:
+        cleanup.callback(channel.close)
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c",
+                                 "import sys; sys.path.insert(0,sys.argv[1]); import test; test._serve()",
+                                 str(_DEFAULT_CLI.parent), str(child.fileno())],
+                                stdin=subprocess.DEVNULL, pass_fds=(child.fileno(),), start_new_session=True)
+        cleanup.pop_all()
+    proc.channel = channel
+    atexit.register(_stop, proc)
+    return proc
+
+
+def worker_run(cmd, env, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    proc = getattr(_WORKERS, "proc", None)
+    if proc is None or proc.poll() is not None:
+        if proc is not None:
+            _stop(proc)
+        _WORKERS.proc = proc = _start()
+
+    def set_budget():
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout()
+            proc.channel.settimeout(remaining)
+        else:
+            proc.channel.settimeout(None)
+
+    try:
+        request = json.dumps([cmd, env, os.getcwd()]).encode() + b"\n"
+        set_budget()
+        proc.channel.sendall(request)
+        reply = bytearray()
+        while not reply.endswith(b"\n"):
+            set_budget()
+            chunk = proc.channel.recv(65536)
+            if not chunk:
+                raise RuntimeError("release proof worker exited without a complete result")
+            reply.extend(chunk)
+        rc, out, err = json.loads(reply)
+        return subprocess.CompletedProcess(cmd, rc, out, err)
+    except socket.timeout as error:
+        _stop(proc)
+        raise subprocess.TimeoutExpired(cmd, timeout) from error
+    except BaseException:
+        _stop(proc)
+        raise
+
+
+def _capture(call):
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            rc = call()
+        except SystemExit as exc:
+            rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+
+def _privacy_run(module, cmd, kwargs):
+    def expired(*_):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    env, cwd = os.environ.copy(), os.getcwd()
+    try:
+        if "env" in kwargs:
+            os.environ.clear()
+            os.environ.update(kwargs["env"])
+        if kwargs.get("cwd"):
+            os.chdir(kwargs["cwd"])
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, kwargs["timeout"])
+        rc, out, err = _capture(lambda: module.main(cmd[cmd.index(module.__file__) + 1:]))
+        return subprocess.CompletedProcess(cmd, rc, out.encode(), err.encode())
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(env)
+
+
+def _fast_git(cmd, kwargs):
+    env = kwargs.get("env", os.environ)
+    args = cmd[1:]
+    cwd = Path(kwargs.get("cwd") or ".").resolve()
+    if (args[-2:] == ["add", "--all"] and cwd.name == "export"
+            and (env.get("EXTRA_EXPORT_FILE") or env.get("FLIP_EXPORT_MODE"))):
+        return _REAL_RUN(cmd, **kwargs)
+    with open(env["RELEASE_CALLS"], "a") as log:
+        print(json.dumps(dict(tool="git", args=args, cwd=str(cwd))), file=log)
+    if any(arg in ("push", "tag", "fetch") for arg in args):
+        return subprocess.CompletedProcess(cmd, 97, b"", b"")
+    return _REAL_RUN([_REAL_GIT, *args], **kwargs)
+
+
+_REAL_GIT = shutil.which("git")
+
+
+def _request(cmd, env, cwd, privacy):
+    import check, entry
+    os.chdir(cwd)
+    os.environ.clear()
+    os.environ.update(env)
+    candidate = cmd[1] == "-c"
+    if candidate:
+        sys.argv = ["-c", *cmd[3:]]
+        prefix = [sys.executable, "-I", str(_PRIVACY)]
+    else:
+        sys.argv = cmd[1:]
+        here = Path(cmd[1]).parent
+        check.__file__ = str(here / "check.py")
+        entry.__file__ = str(here / "entry.py")
+        policy = here.parent / "privacy-check/check.py"
+        privacy.__file__ = str(policy)
+        privacy.SOURCE_VERSION = privacy.source_version()
+        for key, value in re.findall(r"^(PUBLIC_ROOT|PUBLIC_ANCHOR) = '([0-9a-f]{40})'$",
+                                     policy.read_text(), re.M):
+            setattr(privacy, key, value)
+        prefix = [sys.executable, str(policy)]
+
+    def dispatch(args, *pos, **kwargs):
+        if not pos and isinstance(args, list):
+            if (args[:len(prefix)] == prefix and privacy.SOURCE_VERSION
+                    and privacy.source_version() == privacy.SOURCE_VERSION):
+                return _privacy_run(privacy, args, kwargs)
+            if not candidate and args[:1] == ["git"]:
+                return _fast_git(args, kwargs)
+        return _REAL_RUN(args, *pos, **kwargs)
+
+    subprocess.run = dispatch
+    if candidate:
+        return _capture(lambda: exec(cmd[2], {}))
+    return _capture(check.main)
+
+
+def _serve():
+    import candidate, product_identity, entry, scans
+    spec = importlib.util.spec_from_file_location("privacy", _PRIVACY)
+    privacy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(privacy)
+    channel = socket.socket(fileno=int(sys.argv[2]))
+    for line in channel.makefile("rb"):
+        pid = os.fork()
+        if not pid:
+            try:
+                result = _request(*json.loads(line), privacy)
+                channel.sendall(json.dumps(result).encode() + b"\n")
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        status = os.waitpid(pid, 0)[1]
+        if os.WIFSIGNALED(status):
+            channel.sendall(json.dumps([os.waitstatus_to_exitcode(status), "", ""]).encode() + b"\n")
+        elif status:
+            raise RuntimeError("release proof request failed")
+
+
+def _stock_check(cmd, cwd, env):
+    if (not sys.platform.startswith("linux") or cwd is not None or not env or _active_cli() != _DEFAULT_CLI
+            or env.get("PYTHONPATH") != os.environ.get("PYTHONPATH") or len(cmd) < 3
+            or cmd[0] != sys.executable or cmd[2] != "check"):
+        return False
+    cli = Path(cmd[1])
+    root = cli.parents[2] if len(cli.parents) >= 3 else None
+    if not root or not cli.is_absolute() or cli != root / "fixture-tools/release/release" or _TEMPLATE is None:
+        return False
+    wrapper = root / "bin/git"
+    policy = cli.parent.parent / "privacy-check/check.py"
+    try:
+        if (env["PATH"].split(os.pathsep)[0] != str(wrapper.parent) or not env.get("RELEASE_CALLS")
+                or not os.access(wrapper, os.X_OK)
+                or hashlib.sha256(wrapper.read_bytes()).digest() != _TEMPLATE["git_sha"]):
+            return False
+        for name in ("release", "check.py", "entry.py", "scans.py", "repository.py", "moved.json"):
+            if (cli.parent / name).read_bytes() != (_DEFAULT_CLI.parent / name).read_bytes():
+                return False
+        if policy.with_name("workflow.py").read_bytes() != _PRIVACY.with_name("workflow.py").read_bytes():
+            return False
+        text = policy.read_bytes().decode()
+        expected = _privacy_check_source()
+        for key in ("PUBLIC_ROOT", "PUBLIC_ANCHOR"):
+            match = re.search(rf"^{key} = '[0-9a-f]{{40}}'$", text, re.M)
+            if not match:
+                return False
+            expected = re.sub(rf"^{key} = .*", match[0], expected, flags=re.M)
+        return text == expected
+    except (OSError, UnicodeError, KeyError):
+        return False
+
+
 def run(args, cwd=None, env=None):
-    return subprocess.run([str(a) for a in args], cwd=cwd, env=env, capture_output=True, text=True)
+    cmd = [str(a) for a in args]
+    if _stock_check(cmd, cwd, env):
+        return worker_run(cmd, env)
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def _cleanup_template():
@@ -278,7 +493,8 @@ printf '# tests %s\\n# pass %s\\n# fail 0\\n' "${BROWSER_TESTS:-4}" "${BROWSER_P
         p = bin_dir / name
         p.write_text(script)
         p.chmod(0o755)
-    return {"tmp": tmp, "root": root, "base": base, "plan_json": plan_json}
+    return {"git_sha": hashlib.sha256(git.encode()).digest(), "tmp": tmp, "root": root,
+            "base": base, "plan_json": plan_json}
 
 
 def _release_check_template():
@@ -407,6 +623,33 @@ class ReleaseCheck(unittest.TestCase):
                     "--plan", self.plan,
                     "--staging", self.stage,"--evidence",self.evidence, *inputs],
                    env=dict(self.env, **env))
+
+    def test_check_worker_rechecks_fixture_tools_and_retries_with_original_plan(self):
+        plan = self.plan.read_bytes()
+        self.assertEqual(self.check().returncode, 0)
+        worker = getattr(globals().get("_WORKERS"), "proc", None)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(worker)
+        policy = self.cli.parent.parent / "privacy-check/check.py"
+        for path, replacement in ((self.bin / "git", b"#!/bin/sh\nexit 42\n"),
+                                  (policy, b"raise SystemExit(42)\n"), (policy, None)):
+            with self.subTest(tool=path.name, missing=replacement is None):
+                self.outputs_clear()
+                original = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                result = self.check()
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(self.plan.read_bytes(), plan)
+                path.write_bytes(original)
+        self.outputs_clear()
+        self.assertEqual(self.check().returncode, 0)
+        self.assertEqual(self.plan.read_bytes(), plan)
+        if worker:
+            self.assertIs(_WORKERS.proc, worker)
+            self.assertIsNone(worker.poll())
 
     def test_named_terms_input_refuses_before_output_creation(self):
         for value in (None, b"", b"\n", b" \t\n", b"synthetic-private-name\n\n", b"\xff", b"synthetic-private-name\0\n"):
@@ -1326,6 +1569,9 @@ if sys.path[:1] != [_RELEASE_DIR]:
 from test_export_review import ExportFindings
 
 HEAVIEST_FIRST = (
+    f"{__name__}.ReleaseCheck.test_numeric_colour_literals_pass_without_scan_exceptions",
+    f"{__name__}.ReleaseCheck.test_public_literal_exemptions_keep_privacy_guards",
+    "test_backfill.Backfill.test_r16_successor_module_is_bound_to_its_declared_file",
     "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish",
     "test_candidate.Candidate.test_2127_evaluate_gives_each_publish_precondition_publish_refuses_before_its_first_write",
     "test_candidate.Candidate.test_private_or_unrelated_source_and_absent_cutover_refuse",
@@ -1384,6 +1630,10 @@ class ReleaseRunner(unittest.TestCase):
         positions = {t.id(): index for index, t in enumerate(ordered)}
         rehearsal = "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish"
         self.assertLess(positions[rehearsal], 8, f"slowest rehearsal test queued at position {positions[rehearsal]}")
+        for slow in (f"{__name__}.ReleaseCheck.test_numeric_colour_literals_pass_without_scan_exceptions",
+                     f"{__name__}.ReleaseCheck.test_public_literal_exemptions_keep_privacy_guards",
+                     "test_backfill.Backfill.test_r16_successor_module_is_bound_to_its_declared_file"):
+            self.assertLess(positions[slow], 8)
         for fast in (t.id() for t in ordered if ".ExportFindings." in t.id()):
             self.assertLess(positions[rehearsal], positions[fast])
 
@@ -1647,4 +1897,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("test", sys.modules[__name__])
     sys.exit(main())

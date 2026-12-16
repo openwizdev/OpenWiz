@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import atexit
 import base64
+import copy
 import datetime
 import hashlib
 import importlib.util
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -408,21 +411,63 @@ subprocess.run = _fast_run
     '@GIT_SHA@', repr(FAKE_GIT_SHA)).replace('@GH_SHA@', repr(FAKE_GH_SHA))
 
 
+_WORLD_TEMPLATE = _READY_TEMPLATE = None
+_TEMPLATE_LOCK = threading.RLock()
+_HISTORY = ('anchor', 'published', 'notes', 'head', 'world', 'entry')
+_READY = ('now', 'world', 'comments', 'ship', 'approval', 'made', 'product_rows',
+          'product_receipts', 'kit_sha', 'scope_sha')
+
+
+def _inventory(root):
+    return {p.relative_to(root): (p.lstat().st_mode, p.read_bytes() if not p.is_symlink() and p.is_file() else None)
+            for p in root.rglob('*')}
+
+
+def _template(ready=False):
+    global _WORLD_TEMPLATE, _READY_TEMPLATE
+    with _TEMPLATE_LOCK:
+        if (_READY_TEMPLATE if ready else _WORLD_TEMPLATE) is None:
+            case = World()
+            try:
+                case._init_paths()
+                if ready:
+                    case._copy_history()
+                    case._build_ready(None)
+                    _READY_TEMPLATE = case
+                else:
+                    case._seed()
+                    case.history()
+                    case.git(case.remote, 'remote', 'set-url', 'origin', '../clone')
+                    case.inventory = _inventory(case.root)
+                    _WORLD_TEMPLATE = case
+            except BaseException:
+                case.doCleanups()
+                raise
+            atexit.register(case.doCleanups)
+        return _READY_TEMPLATE if ready else _WORLD_TEMPLATE
+
+
 class World(unittest.TestCase):
     def setUp(self):
+        self._init_paths()
+        self._copy_history()
+        self._initial_env = self.env.copy()
+
+    def _copy_history(self):
+        template = _template()
+        shutil.copytree(template.root, self.root, dirs_exist_ok=True)
+        for key in _HISTORY:
+            setattr(self, key, copy.deepcopy(getattr(template, key)))
+
+    def _init_paths(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='release-candidate-proof-')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.bin = self.root / 'bin'
-        self.bin.mkdir()
-        for name, text in (('git', FAKE_GIT), ('gh', FAKE_GH)):
-            (self.bin / name).write_text(text)
-            (self.bin / name).chmod(0o755)
         self.remote = self.root / 'public.git'
         self.repo = self.root / 'clone'
         self.state = self.root / 'state'
         self.releases = self.root / 'releases'
-        self.releases.mkdir()
         self.world_path = self.root / 'world.json'
         self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_AUTHOR_NAME='Synthetic', GIT_COMMITTER_NAME='Synthetic',
@@ -432,6 +477,15 @@ class World(unittest.TestCase):
                         GH_WORLD=str(self.world_path), RELEASES=str(self.releases), TODAY='2026-11-20',
                         FETCH=FAKE_FETCH, FAKE_BIN=str(self.bin), FAST_FAKES=FAST_FAKES)
         self.now = int(time.time())
+        self.comments = {}
+        self.literals = self.root / 'literals.txt'
+
+    def _seed(self):
+        self.releases.mkdir()
+        self.bin.mkdir()
+        for name, text in (('git', FAKE_GIT), ('gh', FAKE_GH)):
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
         self.world = {f'repos/{PUBLIC}': {'full_name': PUBLIC, 'visibility': 'public', 'archived': False,
                                           'default_branch': 'main'},
                       f'repos/{PUBLIC}/immutable-releases': {'enabled': True, 'enforced_by_owner': False},
@@ -443,10 +497,7 @@ class World(unittest.TestCase):
                           'conditions': {'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}},
                           'rules': [{'type': 'required_status_checks', 'parameters': {'required_status_checks': [
                               {'context': 'ci'}, {'context': 'privacy'}]}}]}}
-        self.comments = {}
-        self.literals = self.root / 'literals.txt'
         self.literals.write_text('synthetic-private-term-zq\n')
-        self.history()
 
     def git(self, cwd, *args):
         result = subprocess.run([REAL_GIT, '-C', str(cwd), *map(str, args)], env=self.env,
@@ -608,8 +659,13 @@ class World(unittest.TestCase):
         return f'https://github.com/{PRIVATE}/issues/{issue}#issuecomment-{number}'
 
     def cli(self, *args, anchor=None, **extra):
-        result = subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), anchor or self.anchor, *map(str, args)],
-                                env=dict(self.env, **extra), capture_output=True, text=True, timeout=120)
+        import test as runner
+        cmd = [sys.executable, '-c', LAUNCH, str(HERE), anchor or self.anchor, *map(str, args)]
+        env = dict(self.env, **extra)
+        if 'HOLD' in env or not sys.platform.startswith('linux'):
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+        else:
+            result = runner.worker_run(cmd, env, timeout=120)
         try:
             out = json.loads(result.stdout)
         except ValueError:
@@ -742,7 +798,31 @@ class World(unittest.TestCase):
                          self.now + 3600)
         return result
 
+    def _pristine(self):
+        template = _template()
+        if (self.env != self._initial_env or self.comments != {} or hasattr(self, 'released')
+                or hasattr(self, 'swapped') or any(getattr(self, k) != getattr(template, k) for k in _HISTORY)):
+            return False
+        return _inventory(self.root) == template.inventory
+
     def ready(self, body=None):
+        if body is not None or not self._pristine():
+            return self._build_ready(body)
+        template = _template(ready=True)
+        for key in _READY:
+            setattr(self, key, copy.deepcopy(getattr(template, key)))
+        for path in template.root.iterdir():
+            if path.name.startswith('build-') or path.name in ('clone', 'public.git', 'bin', 'releases', 'literals.txt'):
+                continue
+            dest = self.root / path.name
+            if path.is_dir():
+                shutil.copytree(path, dest)
+            else:
+                shutil.copy2(path, dest)
+        self.helper = types.SimpleNamespace(tmp=tempfile.TemporaryDirectory())
+        self.addCleanup(self.helper.tmp.cleanup)
+
+    def _build_ready(self, body):
         self.smoke_kit()
         self.artifacts()
         self.made = body or self.body()
@@ -769,6 +849,35 @@ class World(unittest.TestCase):
 
     def downloads(self):
         return [c['args'][0] for c in self.calls() if c['tool'] == 'https']
+
+
+class Templates(unittest.TestCase):
+    def test_world_and_ready_isolate_parallel_mutations(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def build(_):
+            case = World()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.ready()
+            return case
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(build, range(2))
+        self.assertIsNotNone(globals().get('_WORLD_TEMPLATE'))
+        self.assertIsNotNone(globals().get('_READY_TEMPLATE'))
+        self.assertEqual(first.made, second.made)
+        self.assertNotEqual(first.helper.tmp.name, second.helper.tmp.name)
+        first.helper.tmp.cleanup()
+        (first.repo / 'README.md').unlink()
+        (first.state / 'record.json').write_text('broken')
+        first.world.clear()
+        first.made['products'].clear()
+        for case in (second, build(None)):
+            self.assertTrue((case.repo / 'README.md').is_file())
+            self.assertTrue(case.made['products'])
+            self.assertIn(f'repos/{PUBLIC}', case.world)
+            self.assertEqual(case.evaluate()[0], 0)
 
 
 class Candidate(World):
