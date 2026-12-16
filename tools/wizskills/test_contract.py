@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_contracts
 import install
+import test_install
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / 'contracts/wizskills.v1.md'
@@ -130,7 +131,64 @@ def reference_result(case, files, rules):
     return None if '/'.join(parts) in files else failure
 
 
+def check_pin(root, env):
+    rules = install.rules(root)
+    lock = install.read_lock(root, rules)
+    code, output = install.git(['ls-remote', '--tags', '--exit-code', install.URL, 'refs/tags/v*'],
+                               dict(env, GIT_TERMINAL_PROMPT='0'))
+    if code:
+        raise ValueError('cannot list WizSkills release tags')
+    check_contracts.check_release(lock, output.decode('utf-8'), rules)
+
+
+class ReleaseTests(test_install.Fixture):
+    def test_older_annotated_release_is_stale(self):
+        self.lock(self.release('0.7.0'))
+        self.release('0.6.99')
+        self.release('0.7.0-rc.1')
+        self.release('1.0.0', annotated=False)
+        check_pin(self.root, self.env)
+        self.release('0.10.0')
+        with self.assertRaisesRegex(ValueError, 'stale.*0.7.0.*0.10.0'):
+            check_pin(self.root, self.env)
+
+    def test_prerelease_numbers_and_build_metadata(self):
+        self.lock(self.release('0.7.0-rc.2+build.9'))
+        self.release('0.7.0-rc.2+build.10')
+        check_pin(self.root, self.env)
+        self.release('0.7.0-rc.10')
+        with self.assertRaisesRegex(ValueError, 'stale.*rc.10'):
+            check_pin(self.root, self.env)
+
+    def test_unreadable_remote_and_missing_lock_allow_safe_retry(self):
+        with self.assertRaises(install.Stop):
+            check_pin(self.root, self.env)
+        self.lock(self.release('0.7.0'))
+        (self.root / 'unrelated').write_text('keep')
+        before = test_install.snapshot(self.root)
+        self.redirect(self.tmp / 'missing remote')
+        with self.assertRaisesRegex(ValueError, 'cannot list'):
+            check_pin(self.root, self.env)
+        self.assertEqual(test_install.snapshot(self.root), before)
+        self.redirect(self.remote)
+        check_pin(self.root, self.env)
+        self.assertEqual(test_install.snapshot(self.root), before)
+
+    def test_empty_duplicate_incomplete_and_wrong_target_refused(self):
+        lock = self.release('0.7.0')
+        rules = install.rules(self.root)
+        tag = 'a' * 40 + '\trefs/tags/v0.7.0\n'
+        peeled = lock['commit'] + '\trefs/tags/v0.7.0^{}\n'
+        for refs in ('', tag, peeled, tag + tag + peeled, tag + peeled + peeled,
+                     tag + peeled + 'partial', tag + peeled.replace(lock['commit'], 'b' * 40)):
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                check_contracts.check_release(lock, refs, rules)
+
+
 class ContractTests(unittest.TestCase):
+    def test_lock_tracks_newest_wizskills_release(self):
+        check_pin(ROOT, install.caller_env())
+
     def rules(self):
         self.assertTrue(CONTRACT.is_file(), 'WZ-P1 requires the WizSkills contract')
         blocks = re.findall(r'^```wizskills-v1\n(.*?)^```',
@@ -139,27 +197,6 @@ class ContractTests(unittest.TestCase):
         rules = read_json(blocks[0])
         self.assertEqual(rules['schema'], 'openwiz.wizskills.v1')
         return rules
-
-    def test_lock_tracks_newest_wizskills_release(self):
-        rules = self.rules()
-        lock = install.read_lock(ROOT, rules)
-        code, output = install.git(['ls-remote', '--tags', '--exit-code', install.URL, 'refs/tags/v*'],
-                                   dict(install.caller_env(), GIT_TERMINAL_PROMPT='0'))
-        self.assertEqual(code, 0, 'cannot list WizSkills release tags')
-        check_contracts.check_release(lock, output.decode('utf-8'), rules)
-
-    def test_older_annotated_release_is_stale(self):
-        rules = self.rules()
-        lock = {'version': '0.7.0', 'commit': 'b' * 40, 'tree': 'c' * 40}
-
-        def tag(version, commit):
-            ref = 'refs/tags/v' + version
-            return 'a' * 40 + '\t' + ref + '\n' + commit + '\t' + ref + '^{}\n'
-
-        current = tag('0.7.0', lock['commit'])
-        check_contracts.check_release(lock, tag('0.6.99', 'd' * 40) + current, rules)
-        with self.assertRaisesRegex(ValueError, 'stale.*0.7.0.*0.10.0'):
-            check_contracts.check_release(lock, tag('0.10.0', 'd' * 40) + current, rules)
 
     def test_valid_package_and_carried_sources(self):
         rules = self.rules()
