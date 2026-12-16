@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,21 @@ class Base(unittest.TestCase):
         self.assertIn(why, out['error'])
         self.assertEqual(self.host.requests, [], 'a refused request reached the host')
         return out
+
+
+class FakeHostPolling(Base):
+    def test_fake_host_polls_for_shutdown_every_ten_milliseconds(self):
+        seen = []
+        real_serve = http.server.ThreadingHTTPServer.serve_forever
+
+        def record_serve(server, poll_interval=0.5):
+            seen.append(poll_interval)
+            return real_serve(server, poll_interval=poll_interval)
+
+        with patch.object(http.server.ThreadingHTTPServer, 'serve_forever', record_serve):
+            host = self.fake()
+            host.server.shutdown()
+        self.assertEqual(seen, [0.01])
 
 
 class KeyUse(Base):
