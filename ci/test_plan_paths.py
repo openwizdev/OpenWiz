@@ -48,7 +48,7 @@ class PathPlanTests(unittest.TestCase):
     def test_driver_runner_checks_both_of_its_consumers(self):
         result = plan("pull_request", "build/example", "ci/driver-tests.py")
         self.assertEqual((result["lint"], result["rust"], result["parts"], result["suites"]),
-                         (False, False, [3, 4, 5], ["driver-tests", "kernel-kits"]))
+                         (False, False, [3, 4], ["driver-tests", "kernel-kits"]))
 
     def test_main_push_only_warms_the_three_cargo_caches(self):
         result = plan("push", "main")
@@ -73,7 +73,7 @@ class PathPlanTests(unittest.TestCase):
             ("tools/install/tests/init/test_init.py", True, [2], ["installer"]),
             ("tools/install/cloudroom/test_cloudroom.py", False, [1, 2], ["helpers", "installer"]),
             ("tools/wizskills/test_install.py", False, [2], ["release-package", "wizskills"]),
-            ("kernel/driver-kit/test_kit.py", False, [2, 3, 4, 5], ["driver-tests", "kernel-kits", "live-rig", "release-package"]),
+            ("kernel/driver-kit/test_kit.py", False, [2, 3, 4], ["driver-tests", "kernel-kits", "live-rig", "release-package"]),
         )
         for path, rust, parts, suites in cases:
             with self.subTest(path=path):
@@ -100,7 +100,7 @@ class PathPlanTests(unittest.TestCase):
             ),
             (
                 ("crates/cli/src/agent-catalogue.json",),
-                True, True, [2, 3], ["installer", "live-smoke", "release-package"],
+                True, True, [2, 4], ["installer", "live-smoke", "release-package"],
             ),
             (
                 ("crates/adapters/cloudroom/src/allowlist.rs",),
@@ -147,15 +147,15 @@ class PathPlanTests(unittest.TestCase):
         for paths, lint, rust, parts, suites in cases:
             with self.subTest(paths=paths):
                 selected = plan("pull_request", "main", *paths)
-                self.assertNotIn("kernel-kits", selected["suites"])
+                self.assertNotIn(3, selected["parts"])
                 self.assertEqual(selected, {
                     "lint": lint, "rust": rust, "parts": parts, "suites": suites, "cache_only": False,
                 })
                 self.assertEqual(plan("merge_group", "main", *paths), full)
 
     def test_remaining_path_families_select_only_their_consumers(self):
-        adapter = (False, True, [2, 3, 4, 5], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])
-        records = (False, False, [2, 3, 4, 5], ["driver-tests", "kernel-kits", "live-rig", "release-package"])
+        adapter = (False, True, [2, 3, 4], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])
+        records = (False, False, [2, 3, 4], ["driver-tests", "kernel-kits", "live-rig", "release-package"])
         app_shipped = (False, True, [1, 2], ["github-app", "helpers", "installer", "release-package", "release-proofs"])
         none = (False, False, [], [])
         cases = (
@@ -165,7 +165,7 @@ class PathPlanTests(unittest.TestCase):
             ("adapters/local/driver", adapter),
             ("kernel/records-kit/fixtures/valid.json", records),
             ("kernel/records-kit/check.py",
-             (False, True, [2, 3, 4, 5], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])),
+             (False, True, [2, 3, 4], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])),
             ("tools/github-app/setup.py", app_shipped),
             ("tools/github-app/manifest.json", app_shipped),
             ("tools/github-app/mint-token.py", (False, True, [1, 2], ["github-app", "installer", "release-proofs"])),
@@ -200,7 +200,7 @@ class PathPlanTests(unittest.TestCase):
         cases = (
             (
                 "wizskills.lock",
-                (False, True, [1, 2, 4, 5], ["driver-tests", "helpers", "installer", "release-package", "wizskills"]),
+                (False, True, [1, 2, 4], ["driver-tests", "helpers", "installer", "release-package", "wizskills"]),
             ),
             (
                 "tools/install/install",
@@ -251,7 +251,7 @@ class PathPlanTests(unittest.TestCase):
             ("contracts/fixtures/roster/all-full/case.json", rust_lint),
             ("contracts/fixtures/hosts/test_fixtures.py", none),
             ("contracts/fixtures/release-grant/README.md", (False, False, [1], ["release-proofs"])),
-            ("contracts/fixtures/room/test_fixtures.py", (True, True, [3, 4, 5], ["driver-tests", "live-smoke"])),
+            ("contracts/fixtures/room/test_fixtures.py", (True, True, [4], ["driver-tests", "live-smoke"])),
             ("contracts/fixtures/settings/test_fixtures.py", (True, True, [3], ["kernel-kits"])),
             ("contracts/fixtures/token-service/valid.json", (False, False, [2], ["github-app"])),
             ("contracts/fixtures/feedback-loop/valid.json", (False, False, [3], ["kernel-kits"])),
@@ -261,21 +261,21 @@ class PathPlanTests(unittest.TestCase):
             ("contracts/driver-package.v1.md",
              (False, False, [1, 2, 3], ["importer", "installer", "kernel-kits", "release-package", "release-proofs"])),
             ("kernel/driver-kit/fixtures/no-proc/python3",
-             (False, False, [2, 3, 4, 5], ["driver-tests", "kernel-kits", "live-rig", "release-package"])),
+             (False, False, [2, 3, 4], ["driver-tests", "kernel-kits", "live-rig", "release-package"])),
             ("kernel/driver-kit/kit.py",
-             (False, True, [2, 3, 4, 5], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])),
+             (False, True, [2, 3, 4], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package"])),
             ("kernel/driver-kit/schema.json",
-             (False, False, [1, 2, 3, 4, 5], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package", "release-proofs"])),
+             (False, False, [1, 2, 3, 4], ["driver-tests", "installer", "kernel-kits", "live-rig", "release-package", "release-proofs"])),
             ("kernel/live-rig/rig.py", (False, True, [2], ["live-rig"])),
             ("kernel/live-rig/fixtures/hosts/cost-unknown.json", (False, False, [2], ["live-rig"])),
-            ("kernel/records/model/model.py", (False, True, [4, 5], ["driver-tests"])),
+            ("kernel/records/model/model.py", (False, True, [4], ["driver-tests"])),
             ("tools/release/check.py", (False, True, [1], ["release-proofs"])),
             ("tools/release/test_candidate.py", (False, False, [1], ["release-proofs"])),
             ("tools/release/build_products.py", (False, True, [1, 2], ["helpers", "installer", "release-package"])),
             ("tools/release/package.py", (False, True, [1, 2], ["installer", "release-package", "release-proofs"])),
-            ("tools/live-smoke/README.md", (False, False, [2, 3], ["importer", "live-smoke"])),
-            ("tools/live-smoke/test_receipt.py", (False, False, [1, 3], ["live-smoke", "release-proofs"])),
-            ("tools/live-smoke/test_fixture.py", (False, False, [1, 2, 3], ["importer", "live-smoke", "release-proofs"])),
+            ("tools/live-smoke/README.md", (False, False, [2, 4], ["importer", "live-smoke"])),
+            ("tools/live-smoke/test_receipt.py", (False, False, [1, 4], ["live-smoke", "release-proofs"])),
+            ("tools/live-smoke/test_fixture.py", (False, False, [1, 2, 4], ["importer", "live-smoke", "release-proofs"])),
             ("tools/skills-eval/cases.py", (False, True, [2], ["importer"])),
             ("tools/skills-eval/eval.py", (False, True, [1, 2], ["importer", "release-proofs"])),
         )
@@ -333,7 +333,7 @@ class PathPlanTests(unittest.TestCase):
     def test_unknown_and_ci_paths_run_all_suites(self):
         full = plan("merge_group", "main", "docs/adr/0001-example.md")
         self.assertEqual((full["lint"], full["rust"], full["parts"], len(full["suites"])),
-                         (True, True, [1, 2, 3, 4, 5], 12))
+                         (True, True, [1, 2, 3, 4], 12))
         for path in ("unknown.file", ".github/workflows/ci.yml", ".github/actions/setup/action.yml",
                      "ci/paths.yml", "ci/plan_paths.py", "ci/test_plan_paths.py"):
             with self.subTest(path=path):
@@ -377,18 +377,18 @@ class PathPlanTests(unittest.TestCase):
             commit(root)
             git(root, "switch", "-q", "main")
             git(root, "merge", "-q", "--no-ff", "topic")
-            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4, 5])
+            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4])
 
     def test_unavailable_diff_and_empty_diff_run_all_suites(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4, 5])
+            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4])
             git(root, "init", "-q")
             git(root, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.com",
                 "commit", "-q", "--allow-empty", "-m", "base")
             git(root, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.com",
                 "commit", "-q", "--allow-empty", "-m", "empty")
-            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4, 5])
+            self.assertEqual(plan("pull_request", "main", cwd=root)["parts"], [1, 2, 3, 4])
 
 
 def load_planner():
