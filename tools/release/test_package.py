@@ -935,10 +935,28 @@ class ParallelRunner(unittest.TestCase):
             self.assertEqual(worker_count(19, env={}, cgroup_path=tmp / 'missing', cpu_count=4), 4)
             cg2 = tmp / 'cpu-override.max'
             cg2.write_text('200000 100000\n', encoding='utf-8')
-            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': '3'}, cgroup_path=cg2, cpu_count=8), 3)
-            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': '0'}, cgroup_path=cg2, cpu_count=8), 2)
-            self.assertEqual(worker_count(19, env={'OPENWIZ_TEST_WORKERS': 'bad'}, cgroup_path=cg2, cpu_count=8), 2)
-            self.assertEqual(worker_count(2, env={'OPENWIZ_TEST_WORKERS': '6'}, cgroup_path=cg2, cpu_count=8), 2)
+            cg1 = tmp / 'cpu-one.max'
+            cg1.write_text('100000 100000\n', encoding='utf-8')
+            cg_max = tmp / 'cpu-max.max'
+            cg_max.write_text('max 100000\n', encoding='utf-8')
+            override_cases = (
+                ('env_above_cgroup', 19, None, {'OPENWIZ_TEST_WORKERS': '3'}, cg2, 8, 2),
+                ('env_below_cgroup', 19, None, {'OPENWIZ_TEST_WORKERS': '1'}, cg2, 8, 1),
+                ('env_above_cpu_count', 19, None, {'OPENWIZ_TEST_WORKERS': '5'}, cg_max, 2, 2),
+                ('env_zero', 19, None, {'OPENWIZ_TEST_WORKERS': '0'}, cg2, 8, 2),
+                ('env_invalid', 19, None, {'OPENWIZ_TEST_WORKERS': 'bad'}, cg2, 8, 2),
+                ('env_above_tasks', 2, None, {'OPENWIZ_TEST_WORKERS': '6'}, cg2, 8, 2),
+                ('arg_above_cgroup', 19, 3, {}, cg2, 8, 2),
+                ('arg_below_cgroup', 19, 1, {}, cg2, 8, 1),
+                ('arg_above_cpu_count', 19, 5, {}, cg_max, 2, 2),
+                ('arg_above_one_cpu_cgroup', 19, 2, {}, cg1, 4, 1),
+            )
+            for label, tasks, arg_workers, env_map, cg_file, cpus, expected in override_cases:
+                with self.subTest(override=label):
+                    self.assertEqual(
+                        worker_count(tasks, workers=arg_workers, env=env_map, cgroup_path=cg_file, cpu_count=cpus),
+                        expected,
+                    )
 
         self.assertTrue(should_parallel(['test_package.py'], {}))
         self.assertFalse(should_parallel(['test_package.py'], {'OPENWIZ_SERIAL_TESTS': '1'}))
@@ -982,6 +1000,7 @@ class ParallelRunner(unittest.TestCase):
         if sys.platform == 'linux':
             probe = (
                 'import importlib.util, io, os, pathlib, sys, tempfile, unittest\n'
+                'from unittest.mock import patch\n'
                 'spec = importlib.util.spec_from_file_location("mod", sys.argv[1])\n'
                 'mod = importlib.util.module_from_spec(spec)\n'
                 'sys.modules["mod"] = mod\n'
@@ -992,16 +1011,25 @@ class ParallelRunner(unittest.TestCase):
                 '    class Forked(unittest.TestCase):\n'
                 '        def test_a(self): (out / "a").write_text(str(os.getpid()))\n'
                 '        def test_b(self): (out / "b").write_text(str(os.getpid()))\n'
-                '    buf = io.StringIO()\n'
-                '    rc = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf)\n'
-                '    pids = [int((out / name).read_text()) for name in ("a", "b")]\n'
-                '    assert rc == 0 and all(pid != parent for pid in pids), (rc, parent, pids, buf.getvalue())\n'
-                'class Crash(unittest.TestCase):\n'
-                '    def test_a(self): os._exit(2)\n'
-                '    def test_b(self): self.assertTrue(True)\n'
-                'buf2 = io.StringIO()\n'
-                'rc2 = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Crash), workers=2, stream=buf2)\n'
-                'assert rc2 == 1 and "BrokenProcessPool" in buf2.getvalue() and "FAILED (" in buf2.getvalue(), (rc2, buf2.getvalue())\n'
+                '    with patch.object(mod.os, "cpu_count", return_value=1):\n'
+                '        buf_one = io.StringIO()\n'
+                '        rc_one = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf_one)\n'
+                '        pids_one = [int((out / name).read_text()) for name in ("a", "b")]\n'
+                '        assert rc_one == 0 and all(pid == parent for pid in pids_one), (rc_one, parent, pids_one, buf_one.getvalue())\n'
+                '    if mod._worker_count(2) >= 2:\n'
+                '        buf = io.StringIO()\n'
+                '        rc = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Forked), workers=2, stream=buf)\n'
+                '        pids = [int((out / name).read_text()) for name in ("a", "b")]\n'
+                '        assert rc == 0 and all(pid != parent for pid in pids), (rc, parent, pids, buf.getvalue())\n'
+                '        class Crash(unittest.TestCase):\n'
+                '            def test_a(self):\n'
+                '                if os.getpid() != parent:\n'
+                '                    os._exit(2)\n'
+                '                self.fail("expected forked worker")\n'
+                '            def test_b(self): self.assertTrue(True)\n'
+                '        buf2 = io.StringIO()\n'
+                '        rc2 = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Crash), workers=2, stream=buf2)\n'
+                '        assert rc2 == 1 and "BrokenProcessPool" in buf2.getvalue() and "FAILED (" in buf2.getvalue(), (rc2, buf2.getvalue())\n'
             )
             p = subprocess.run([sys.executable, '-I', '-c', probe, os.path.abspath(__file__)],
                                capture_output=True, text=True, timeout=30)
