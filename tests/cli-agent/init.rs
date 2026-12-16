@@ -183,3 +183,199 @@ fn init_help_is_source_free_and_listed_in_agent_discovery() {
     assert!(names.contains(&"init") && names.contains(&"init.apply"));
     assert!(!bare.root.join("state").exists());
 }
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn fake_gh_with_auth_status(installed: &Installed, status_code: i32, leak: &str) {
+    let api_gh = installed.root.join("bin/fake_gh_api.py");
+    fs::rename(installed.root.join("bin/gh"), &api_gh).unwrap();
+    let script = format!(
+        "#!/usr/bin/python3 -I\nimport os, sys\nif sys.argv[1:] == ['auth', 'status']:\n    sys.stdout.write({leak:?} + '\\n')\n    sys.stderr.write({leak:?} + '\\n')\n    sys.exit({status_code})\nos.execv(sys.executable, [sys.executable, '-I', {api:?}, *sys.argv[1:]])\n",
+        api = api_gh.display().to_string(),
+    );
+    write_exec(&installed.root.join("bin/gh"), &script);
+}
+
+fn fake_agent(installed: &Installed, name: &str, expected: &[&str], exit_code: i32, leak: &str) {
+    let args_log = installed.root.join(format!("{name}.args"));
+    let script = format!(
+        "#!/usr/bin/python3 -I\nimport json, sys\nopen({log:?}, 'w').write(json.dumps(sys.argv[1:]))\nif sys.argv[1:] != {exp:?}:\n    sys.exit(99)\nsys.stdout.write({leak:?} + '\\n')\nsys.stderr.write({leak:?} + '\\n')\nsys.exit({exit_code})\n",
+        log = args_log.display().to_string(),
+        exp = expected,
+    );
+    write_exec(&installed.root.join("bin").join(name), &script);
+}
+
+// catches: openwiz init omitting the Logins block, misclassifying signed-in/not-signed-in/unknown
+// exit codes, printing unknown as signed in, dropping login fix commands, leaking probe output,
+// or altering openwiz.setup-onboard.v1 JSON output.
+#[test]
+fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() {
+    let installed = Installed::new("logins-mixed", true);
+    let leak = "syn-secret-account-token-0123456789";
+    fake_gh_with_auth_status(&installed, 0, leak);
+    fake_agent(&installed, "claude", &["auth", "status"], 1, leak);
+    fake_agent(&installed, "codex", &["login", "status"], 2, leak);
+
+    let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!text.contains(leak) && !stderr.contains(leak), "{text}");
+    assert!(text.lines().any(|l| l == "Logins:"), "{text}");
+    assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l == "  Claude Code: not signed in (run: claude auth login)"),
+        "{text}"
+    );
+    let codex_line = text
+        .lines()
+        .find(|l| l.starts_with("  Codex: "))
+        .unwrap_or_else(|| panic!("missing Codex login line:\n{text}"));
+    assert_eq!(codex_line, "  Codex: unknown");
+    assert!(!codex_line.contains("signed in"));
+
+    let json_out = installed.run(&[
+        "init",
+        "--repository",
+        "synthetic-owner/synthetic-app",
+        "--json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["schema"], "openwiz.setup-onboard.v1");
+    assert!(report.get("logins").is_none());
+
+    let missing_gh_and_codex = Installed::new("logins-fixes", true);
+    fake_gh_with_auth_status(&missing_gh_and_codex, 1, leak);
+    fake_agent(
+        &missing_gh_and_codex,
+        "codex",
+        &["login", "status"],
+        1,
+        leak,
+    );
+    let out = missing_gh_and_codex.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == "  gh: not signed in (run: gh auth login)"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l == "  Codex: not signed in (run: codex login)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Claude Code:"),
+        "absent agent should not be listed:\n{text}"
+    );
+
+    let killed = Installed::new("logins-signal", true);
+    fake_gh_with_auth_status(&killed, 0, leak);
+    write_exec(
+        &killed.root.join("bin/claude"),
+        "#!/usr/bin/python3 -I\nimport os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n",
+    );
+    let out = killed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let claude_line = text
+        .lines()
+        .find(|l| l.starts_with("  Claude Code: "))
+        .unwrap_or_else(|| panic!("missing Claude Code line:\n{text}"));
+    assert_eq!(claude_line, "  Claude Code: unknown");
+    assert!(!claude_line.contains("signed in"));
+}
+
+// catches: openwiz init opening or reading planted token/credential files in HOME instead of
+// delegating solely to read-only status commands.
+#[test]
+fn init_login_check_never_opens_planted_home_token_files() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let installed = Installed::new("logins-home-trap", true);
+    let leak = "syn-planted-home-token-9876543210";
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "claude", &["auth", "status"], 0, "syn-cl-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+
+    let home = installed.root.join("home");
+    let fifo_paths = [
+        home.join(".config/gh/hosts.yml"),
+        home.join(".claude/.credentials.json"),
+        home.join(".codex/auth.json"),
+    ];
+    for p in &fifo_paths {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    let mkfifo = Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg("-c")
+        .arg("import os, sys\nfor p in sys.argv[1:]: os.mkfifo(p, 0o600)\n")
+        .args(&fifo_paths)
+        .status()
+        .unwrap();
+    assert!(mkfifo.success());
+    fs::write(home.join(".netrc"), format!("password {leak}\n")).unwrap();
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(AtomicBool::new(false));
+    let mut watchers = Vec::new();
+    for path in fifo_paths.clone() {
+        let fin = Arc::clone(&finished);
+        let opn = Arc::clone(&opened);
+        watchers.push(std::thread::spawn(move || {
+            if let Ok(_w) = fs::OpenOptions::new().write(true).open(&path)
+                && !fin.load(Ordering::SeqCst)
+            {
+                opn.store(true, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    finished.store(true, Ordering::SeqCst);
+    for path in &fifo_paths {
+        let _ = fs::File::open(path);
+    }
+    for w in watchers {
+        w.join().unwrap();
+    }
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "planted HOME token file was opened during openwiz init"
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
+    assert!(
+        text.lines().any(|l| l == "  Claude Code: signed in"),
+        "{text}"
+    );
+    assert!(text.lines().any(|l| l == "  Codex: signed in"), "{text}");
+    assert!(!text.contains(leak));
+}
