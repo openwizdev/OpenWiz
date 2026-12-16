@@ -1,0 +1,63 @@
+{
+  "schema": "openwiz.market.v1",
+  "need": "review",
+  "source": "https://openwiz.dev/market/registry.json",
+  "state": "complete",
+  "reason": null,
+  "hits": [
+    {
+      "id": "syn-review-driver",
+      "name": "Synthetic Verified Review Driver",
+      "summary": "Verified driver for running review sandboxes locally.",
+      "tags": ["driver", "review"],
+      "url": "https://example.invalid/synthetic/syn-review-driver",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Labs",
+      "stage": "available",
+      "status": "verified",
+      "installable": true,
+      "local_fit": {
+        "command": "syn-driver",
+        "on_path": "yes",
+        "github_backed": false,
+        "github_signed_in": "not_applicable"
+      }
+    },
+    {
+      "id": "syn-review-skill",
+      "name": "Synthetic Verified Review Skill",
+      "summary": "Verified pull-request review skill backed by GitHub.",
+      "tags": ["skill", "review"],
+      "url": "https://github.com/synthetic-owner/syn-review-skill",
+      "plugs_into": ["openwiz", "github"],
+      "publisher": "Synthetic Studio",
+      "stage": "available",
+      "status": "verified",
+      "installable": true,
+      "local_fit": {
+        "command": null,
+        "on_path": "not_applicable",
+        "github_backed": true,
+        "github_signed_in": "yes"
+      }
+    },
+    {
+      "id": "review",
+      "name": "Synthetic Unverified Review",
+      "summary": "Listed review tool with exact id match for ranking proof.",
+      "tags": ["tool", "review"],
+      "url": "https://example.invalid/synthetic/review",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Community",
+      "stage": "available",
+      "status": "listed",
+      "installable": false,
+      "local_fit": {
+        "command": "review",
+        "on_path": "no",
+        "github_backed": false,
+        "github_signed_in": "not_applicable"
+      }
+    }
+  ]
+}

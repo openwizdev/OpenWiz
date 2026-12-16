@@ -549,6 +549,14 @@ const LOOP_SCHEDULER_LAUNCHER: &str = "../crates/cli/src/loop_apply.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
 const LOOP_FIRE: &str = "../crates/cli/src/loop_fire.rs";
 
+/// #5942, F4 grant approved by jparker2006 2026-12-16: `openwiz market search`
+/// starts only `/usr/bin/curl` with fixed HTTPS-only arguments capped at 60s
+/// for `https://openwiz.dev/market/registry.json` (cleared environment, closed
+/// stdin) and the read-only `gh auth status` probe with closed stdin and
+/// discarded stdout/stderr (no token output).
+/// Record: https://github.com/openwizdev/OpenWiz/issues/5942#issuecomment-7776374201
+const MARKET_SEARCH: &str = "../crates/cli/src/market.rs";
+
 #[test]
 fn allowlist_source_contracts_preserve_original_cases() {
     let cases: [(&str, fn()); 15] = [
@@ -690,6 +698,11 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     let mut checked_loops = [false; 1];
     let loop_fire = canonical_loop(LOOP_FIRE);
     let mut fired = false;
+    let market_search = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(MARKET_SEARCH)
+        .canonicalize()
+        .expect("the market search source");
+    let mut market_checked = false;
     for (path, text) in product_sources() {
         let starts_process = text.contains("process::Command")
             || text.contains("Command::new")
@@ -750,6 +763,19 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             usage_ran = true;
             continue;
         }
+        if canonical == market_search {
+            assert_eq!(
+                market_source_problems(&text),
+                Vec::<String>::new(),
+                "{MARKET_SEARCH}"
+            );
+            market_checked = true;
+            continue;
+        }
+        assert!(
+            !text.contains("fetch_registry_curl") && !text.contains("probe_gh_auth_status"),
+            "{path:?} injects a market search process launcher"
+        );
         assert!(
             !text.contains("spawn_driver_usage"),
             "{path:?} injects a driver usage launcher"
@@ -823,6 +849,7 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
         "{LOOP_SCHEDULER_LAUNCHER} was not checked"
     );
     assert!(fired, "{LOOP_FIRE} was not checked");
+    assert!(market_checked, "{MARKET_SEARCH} was not checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
 
@@ -2639,6 +2666,141 @@ fn lr11_loop_fire_exception_rejects_planted_widening() {
     ] {
         assert!(
             !loop_fire_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
+            "missed {extra}"
+        );
+    }
+}
+
+const MARKET_FETCH_CURL_SIGNATURE: &str =
+    "fn fetch_registry_curl() -> std::io::Result<std::process::Output>";
+const MARKET_FETCH_CURL: &str = r#"fn fetch_registry_curl() -> std::io::Result<std::process::Output> {
+    let out = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            "60",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--no-progress-meter",
+            "https://openwiz.dev/market/registry.json",
+        ])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output();
+    out
+}"#;
+
+const MARKET_PROBE_GH_SIGNATURE: &str =
+    "fn probe_gh_auth_status() -> std::io::Result<std::process::ExitStatus>";
+const MARKET_PROBE_GH: &str = r#"fn probe_gh_auth_status() -> std::io::Result<std::process::ExitStatus> {
+    let mut command = std::process::Command::new("gh");
+    command.args(["auth", "status"]).env_clear();
+    for name in ["PATH", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+}"#;
+
+fn market_source_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 2),
+            ("std::process::Command::new(\"/usr/bin/curl\")", 1),
+            ("std::process::Command::new(\"gh\")", 1),
+            ("process::{", 0),
+            ("fetch_registry_curl(", 2),
+            ("probe_gh_auth_status(", 2),
+            (".arg(", 0),
+            (".args(", 2),
+            (".env_clear(", 2),
+            (".env(", 1),
+            (".envs(", 0),
+            (".env_remove(", 0),
+            (".current_dir(", 0),
+            (".output(", 1),
+            (".status(", 1),
+            (".spawn(", 0),
+            (".exec(", 0),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        MARKET_FETCH_CURL_SIGNATURE,
+        MARKET_FETCH_CURL,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        MARKET_PROBE_GH_SIGNATURE,
+        MARKET_PROBE_GH,
+    );
+    problems
+}
+
+#[test]
+fn market_search_exception_rejects_planted_widening() {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_SEARCH))
+        .expect("market.rs source");
+    let code = l3_compact(&source);
+    assert_eq!(market_source_problems(&code), Vec::<String>::new());
+    for (from, to) in [
+        ("\"--max-time\",\"60\"", "\"--max-time\",\"120\""),
+        ("\"--no-progress-meter\",", "\"--no-progress-meter\",\"--location\","),
+        (
+            "\"https://openwiz.dev/market/registry.json\"",
+            "\"https://example.invalid/market/registry.json\"",
+        ),
+        (
+            "\"https://openwiz.dev/market/registry.json\"",
+            "\"https://openwiz.dev/other.json\"",
+        ),
+        ("\"=https\"", "\"=http\""),
+        (
+            "\"https://openwiz.dev/market/registry.json\"",
+            "\"http://openwiz.dev/market/registry.json\"",
+        ),
+        ("[\"auth\",\"status\"]", "[\"auth\",\"token\"]"),
+        ("[\"auth\",\"status\"]", "[\"api\",\"user\"]"),
+        ("[\"auth\",\"status\"]", "[\"auth\",\"status\",\"--show-token\"]"),
+        (".stdout(std::process::Stdio::null())", ""),
+        (".stderr(std::process::Stdio::null())", ""),
+        (".env_clear()", ""),
+        (
+            "\"GH_CONFIG_DIR\"",
+            "\"GH_CONFIG_DIR\",\"GH_TOKEN\"",
+        ),
+    ] {
+        let planted = l3_plant(&code, from, to);
+        assert!(
+            !market_source_problems(&planted).is_empty(),
+            "missed {from} -> {to}"
+        );
+    }
+    for extra in [
+        r#"fn extra() { let _ = std::process::Command::new("/bin/sh").status(); }"#,
+        r#"use std::process::Command as C; fn extra() { let _ = C::new("/bin/sh").status(); }"#,
+        r#"use std::process::{Command as C}; fn extra() { let _ = C::new("/bin/sh"); }"#,
+        r#"fn extra() { let _ = fetch_registry_curl(); }"#,
+        r#"fn extra() { let _ = probe_gh_auth_status(); }"#,
+    ] {
+        assert!(
+            !market_source_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
             "missed {extra}"
         );
     }

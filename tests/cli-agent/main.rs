@@ -33,6 +33,7 @@ mod loop_export;
 mod loop_fire;
 mod loop_new;
 mod loop_plan;
+mod market;
 mod loop_t3;
 mod loop_validate;
 mod models;
