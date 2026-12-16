@@ -186,16 +186,21 @@ fn owned(body: &str, default_repo: &str) -> BTreeSet<Claim> {
     let mut fence = None;
     let mut comment = false;
     for line in body.lines() {
-        let trimmed = line.trim();
+        let start = line.trim_start_matches(' ');
+        let fence_line = if line.len() - start.len() <= 3 {
+            start.trim_end()
+        } else {
+            ""
+        };
         if let Some((marker, length)) = fence {
-            if trimmed.len() >= length && trimmed.trim_matches(marker).is_empty() {
+            if fence_line.len() >= length && fence_line.trim_matches(marker).is_empty() {
                 fence = None;
             }
             continue;
         }
-        if !comment && let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
-            let tail = trimmed.trim_start_matches(marker);
-            let length = trimmed.len() - tail.len();
+        if !comment && let Some(marker @ ('`' | '~')) = fence_line.chars().next() {
+            let tail = fence_line.trim_start_matches(marker);
+            let length = fence_line.len() - tail.len();
             if length >= 3 && (marker == '~' || !tail.contains('`')) {
                 fence = Some((marker, length));
                 continue;
@@ -225,9 +230,15 @@ fn owned(body: &str, default_repo: &str) -> BTreeSet<Claim> {
             continue;
         };
         let repo = bullet
-            .split_once(" in `")
-            .and_then(|(_, s)| s.split_once('`'))
-            .map_or(default_repo, |(r, _)| r);
+            .match_indices("in `")
+            .find_map(|(i, prefix)| {
+                if bullet[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                    return None;
+                }
+                let (repo, _) = bullet[i + prefix.len()..].split_once('`')?;
+                (!repo.is_empty()).then_some(repo)
+            })
+            .unwrap_or(default_repo);
         let mut parts = bullet.split('`');
         let mut depth = 0usize;
         while let (Some(text), Some(path)) = (parts.next(), parts.next()) {
