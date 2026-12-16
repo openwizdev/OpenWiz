@@ -935,6 +935,34 @@ class Teardown(FixtureCase):
                 self.assertEqual(self.call_list(), [])
 
 
+class ParallelRunner(unittest.TestCase):
+    def test_buckets_cover_discovery_once_and_start_slow_tests_apart(self):
+        self.assertIn('plan_buckets', globals())
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = [case.id().removeprefix(__name__ + '.') for group in suite for case in group]
+        names = collect_test_names(suite)
+        buckets = plan_buckets(names)
+        self.assertGreaterEqual(len(buckets), 2)
+        self.assertCountEqual([name for bucket in buckets for name in bucket], expected)
+        self.assertEqual(len(expected), len(set(expected)))
+        self.assertEqual(len(SLOW_TESTS), 8)
+        self.assertEqual([bucket[0] for bucket in buckets[:8]], list(SLOW_TESTS))
+        self.assertEqual(plan_buckets([]), [])
+        self.assertEqual(plan_buckets(['a']), [['a']])
+        self.assertEqual(plan_buckets(['a', 'b', 'c'], 2), [['a', 'c'], ['b']])
+
+    def test_only_a_complete_successful_bucket_counts(self):
+        self.assertIn('verify_bucket_result', globals())
+        ok = 'Ran 2 tests in 0.123s\n\nOK\n'
+        self.assertTrue(verify_bucket_result(0, '..\n' + ok, 2))
+        self.assertTrue(verify_bucket_result(0, 'Ran 1 test in 1.0s\n\nOK', 1))
+        for code, report, count in ((1, ok, 2), (-15, ok, 2), (0, '', 2),
+                                    (0, ok[:-3], 2), (0, ok.rstrip() + ' (skipped=1)', 2),
+                                    (0, ok, 3), (0, ok, 1), (0, ok + 'aborted', 2)):
+            with self.subTest(code=code, report=report, count=count):
+                self.assertFalse(verify_bucket_result(code, report, count))
+
+
 def runpy_path(name):
     import runpy
     return runpy.run_path(str(RUNNER.with_name(name)))
