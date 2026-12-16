@@ -864,8 +864,8 @@ class Templates(unittest.TestCase):
 
         with ThreadPoolExecutor(2) as pool:
             first, second = pool.map(build, range(2))
-        self.assertIsNotNone(_WORLD_TEMPLATE)
-        self.assertIsNotNone(_READY_TEMPLATE)
+        self.assertIsNotNone(globals().get('_WORLD_TEMPLATE'))
+        self.assertIsNotNone(globals().get('_READY_TEMPLATE'))
         self.assertEqual(first.made, second.made)
         self.assertNotEqual(first.helper.tmp.name, second.helper.tmp.name)
         first.helper.tmp.cleanup()

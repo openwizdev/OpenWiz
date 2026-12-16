@@ -627,7 +627,7 @@ class ReleaseCheck(unittest.TestCase):
     def test_check_worker_rechecks_fixture_tools_and_retries_with_original_plan(self):
         plan = self.plan.read_bytes()
         self.assertEqual(self.check().returncode, 0)
-        worker = getattr(_WORKERS, "proc", None)
+        worker = getattr(globals().get("_WORKERS"), "proc", None)
         if sys.platform.startswith("linux"):
             self.assertIsNotNone(worker)
         policy = self.cli.parent.parent / "privacy-check/check.py"
