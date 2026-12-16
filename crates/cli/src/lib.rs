@@ -9,7 +9,6 @@ use openwiz_core::json_once;
 pub mod loop_files;
 pub mod loops;
 pub mod models;
-pub mod persona;
 pub mod receipt;
 pub mod response;
 mod settings;
