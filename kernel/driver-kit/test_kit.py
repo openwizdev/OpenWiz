@@ -262,7 +262,9 @@ def run(argv, split):
     if set(split) - set(names):
         print('the split names no test: %s' % ', '.join(sorted(set(split) - set(names))), file=sys.stderr)
         return 1
-    todo = [(n, '%d/%d' % (k, split[n])) for n in sorted(split, key=split.get, reverse=True) for k in range(split[n])]
+    groups = sorted(split, key=split.get, reverse=True)
+    todo = [(n, '%d/%d' % (k, split[n])) for k in range(max(split.values(), default=0))
+            for n in groups if k < split[n]]
     todo += [(n, '') for n in names if n not in split]
     if argv[1:] == ['--plan']:
         print('\n'.join(json.dumps(unit) for unit in todo))
