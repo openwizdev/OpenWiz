@@ -384,9 +384,6 @@ fn k1_read_only_check_refuses_a_planted_gh_write() {
     });
 }
 
-// catches: the preview re-filtering record authors case-sensitively after the
-// graph's case-insensitive check, so a record author whose login GitHub returns
-// with capitals loses its leases and its reap candidate end to end (R3).
 #[test]
 fn k1_tick_keeps_leases_from_a_capitalised_record_author_login() {
     let (issues, prs, mut comments, _) = lease_world(true);
