@@ -111,27 +111,47 @@ export function parseTar(buf) {
   throw new LauncherError('archive: missing end-of-archive marker');
 }
 
-export function verifyMembers(members, manifest, { version, target }) {
+function parseMode(raw, label) {
+  if (typeof raw !== 'string' || !/^[0-7]{3,4}$/.test(raw)) {
+    throw new LauncherError(`${label}: invalid octal mode ${JSON.stringify(raw)}`);
+  }
+  return parseInt(raw, 8) & 0o7777;
+}
+
+function validateManifestAssets(manifest, { version, target }) {
+  if (!manifest || typeof manifest !== 'object') {
+    throw new LauncherError('manifest: not an object');
+  }
   if (manifest.schema !== 'openwiz.install.v1' || manifest.setup_api !== 1) {
     throw new LauncherError('manifest: not an openwiz.install.v1 manifest with setup API 1');
   }
   if (manifest.version !== version || manifest.target !== target) {
     throw new LauncherError(`manifest: describes ${manifest.version}/${manifest.target}, expected ${version}/${target}`);
   }
+  if (!Array.isArray(manifest.assets)) throw new LauncherError('manifest: assets must be an array');
   const assets = new Map();
-  for (const a of manifest.assets ?? []) {
+  for (const a of manifest.assets) {
+    if (!a || typeof a !== 'object') throw new LauncherError('manifest: malformed asset entry');
     if (assets.has(a.path)) throw new LauncherError(`manifest: duplicate asset ${a.path}`);
-    if (!(a.path === 'openwiz' || a.path.startsWith('runtime/')) || !safePath(a.path)) {
+    if (!(a.path === 'openwiz' || (typeof a.path === 'string' && a.path.startsWith('runtime/'))) || !safePath(a.path)) {
       throw new LauncherError(`manifest: asset ${a.path} is outside openwiz and runtime/`);
     }
-    assets.set(a.path, a);
+    if (!Number.isInteger(a.bytes) || a.bytes < 0) {
+      throw new LauncherError(`manifest: invalid byte count for ${a.path}`);
+    }
+    assets.set(a.path, { ...a, parsedMode: parseMode(a.mode, `manifest: ${a.path}`) });
   }
   if (!assets.has('openwiz')) throw new LauncherError('manifest: no openwiz program');
+  return assets;
+}
+
+export function verifyMembers(members, manifest, { version, target }) {
+  const assets = validateManifestAssets(manifest, { version, target });
   for (const m of members) {
     const a = assets.get(m.path);
     if (!a) throw new LauncherError(`archive: member ${m.path} is not listed in the manifest`);
     if (m.data.length !== a.bytes) throw new LauncherError(`archive: ${m.path} size differs from the manifest`);
-    if (m.mode !== parseInt(a.mode, 8)) throw new LauncherError(`archive: ${m.path} mode differs from the manifest`);
+    if (m.mode !== a.parsedMode) throw new LauncherError(`archive: ${m.path} mode differs from the manifest`);
     verifyDigest(m.data, a.sha256, `archive: ${m.path}`);
   }
   if (members.length !== assets.size) throw new LauncherError('archive: manifest lists files the archive lacks');
@@ -155,16 +175,61 @@ async function download(url, fetchImpl) {
   return Buffer.from(await res.arrayBuffer());
 }
 
+function verifyCachedTree(dir, assets) {
+  const allowedDirs = new Set();
+  for (const rel of assets.keys()) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i++) allowedDirs.add(parts.slice(0, i).join('/'));
+  }
+  const seen = new Set();
+  const walk = (absDir, relPrefix) => {
+    for (const entry of fs.readdirSync(absDir)) {
+      if (!relPrefix && (entry === MARKER || entry === MANIFEST_COPY)) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry}` : entry;
+      const full = path.join(absDir, entry);
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) return false;
+      if (st.isDirectory()) {
+        if (!allowedDirs.has(rel)) return false;
+        if (!walk(full, rel)) return false;
+      } else if (st.isFile()) {
+        const asset = assets.get(rel);
+        if (!asset) return false;
+        if (st.size !== asset.bytes) return false;
+        if ((st.mode & 0o7777) !== asset.parsedMode) return false;
+        verifyDigest(fs.readFileSync(full), asset.sha256, `cached ${rel}`, asset.bytes);
+        seen.add(rel);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  return walk(dir, '') && seen.size === assets.size;
+}
+
 function readMarker(dir, release, target) {
   try {
-    const marker = JSON.parse(fs.readFileSync(path.join(dir, MARKER), 'utf8'));
+    if (!fs.lstatSync(dir).isDirectory()) return null;
+    const markerPath = path.join(dir, MARKER);
+    const manifestPath = path.join(dir, MANIFEST_COPY);
+    if (!fs.lstatSync(markerPath).isFile() || !fs.lstatSync(manifestPath).isFile()) return null;
+    const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
     const pin = release.targets[target];
-    if (marker.archive_sha256 !== pin.archive.sha256 || marker.manifest_sha256 !== pin.manifest.sha256) return null;
-    const manifestBuf = fs.readFileSync(path.join(dir, MANIFEST_COPY));
+    if (
+      marker.version !== release.version ||
+      marker.target !== target ||
+      marker.archive_sha256 !== pin.archive.sha256 ||
+      marker.manifest_sha256 !== pin.manifest.sha256
+    ) {
+      return null;
+    }
+    const manifestBuf = fs.readFileSync(manifestPath);
     verifyDigest(manifestBuf, pin.manifest.sha256, 'cached manifest');
     const manifest = JSON.parse(manifestBuf.toString('utf8'));
-    const program = manifest.assets.find((a) => a.path === 'openwiz');
-    verifyDigest(fs.readFileSync(path.join(dir, 'openwiz')), program.sha256, 'cached openwiz program');
+    if (manifest.archive !== pin.archive.name || manifest.archive_sha256 !== pin.archive.sha256) return null;
+    const assets = validateManifestAssets(manifest, { version: release.version, target });
+    if (!verifyCachedTree(dir, assets)) return null;
     return path.join(dir, 'openwiz');
   } catch {
     return null;
@@ -194,6 +259,7 @@ export async function ensureInstalled({ release, target, cacheRoot, fetchImpl = 
 
   fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
   const staging = `${dir}.staging-${process.pid}-${randomBytes(4).toString('hex')}`;
+  let backup = null;
   try {
     fs.mkdirSync(staging, { mode: 0o700 });
     for (const m of members) {
@@ -213,10 +279,37 @@ export async function ensureInstalled({ release, target, cacheRoot, fetchImpl = 
       }),
       { mode: 0o600 },
     );
-    fs.rmSync(dir, { recursive: true, force: true });
+    let hasExisting = false;
+    try {
+      fs.lstatSync(dir);
+      hasExisting = true;
+    } catch {}
+    if (hasExisting) {
+      backup = `${dir}.old-${process.pid}-${randomBytes(4).toString('hex')}`;
+      fs.renameSync(dir, backup);
+    }
     fs.renameSync(staging, dir);
+    if (backup) {
+      try {
+        fs.rmSync(backup, { recursive: true, force: true });
+      } catch {}
+    }
   } catch (err) {
     fs.rmSync(staging, { recursive: true, force: true });
+    if (backup) {
+      let restored = false;
+      if (!fs.existsSync(dir)) {
+        try {
+          fs.renameSync(backup, dir);
+          restored = true;
+        } catch {}
+      }
+      if (!restored) {
+        try {
+          fs.rmSync(backup, { recursive: true, force: true });
+        } catch {}
+      }
+    }
     const raced = readMarker(dir, release, target);
     if (raced) return raced;
     throw err;

@@ -14,7 +14,7 @@ Browse verified drivers, harnesses and skills at [openwiz.dev/market?ref=npm](ht
 
 - **Pinned checksums.** `lib/release.json` pins the SHA-256 of each target's archive and install manifest from that release's `SHA256SUMS`, cross-checked against GitHub's reported asset digests before publishing.
 - **The whole archive.** The archive's byte length and SHA-256 must match before it is opened. Every file inside must be a regular file listed in the release's `openwiz.install.v1` manifest, with the listed size, mode and SHA-256. Links, directories, PAX or GNU headers, absolute paths, `..` and unlisted or missing files are refused, and nothing is installed.
-- **The cache.** Each run re-hashes the cached `openwiz` program. If it changed, the release is downloaded and checked again.
+- **The cache.** Each run verifies every cached manifest-listed regular file's byte length, SHA-256 and file mode (and rejects symlinks or stray files). If anything changed or is missing, the release is downloaded and staged again.
 
 ## Supported computers
 
