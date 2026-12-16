@@ -210,10 +210,19 @@ SPLIT = {'Kit.test_each_planted_key_driver_fails_with_its_own_line': 8,
          'Kit.test_a_child_that_lives_only_during_one_call_is_seen_for_each_of_start_wake_and_stop': 6,
          'Kit.test_a_relative_script_without_a_prefix_or_behind_a_decoy_is_scanned_on_linux_and_macos': 4,
          'Kit.test_on_macos_a_key_in_an_argument_or_another_variable_is_caught': 4,
+         'Kit.test_key_host_option_preserves_every_key_check_refusal': 3,
+         'Kit.test_each_key_host_effort_driver_prints_its_own_start_line': 2,
+         'Kit.test_without_proc_as_on_macos_the_template_passes_all_five': 2,
          'Kit.test_a_script_whose_path_holds_a_space_is_scanned_on_linux_and_macos': 2,
          'Kit.test_each_planted_driver_fails_its_check': 2,
          'Kit.test_each_status_contract_credential_format_is_caught': 2,
          'Kit.test_a_child_living_only_during_the_main_start_is_watched_in_every_effort_form_on_linux_and_macos': 2}
+SLOW = {
+    'Kit.test_key_host_option_passes_fixture_driver_from_own_entry_file',
+    'Kit.test_refusals_include_next_across_version_schema_start_wake_and_stop',
+    'Kit.test_the_parallel_run_fails_when_a_worker_fails_hangs_or_leaves_without_finishing_its_test',
+    'Kit.test_without_proc_or_the_runs_visible_environment_stop_and_token_fail_unverified',
+}
 SHARE = os.environ.pop('KIT_SHARE', '')
 WORKER_SECONDS = 900
 
@@ -236,13 +245,20 @@ def test_names(suite):
             yield test.id().partition('.')[2]
 
 
+def default_jobs(cpus=None):
+    if cpus is None:
+        cpus = os.cpu_count() or 1
+    return min(12, max(4, cpus * 3))
+
+
 def run(argv, split):
     main = sys.modules['__main__']
     if argv[1:2] == ['--one'] and len(argv) == 3:
         unittest.main(module=main, argv=[argv[0], argv[2]], verbosity=2)
     if argv[1:] not in ([], ['--plan']):
         unittest.main(module=main, argv=argv, verbosity=2)
-    names = sorted(test_names(unittest.defaultTestLoader.loadTestsFromModule(main)))
+    names = test_names(unittest.defaultTestLoader.loadTestsFromModule(main))
+    names = sorted(names, key=lambda name: (name not in SLOW, name))
     if set(split) - set(names):
         print('the split names no test: %s' % ', '.join(sorted(set(split) - set(names))), file=sys.stderr)
         return 1
@@ -251,7 +267,7 @@ def run(argv, split):
     if argv[1:] == ['--plan']:
         print('\n'.join(json.dumps(unit) for unit in todo))
         return 0
-    jobs, lock, failed, units, begun = int(os.environ.get('KIT_JOBS') or os.cpu_count() or 1), threading.Lock(), [], \
+    jobs, lock, failed, units, begun = int(os.environ.get('KIT_JOBS') or default_jobs()), threading.Lock(), [], \
         iter(todo), time.monotonic()
 
     def work():
@@ -1399,7 +1415,7 @@ class Kit(unittest.TestCase):
             self.assertEqual(len(f.read().split()), 1, "the kit's cleanup stop did not run")
 
     def test_each_key_host_effort_driver_prints_its_own_start_line(self):
-        for name, lines in EFFORT_KEY.items():
+        for name, lines in share(EFFORT_KEY.items()):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -1505,23 +1521,21 @@ class Kit(unittest.TestCase):
                 self.assertEqual(kit.holds_template_command(driver), held)
 
     def test_without_proc_as_on_macos_the_template_passes_all_five(self):
-        macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable}
-        self.assertEqual(self.kit(TEMPLATE, os.path.join(NO_PROC, 'python3'), **macos)[:2],
-                         (0, template_expected()[0]))
-        for name in ('stop-leaves-run', 'token-in-env'):
-            with self.subTest(name):
+        cases = [
+            (TEMPLATE, {}, (0, template_expected()[0])),
+            (os.path.join(FIXTURES, 'planted', 'stop-leaves-run'), {}, (1, PLANTED['stop-leaves-run'])),
+            (os.path.join(FIXTURES, 'planted', 'token-in-env'), {}, (1, PLANTED['token-in-env'])),
+            (os.path.join(FIXTURES, 'planted', 'token-in-env'), {'GH_TOKEN': 'Bearer ' + TOKEN[4:]},
+             (1, PLANTED['token-in-env'])),
+        ]
+        for driver, extra_env, expected in share(cases):
+            with self.subTest(driver=driver, spaced=bool(extra_env)):
                 self.tearDown()
                 self.setUp()
-                macos['PATH'] = NO_PROC + os.pathsep + self.env['PATH']
-                code, out, err = self.kit(os.path.join(FIXTURES, 'planted', name), os.path.join(NO_PROC, 'python3'),
-                                          **macos)
-                self.assertEqual((code, out), (1, PLANTED[name]), err)
-        self.tearDown()
-        self.setUp()
-        spaced = dict(macos, PATH=NO_PROC + os.pathsep + self.env['PATH'], GH_TOKEN='Bearer ' + TOKEN[4:])
-        code, out, err = self.kit(os.path.join(FIXTURES, 'planted', 'token-in-env'), os.path.join(NO_PROC, 'python3'),
-                                  **spaced)
-        self.assertEqual((code, out), (1, PLANTED['token-in-env']), err)
+                code, out, err = self.kit(driver, os.path.join(NO_PROC, 'python3'),
+                                          PATH=NO_PROC + os.pathsep + self.env['PATH'],
+                                          NO_PROC_PYTHON=sys.executable, **extra_env)
+                self.assertEqual((code, out), expected, err)
 
     def test_without_proc_as_on_macos_a_driver_whose_run_stays_in_the_kits_group_passes_all_five(self):
         macos = {'PATH': NO_PROC + os.pathsep + self.env['PATH'], 'NO_PROC_PYTHON': sys.executable,
@@ -1984,7 +1998,7 @@ class Kit(unittest.TestCase):
              None,
              "names EXAMPLEHOST_API_KEY, the key's variable"),
         ]
-        for label, mutate, setup, want in cases:
+        for label, mutate, setup, want in share(cases):
             with self.subTest(label):
                 self.tearDown()
                 self.setUp()
@@ -2114,7 +2128,6 @@ class Kit(unittest.TestCase):
                 self.assertEqual([c for c, _ in cases], list('0123456'), 'a failure stopped the other workers')
 
     def test_default_jobs_bounds_parallelism_for_subprocess_waits(self):
-        self.assertTrue(callable(globals().get('default_jobs')), 'missing worker default')
         for cpus, jobs in ((1, 4), (2, 6), (3, 9), (4, 12), (8, 12)):
             self.assertEqual(default_jobs(cpus), jobs, cpus)
 
@@ -2122,16 +2135,17 @@ class Kit(unittest.TestCase):
         p = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--plan'], env=self.env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
+        units = list(map(json.loads, p.stdout.splitlines()))
         plan = {}
-        for name, part in map(json.loads, p.stdout.splitlines()):
+        for name, part in units:
             plan.setdefault(name, []).append(part)
         self.assertEqual(sorted(plan), sorted([c.__name__ + '.' + n for c in (Kit, AdapterTestHelpers)
-                                               for n in unittest.defaultTestLoader.getTestCaseNames(c)]))
+                                               for n in unittest.TestLoader().getTestCaseNames(c)]))
         split = {name: parts for name, parts in plan.items() if parts != ['']}
+        self.assertEqual({name for name, part in units[:len(split)]}, set(split), 'spread first shares')
         self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 2, 2, 3, 4, 4, 6, 8], 'the split tests')
         singles = [name for name in plan if name not in split]
-        self.assertLess(singles.index('Kit.test_without_proc_or_the_runs_visible_environment_stop_and_token_fail_unverified'),
-                        singles.index('Kit.test_default_jobs_bounds_parallelism_for_subprocess_waits'))
+        self.assertEqual(set(singles[:4]), SLOW)
         for name, parts in split.items():
             self.assertEqual(parts, ['%d/%d' % (k, len(parts)) for k in range(len(parts))], name)
 
