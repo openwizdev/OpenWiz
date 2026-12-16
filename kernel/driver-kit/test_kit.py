@@ -227,8 +227,20 @@ SHARE = os.environ.pop('KIT_SHARE', '')
 WORKER_SECONDS = 900
 
 
+def _available_cpus(cgroup='/sys/fs/cgroup/cpu.max'):
+    detected = os.cpu_count() or 1
+    try:
+        with open(cgroup) as f:
+            quota, period = f.read().split()
+        if quota != 'max' and int(period) > 0:
+            detected = min(detected, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return detected
+
+
 def default_jobs(cpus=None):
-    return min(12, max(4, (cpus if cpus is not None else (os.cpu_count() or 1)) * 3))
+    return min(8, max(1, cpus if cpus is not None else _available_cpus()))
 
 
 def share(cases):
@@ -1004,8 +1016,8 @@ class Kit(unittest.TestCase):
 
     def test_a_detached_worker_from_the_unsupported_effort_probe_fails_the_leftover_check(self):
         cases = [('linux', sys.executable, '0'),
-                 ('macos', os.path.join(NO_PROC, 'python3'), '0.15')] if os.path.isdir('/proc/self') else [
-            ('macos', sys.executable, '0.15')]
+                 ('macos', os.path.join(NO_PROC, 'python3'), '0.75')] if os.path.isdir('/proc/self') else [
+            ('macos', sys.executable, '0.75')]
         for label, python, delay in cases:
             with self.subTest(label):
                 self.tearDown()
@@ -2149,11 +2161,27 @@ class Kit(unittest.TestCase):
                          'catches: heavy unsplit tests falling back to the alphabetical tail of --plan')
 
     def test_default_jobs_oversubscribes_with_floor_and_ceiling(self):
-        catches = 'catches: under-subscribing the default worker cap or breaking explicit KIT_JOBS overrides'
-        for cpus, want in ((0, 4), (1, 4), (2, 6), (4, 12), (8, 12)):
+        from unittest.mock import patch
+
+        catches = 'catches: oversubscribing the CPU quota or breaking explicit KIT_JOBS overrides'
+        for cpus, want in ((0, 1), (1, 1), (2, 2), (4, 4), (8, 8), (16, 8)):
             with self.subTest(cpus=cpus):
                 self.assertEqual(default_jobs(cpus), want, catches)
-        want_default = min(12, max(4, (os.cpu_count() or 1) * 3))
+        limit = os.path.join(self.folder, 'cpu.max')
+        with patch.object(os, 'cpu_count', return_value=6):
+            self.assertEqual(_available_cpus(limit), 6)
+            for value, want in (('', 6), ('bad quota', 6), ('200000 0', 6), ('max 100000', 6),
+                                ('800000 100000', 6), ('50000 100000', 1), ('250000 100000', 2),
+                                ('200000 100000', 2)):
+                with self.subTest(value=value):
+                    with open(limit, 'w') as f:
+                        f.write(value)
+                    self.assertEqual(_available_cpus(limit), want, catches)
+                    with open(limit) as f:
+                        self.assertEqual(f.read(), value)
+        with patch.object(os, 'cpu_count', return_value=None):
+            self.assertEqual(_available_cpus(limit), 1)
+        want_default = min(8, _available_cpus())
         self.assertEqual(default_jobs(), want_default, catches)
         for override, want in ((None, want_default), ('', want_default), ('2', 2)):
             with self.subTest(override=override):
