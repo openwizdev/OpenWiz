@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,17 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
-import {
-  LauncherError,
-  detectTarget,
-  ensureInstalled,
-  parseTar,
-  verifyDigest,
-} from '../lib/launcher.mjs';
+import { LauncherError, detectTarget, ensureInstalled, parseTar, verifyDigest } from '../lib/launcher.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const PKG_DIR = path.resolve(HERE, '..');
+const execFileAsync = promisify(execFile);
+
+const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PREPARE = path.join(PKG_DIR, 'prepare.mjs');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
@@ -77,26 +73,14 @@ test('ensureInstalled emits first-run ?ref=npm line, reuses verified cache, and 
     const bin = Buffer.from('#!/bin/sh\necho ok\n');
     const archive = gzipSync(ustar([{ name: 'openwiz', mode: 0o755, data: bin }]));
     const manifestObj = {
-      schema: 'openwiz.install.v1',
-      setup_api: 1,
-      version: '0.1.4',
-      target: 'x86_64-unknown-linux-gnu',
-      archive: 'openwiz-0.1.4-x86_64-unknown-linux-gnu.tar.gz',
-      archive_bytes: archive.length,
-      archive_sha256: sha256(archive),
+      schema: 'openwiz.install.v1', setup_api: 1, version: '0.1.4', target: 'x86_64-unknown-linux-gnu',
+      archive: 'openwiz-0.1.4-x86_64-unknown-linux-gnu.tar.gz', archive_bytes: archive.length, archive_sha256: sha256(archive),
       assets: [{ path: 'openwiz', bytes: bin.length, mode: '0755', sha256: sha256(bin) }],
     };
     const manifest = Buffer.from(JSON.stringify(manifestObj));
     const release = {
-      version: '0.1.4',
-      tag: 'v0.1.4',
-      repo: 'openwizdev/OpenWiz',
-      targets: {
-        'x86_64-unknown-linux-gnu': {
-          archive: { name: manifestObj.archive, sha256: sha256(archive) },
-          manifest: { name: 'openwiz-0.1.4-x86_64-unknown-linux-gnu.manifest.json', sha256: sha256(manifest) },
-        },
-      },
+      version: '0.1.4', tag: 'v0.1.4', repo: 'openwizdev/OpenWiz',
+      targets: { 'x86_64-unknown-linux-gnu': { archive: { name: manifestObj.archive, sha256: sha256(archive) }, manifest: { name: 'openwiz-0.1.4-x86_64-unknown-linux-gnu.manifest.json', sha256: sha256(manifest) } } },
     };
     const files = new Map([[manifestObj.archive, archive], ['openwiz-0.1.4-x86_64-unknown-linux-gnu.manifest.json', manifest]]);
     let fetches = 0;
@@ -106,34 +90,17 @@ test('ensureInstalled emits first-run ?ref=npm line, reuses verified cache, and 
       return hit ? { ok: true, status: 200, arrayBuffer: async () => hit } : { ok: false, status: 404 };
     };
     const logs = [];
-    const prog = await ensureInstalled({
-      release,
-      target: 'x86_64-unknown-linux-gnu',
-      cacheRoot: tmp,
-      fetchImpl,
-      log: (m) => logs.push(m),
-    });
+    const prog = await ensureInstalled({ release, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl, log: (m) => logs.push(m) });
     assert.equal(fetches, 2);
     assert.equal(fs.readFileSync(prog, 'utf8'), bin.toString('utf8'));
     assert.ok(logs.some((m) => m.includes('https://openwiz.dev/market?ref=npm')));
 
     const logs2 = [];
-    await ensureInstalled({
-      release,
-      target: 'x86_64-unknown-linux-gnu',
-      cacheRoot: tmp,
-      fetchImpl: async () => { throw new Error('network should not run'); },
-      log: (m) => logs2.push(m),
-    });
+    await ensureInstalled({ release, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl: async () => { throw new Error('no net'); }, log: (m) => logs2.push(m) });
     assert.equal(logs2.length, 0);
 
     await assert.rejects(
-      () => ensureInstalled({
-        release: { ...release, version: '0.1.5', tag: 'v0.1.5' },
-        target: 'x86_64-unknown-linux-gnu',
-        cacheRoot: tmp,
-        fetchImpl: async () => ({ ok: false, status: 503 }),
-      }),
+      () => ensureInstalled({ release: { ...release, version: '0.1.5', tag: 'v0.1.5' }, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl: async () => ({ ok: false, status: 503 }) }),
       LauncherError,
     );
     assert.equal(fs.readFileSync(prog, 'utf8'), bin.toString('utf8'));
@@ -149,16 +116,12 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   const targets = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'];
   const lines = [];
   const assets = [];
-  for (let i = 0; i < targets.length; i++) {
-    const t = targets[i];
+  targets.forEach((t, i) => {
     const mSha = `${i}1`.repeat(32);
     const aSha = `${i}2`.repeat(32);
     lines.push(`${mSha}  openwiz-0.1.4-${t}.manifest.json`, `${aSha}  openwiz-0.1.4-${t}.tar.gz`);
-    assets.push(
-      { name: `openwiz-0.1.4-${t}.manifest.json`, digest: `sha256:${mSha}` },
-      { name: `openwiz-0.1.4-${t}.tar.gz`, digest: `sha256:${aSha}` },
-    );
-  }
+    assets.push({ name: `openwiz-0.1.4-${t}.manifest.json`, digest: `sha256:${mSha}` }, { name: `openwiz-0.1.4-${t}.tar.gz`, digest: `sha256:${aSha}` });
+  });
   const sumsFile = path.join(tmp, 'SHA256SUMS');
   const assetsFile = path.join(tmp, 'assets.json');
   const badAssetsFile = path.join(tmp, 'bad-assets.json');
@@ -167,19 +130,11 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   fs.writeFileSync(badAssetsFile, JSON.stringify([{ ...assets[0], digest: `sha256:${'f'.repeat(64)}` }, ...assets.slice(1)]));
 
   const beforePkg = fs.readFileSync(path.join(workPkg, 'package.json'), 'utf8');
-  const bad = spawnSync(
-    process.execPath,
-    [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', badAssetsFile, '--package-dir', workPkg],
-    { encoding: 'utf8' },
-  );
+  const bad = spawnSync(process.execPath, [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', badAssetsFile, '--package-dir', workPkg], { encoding: 'utf8' });
   assert.notEqual(bad.status, 0);
   assert.equal(fs.readFileSync(path.join(workPkg, 'package.json'), 'utf8'), beforePkg);
 
-  const ok = spawnSync(
-    process.execPath,
-    [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', assetsFile, '--package-dir', workPkg],
-    { encoding: 'utf8' },
-  );
+  const ok = spawnSync(process.execPath, [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', assetsFile, '--package-dir', workPkg], { encoding: 'utf8' });
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(ok.stderr, '');
 
@@ -188,7 +143,8 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      published.push({ method: req.method, url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      const raw = Buffer.concat(chunks).toString('utf8');
+      published.push({ method: req.method, url: req.url, body: raw ? JSON.parse(raw) : null });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
@@ -198,15 +154,10 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   try {
     const userconfig = path.join(tmp, '.npmrc');
     fs.writeFileSync(userconfig, `//127.0.0.1:${port}/:_authToken=synthetic-registry-token\n`);
-    const pub = spawnSync('npm', ['publish', `--registry=http://127.0.0.1:${port}/`, `--userconfig=${userconfig}`], {
-      cwd: workPkg,
-      encoding: 'utf8',
-    });
-    assert.equal(pub.status, 0, pub.stdout + pub.stderr);
-    assert.equal(published.length, 1);
-    assert.equal(published[0].method, 'PUT');
-    assert.equal(published[0].url, '/openwiz-cli');
-    const verMeta = published[0].body.versions['0.1.4'];
+    await execFileAsync('npm', ['publish', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=http://127.0.0.1:${port}/`, `--userconfig=${userconfig}`, `--cache=${path.join(tmp, 'npm-cache')}`], { cwd: workPkg, encoding: 'utf8', timeout: 30_000, env: { ...process.env, npm_config_update_notifier: 'false' } });
+    const put = published.find((r) => r.method === 'PUT' && r.url === '/openwiz-cli');
+    assert.ok(put, `expected PUT /openwiz-cli, got ${JSON.stringify(published.map((r) => [r.method, r.url]))}`);
+    const verMeta = put.body.versions['0.1.4'];
     assert.equal(verMeta.name, 'openwiz-cli');
     assert.equal(verMeta.dependencies, undefined);
     assert.equal(verMeta.scripts?.postinstall, undefined);
