@@ -1,0 +1,10 @@
+python3 -I kernel/records/model/test_model.py
+Ran 16 tests in 10.871s
+OK
+
+OPENWIZ_TEST_SERIAL=1 python3 -I kernel/records/model/test_model.py
+Ran 16 tests in 24.203s
+OK
+
+python3 -I kernel/records/model/model.py --writes fixed
+ok: fixed writes, current rules: P1 to P5 hold over 1403942 states
