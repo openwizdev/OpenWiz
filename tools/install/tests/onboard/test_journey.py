@@ -1520,8 +1520,6 @@ class ParallelRunner(unittest.TestCase):
                 self.assertGreater(len(calls), 0)
 
     def test_fake_gh_issue_view_fast_path_matches_fleet_gh_without_subprocesses(self):
-        # Catches: fake_gh.py spawning jq/FLEET_GH for revision.sh issue views,
-        # diverging in stdout/log/repo scoping, or failing to fall back on faults.
         j = Journey(self)
         j.plan(next(t['plan'] for t in JOURNEY['turns'] if 'plan' in t))
         j.world['issues'] += [
@@ -1573,8 +1571,6 @@ class ParallelRunner(unittest.TestCase):
                 self.assertEqual((rc, seen, fb_log.exists()), (want_rc, [argv], False))
 
     def test_stage_snapshot_export_restore_and_standalone_fallback(self):
-        # Catches: broken stage snapshot export/restore, previewed overwritten by
-        # later turns, replay(until=None) ignoring write_setup override, or bad ordering.
         mod = sys.modules[__name__]
         self.assertTrue(hasattr(mod, 'STAGE_PRODUCER') and hasattr(mod, 'STAGE_CONSUMERS'))
         sample_plan = ['DemoToInit.test_a', *mod.STAGE_CONSUMERS,
@@ -1619,14 +1615,12 @@ class ParallelRunner(unittest.TestCase):
             self.assertEqual(json.loads((stage_dir / 'previewed/meta.json').read_text())['calls'][-1]['returncode'], 12)
             self.assertEqual(json.loads((stage_dir / 'authorized/onboard.json').read_text())['launch']['state'], 'authorized')
             self.assertEqual(json.loads((stage_dir / 'started/onboard.json').read_text())['launch']['state'], 'started')
-            # Guard: custom write_setup on instance must bypass ONBOARD_LAUNCH_TEMPLATE.
             custom, called = Journey(self), []
             orig_write_setup = Journey.write_setup
             custom.write_setup = lambda val: (called.append(True), orig_write_setup(custom, val))
             with mock.patch.dict(os.environ, tpl_env, clear=False), mock.patch.object(Journey, 'tool', fake_tool):
                 custom.replay(until='launch')
             self.assertEqual(called, [True])
-            # Restore into a fresh Journey: setup_dir rewritten, 0o600 mode, real YES sees already started.
             with mock.patch.dict(os.environ, {'ONBOARD_STAGE_DIR': str(stage_dir)}, clear=False):
                 restored = Journey(self)
                 self.assertTrue(restored._restore_stage('started'))

@@ -1205,7 +1205,6 @@ class ParallelRunner(unittest.TestCase):
                 self.assertIn(needle, out.getvalue())
 
     def test_prioritize_journey_plan_front_loads_slow_tests(self):
-        # Catches: cold-consumer and Connect E2E tests dispatched in loader order.
         mod = sys.modules[__name__]
         self.assertTrue(hasattr(mod, 'prioritize_journey_plan'))
         heaviest = [
@@ -1219,8 +1218,6 @@ class ParallelRunner(unittest.TestCase):
         self.assertEqual(ordered[3:], ['OwnSettings.test_a', 'InstallJourney.test_z'])
 
     def test_templates_clone_published_and_installed_default_and_custom_state_root(self):
-        # Catches: template cloning breaking 0o700 modes, current symlink rewrite,
-        # custom --state-root layout, status verification, or standalone fallback.
         mod = sys.modules[__name__]
         self.assertTrue(hasattr(mod, 'build_journey_templates'))
         inst = InstallJourney()
@@ -1254,7 +1251,6 @@ class ParallelRunner(unittest.TestCase):
                 out_custom = io.StringIO()
                 self.assertEqual(entry().main(['status', '--root', str(c_custom.root), '--state-root', str(custom_state)],
                                               stdout=out_custom), 0, out_custom.getvalue())
-        # Fallback when template env vars are absent invokes real release().
         c_fb = Consumer(self)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('JOURNEY_PUBLISHED_TEMPLATE', None)
