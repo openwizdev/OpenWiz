@@ -229,7 +229,6 @@ impl TickReads {
                         &["pageInfo", "nodes"],
                     )?;
                     let nested = object(&refs["pageInfo"], &["hasNextPage"])?;
-                    // shortcut: nested connections stop at 100, page them when one issue or pull request has more than 100
                     if nested["hasNextPage"].as_bool() != Some(false) {
                         return Err("repository inventory incomplete");
                     }

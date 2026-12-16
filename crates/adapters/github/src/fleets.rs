@@ -750,7 +750,6 @@ fn bare_links(v: &Value, at: &str) -> Got<Value> {
 
 fn nested_done(v: &Value, at: &str) -> Got<()> {
     let f = object(v, at, &["hasNextPage"])?;
-    // shortcut: nested connections stop at 100, page them when one issue or pull request has more than 100
     if boolean(f[0], &format!("{at}.hasNextPage"))? {
         return bad(GapKind::Malformed, at, "a further page");
     }

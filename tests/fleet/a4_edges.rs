@@ -330,9 +330,7 @@ fn two_finished_pages_keep_rows_from_both() {
         &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/issues.json")).unwrap(),
     );
     let page2_issues: Vec<Value> = issues
-        .extract_if(.., |row| {
-            matches!(row["number"].as_u64(), Some(930 | 931 | 932))
-        })
+        .extract_if(.., |row| matches!(row["number"].as_u64(), Some(930..=932)))
         .collect();
     let mut prs = flat_pr_rows(
         &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/prs.json")).unwrap(),
@@ -860,8 +858,11 @@ fn scale_run_paced(
     assert_eq!(validate(&load_schema(), &doc), Vec::<String>::new());
     let calls = fake.invocations().len();
     if transport.is_some() {
-        // issues() and pull_requests() each resolve the repository before their page.
-        assert_eq!(source.answered.load(Ordering::SeqCst) + 2, calls);
+        let inventory_repo_views = 2;
+        assert_eq!(
+            source.answered.load(Ordering::SeqCst) + inventory_repo_views,
+            calls
+        );
     }
     let peak = source.peak.load(std::sync::atomic::Ordering::SeqCst);
     assert!(peak <= 4, "peak={peak}");
