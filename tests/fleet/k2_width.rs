@@ -97,6 +97,41 @@ fn tick(cmd: &mut std::process::Command, path: &Path, rows: &Value) -> Value {
 }
 
 #[test]
+fn k2_indented_examples_preserve_real_collisions() {
+    let (mut cmd, path, mut rows) = scenario("k2-indented");
+    rows[1]["body"] = json!("Example:\n    ```text\n    sample\n## Owned paths\n- `src/foo.rs`");
+    rows[2]["body"] = json!("## Owned paths\n- `src/foo.rs`");
+    rows[3]["body"] = json!("   ```text\n## Owned paths\n- `src/foo.rs`\n   ```");
+    assert_eq!(
+        tick(&mut cmd, &path, &rows)["collisions"],
+        json!([{"path":"src/foo.rs","tickets":[10,11]}])
+    );
+}
+
+#[test]
+fn k2_leading_repo_collides_only_with_the_qualified_ticket_after_retry() {
+    let (mut cmd, path, mut rows) = scenario("k2-leading-repo");
+    rows[1]["body"] = json!("## Owned paths\n- in `Synthetic/Other`: `src/foo.rs`");
+    rows[2]["body"] = json!("## Owned paths\n- `src/foo.rs`");
+    rows[3]["body"] = json!("## Owned paths\n- `src/foo.rs` in `synthetic/other`");
+    let keep = path.with_file_name("keep.txt");
+    fs::write(&keep, "unchanged").unwrap();
+    fs::write(&path, b"[").unwrap();
+    let failed = cmd.output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "read_failed");
+    assert!(error.get("width").is_none());
+    assert_eq!(fs::read(&path).unwrap(), b"[");
+    assert_eq!(
+        tick(&mut cmd, &path, &rows)["collisions"],
+        json!([{"path":"src/foo.rs","tickets":[10,12]}])
+    );
+    assert_eq!(fs::read(path).unwrap(), serde_json::to_vec(&rows).unwrap());
+    assert_eq!(fs::read_to_string(keep).unwrap(), "unchanged");
+}
+
+#[test]
 fn k2_live_blockers_and_pairwise_path_collisions() {
     let (mut cmd, path, mut rows) = scenario("k2-live");
     assert_eq!(

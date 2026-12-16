@@ -263,6 +263,49 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn owned_distinguishes_fences_from_indented_examples() {
+        for marker in ["```", "~~~"] {
+            for indent in ["    ", "     ", "\t", "  \t"] {
+                let body =
+                    format!("Example:\n{indent}{marker}text\n    sample\n## Owned paths\n- `real`");
+                let claims = owned(&body, "syn/main");
+                assert_eq!(claims.len(), 1, "{body:?}");
+                assert_eq!(claims.first().unwrap().path, "real");
+            }
+            for indent in ["", " ", "  ", "   "] {
+                let body = format!(
+                    "{indent}{marker}text\n    {marker}\n\t{marker}\n## Owned paths\n- `fake`\n{indent}{marker}\n<!--\n## Owned paths\n- `hidden`\n-->\n## Owned paths\n- `real`"
+                );
+                let claims = owned(&body, "syn/main");
+                assert_eq!(claims.len(), 1);
+                assert_eq!(claims.first().unwrap().path, "real", "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_uses_only_word_boundary_repo_qualifiers() {
+        for body in [
+            "## Owned paths\n- in `Syn/Other`: `file`",
+            "**Owned paths:**in `Syn/Other`: `file`",
+            "## Owned paths\n- `file` in `Syn/Other`",
+            "## Owned paths\n- target:in `Syn/Other`: `file`",
+        ] {
+            let claims = owned(body, "syn/main");
+            assert_eq!(claims.len(), 1, "{body}");
+            let claim = claims.first().unwrap();
+            assert_eq!(
+                (claim.repo.as_str(), claim.path.as_str()),
+                ("syn/other", "file")
+            );
+        }
+        for prefix in ["within", "pin", "_in"] {
+            let claims = owned(&format!("## Owned paths\n- {prefix} `file`"), "syn/main");
+            assert_eq!(claims.first().unwrap().repo, "syn/main");
+        }
+    }
+
+    #[test]
     fn empty_width_preview_omits_width_key() {
         let before = json!({"schema": "openwiz.fleet-tick.v1", "actions": []});
         let mut doc = before.clone();
