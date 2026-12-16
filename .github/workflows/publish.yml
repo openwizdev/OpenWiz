@@ -1,0 +1,10 @@
+name: Publish
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stub:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo stub
