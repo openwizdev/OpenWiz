@@ -10,13 +10,13 @@ import sys
 
 DEFAULT_MAX_JOBS = 8
 PRIORITY_TESTS = (
+    'adapters/sprites/test_driver.py',
     'adapters/local/test_driver.py',
     'adapters/local/test_harnesses.py',
     'adapters/boat/test_driver.py',
     'adapters/codex/test_driver.py',
     'adapters/codespaces/test_driver.py',
     'adapters/cloudroom/test_driver.py',
-    'adapters/sprites/test_driver.py',
     'adapters/openhands/test_driver.py',
     'adapters/ona/test_driver.py',
     'adapters/capy/test_driver.py',
@@ -220,6 +220,14 @@ def write_block(stream, text):
         stream.write('\n')
 
 
+def file_shard(value):
+    if re.fullmatch(r'[0-9]+/[0-9]+', value):
+        index, count = map(int, value.split('/'))
+        if 1 <= index <= count:
+            return slice(index - 1, None, count)
+    raise argparse.ArgumentTypeError('expected K/N with 1 <= K <= N')
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Run every adapters/<name>/test_*.py in parallel, printing results in name order.'
@@ -229,6 +237,8 @@ def main():
         '--jobs', '-j', type=positive_int, default=default_jobs(),
         help=f'maximum concurrent driver test files (default: {default_jobs()})',
     )
+    parser.add_argument('--shard', type=file_shard, metavar='K/N',
+                        help='run shard K of N priority-ordered file groups (1-based)')
     args = parser.parse_args()
     root = args.root.resolve()
 
@@ -242,6 +252,12 @@ def main():
             label = f'{name}/{test.name}'
             entries.append(('test', label, test))
             tests.append((label, test))
+
+    discovered = bool(tests)
+    if args.shard is not None:
+        tests = submit_order(tests)[args.shard]
+        selected = {label for label, _ in tests}
+        entries = [entry for entry in entries if entry[0] == 'missing' or entry[1] in selected]
 
     failed = []
     ran = len(tests)
@@ -273,7 +289,7 @@ def main():
             if kind == 'missing':
                 failed.append(label)
 
-    if not failed and not ran:
+    if not failed and not discovered:
         failed.append('no driver test found')
     for line in failed:
         print(f'driver-tests: failed: {line}', file=sys.stderr)
