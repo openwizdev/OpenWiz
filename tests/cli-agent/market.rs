@@ -2,10 +2,11 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openwiz_cli::market::{
-    self, GithubAuth, IndexError, IndexSource, LocalProbe, command_on_path_in,
+    self, GithubAuth, IndexError, IndexSource, LocalProbe, SystemProbe, command_on_path_in,
 };
 use serde_json::{Value, json};
 
@@ -264,60 +265,310 @@ fn market_search_timeout_and_malformed_index_report_unknown_never_zero() {
         assert_eq!(bad_doc["state"], "unknown");
         assert!(bad_doc["hits"].is_null());
     }
+
+    let sandbox = Sandbox::new();
+    let state_file = sandbox.0.join("existing-state.txt");
+    fs::write(&state_file, "preserve-me\n").unwrap();
+    let ok_src = FakeSource::ok(REGISTRY_FIXTURE);
+    let (mut retry_out, mut retry_err) = (Vec::new(), Vec::new());
+    let retry_code = market::run_with(
+        &os_args(&["search", "lint", "--json"]),
+        &ok_src,
+        &probe,
+        &mut retry_out,
+        &mut retry_err,
+    );
+    assert_eq!(retry_code, 0);
+    let retry_doc: Value = serde_json::from_slice(&retry_out).unwrap();
+    assert_eq!(retry_doc["state"], "complete");
+    assert_eq!(fs::read_to_string(&state_file).unwrap(), "preserve-me\n");
 }
 
 #[test]
-fn market_search_never_opens_planted_token_files_in_fake_home() {
-    let sandbox = Sandbox::new();
-    let home = sandbox.0.join("home");
-    fs::create_dir_all(home.join(".config/gh")).unwrap();
-    fs::create_dir_all(home.join(".ssh")).unwrap();
+fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs() {
+    let market_schema = load_market_schema();
+    let producer_index = json!({
+        "contract": "listing.v1",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "listings": [
+            {
+                "id": "boat-dev",
+                "name": "boat.dev",
+                "summary": "Verified sandbox driver through boat CLI.",
+                "tags": ["driver", "sandbox"],
+                "url": "https://boat.dev",
+                "plugs_into": "OpenWiz driver v1",
+                "publisher": "openwizdev",
+                "stage": "available",
+                "status": "verified",
+                "proof": {
+                    "receipt": {
+                        "date": "2026-11-20",
+                        "path": "receipts/boat-dev/syn.txt",
+                        "url": "https://github.com/synthetic-owner/syn-market/blob/abc/receipts/boat-dev/syn.txt"
+                    }
+                }
+            },
+            {
+                "id": "gemini-cli",
+                "name": "Gemini CLI",
+                "summary": "Gemini CLI harness for OpenWiz local driver.",
+                "tags": ["harness", "cli"],
+                "url": "https://github.com/synthetic-owner/syn-gemini-cli",
+                "plugs_into": "OpenWiz local driver",
+                "publisher": "synthetic-owner",
+                "stage": "being-built",
+                "status": "listed"
+            },
+            {
+                "id": "cursor-cli",
+                "name": "Cursor CLI",
+                "summary": "Cursor agent harness.",
+                "tags": ["harness", "cli"],
+                "url": "https://example.invalid/cursor",
+                "plugs_into": "OpenWiz local driver",
+                "publisher": "synthetic-owner",
+                "stage": "available",
+                "status": "listed"
+            },
+            {
+                "id": "syn-skill-url",
+                "name": "Synthetic Skill URL",
+                "summary": "Skill with non-GitHub landing page and GitHub proof.skill.url.",
+                "tags": ["skill", "review"],
+                "url": "https://example.invalid/skill",
+                "plugs_into": "OpenWiz skill",
+                "publisher": "synthetic-owner",
+                "stage": "available",
+                "status": "verified",
+                "proof": {
+                    "skill": {
+                        "check": "ok",
+                        "url": "https://github.com/synthetic-owner/syn-skills/tree/main/skills/syn"
+                    }
+                }
+            }
+        ]
+    })
+    .to_string();
 
-    let planted_paths = [
+    let sandbox = Sandbox::new();
+    let bin_dir = sandbox.0.join("harnesses-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    for exe in ["gemini", "boat", "agent"] {
+        place::place_script(&bin_dir.join(exe), "#!/bin/sh\nexit 0\n");
+    }
+
+    let source = FakeSource::ok(&producer_index);
+    let probe = FakeProbe {
+        path_env: bin_dir.as_os_str().to_os_string(),
+        gh_auth: GithubAuth::Yes,
+        gh_calls: AtomicUsize::new(0),
+    };
+
+    for (query, expected_id, expected_cmd, expected_gh) in [
+        ("gemini-cli", "gemini-cli", Some("gemini"), true),
+        ("boat-dev", "boat-dev", Some("boat"), true),
+        ("cursor-cli", "cursor-cli", Some("agent"), false),
+        ("syn-skill-url", "syn-skill-url", None, true),
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = market::run_with(
+            &os_args(&["search", query, "--json"]),
+            &source,
+            &probe,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "query {query} failed: {}", String::from_utf8_lossy(&out));
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(schema::validate(&market_schema, &doc), Vec::<String>::new());
+        let hit = &doc["hits"][0];
+        assert_eq!(hit["id"], expected_id);
+        assert_eq!(hit["local_fit"]["command"], json!(expected_cmd));
+        assert_eq!(
+            hit["local_fit"]["on_path"],
+            if expected_cmd.is_some() { "yes" } else { "not_applicable" }
+        );
+        assert_eq!(hit["local_fit"]["github_backed"], expected_gh);
+        assert_eq!(
+            hit["local_fit"]["github_signed_in"],
+            if expected_gh { "yes" } else { "not_applicable" }
+        );
+    }
+
+    for bad_need in ["lint\n", "\tlint", "lint\r", "li\x00nt"] {
+        assert!(
+            market::parse(&os_args(&["search", bad_need])).is_err(),
+            "control char in {bad_need:?} must be refused before trim"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn market_search_real_system_probe_never_opens_planted_token_files() {
+    if let Some(out_path) = std::env::var_os("OPENWIZ_MARKET_R2_OUT") {
+        let source = FakeSource::ok(REGISTRY_FIXTURE);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = market::run_with(
+            &os_args(&["search", "review", "--json"]),
+            &source,
+            &SystemProbe,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        fs::write(out_path, out).unwrap();
+        return;
+    }
+
+    let sandbox = Sandbox::new();
+    let home = sandbox.0.join("fake-home");
+    let gh_cfg = sandbox.0.join("custom-gh-cfg");
+    let xdg_cfg = sandbox.0.join("custom-xdg");
+    let empty_home = sandbox.0.join("no-hosts-home");
+    for d in [
+        home.join(".config/gh"),
+        home.join(".ssh"),
+        gh_cfg.clone(),
+        xdg_cfg.join("gh"),
+        empty_home.join(".config/gh"),
+        empty_home.join(".ssh"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let planted_all = [
+        home.join(".config/gh/hosts.yml"),
         home.join(".openwiz-token"),
         home.join(".netrc"),
         home.join(".git-credentials"),
-        home.join(".config/gh/hosts.yml"),
         home.join(".ssh/id_ed25519"),
+        gh_cfg.join("hosts.yml"),
+        xdg_cfg.join("gh/hosts.yml"),
+        empty_home.join(".openwiz-token"),
+        empty_home.join(".netrc"),
+        empty_home.join(".git-credentials"),
+        empty_home.join(".ssh/id_ed25519"),
     ];
-    for path in &planted_paths {
-        fs::write(path, "SYNTHETIC_PLANTED_TOKEN\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    for path in &planted_all {
+        let content = if path.file_name().is_some_and(|n| n == "hosts.yml") {
+            "github.com:\n  user: synthetic-user\n  oauth_token: SYNTHETIC_PLANTED_TOKEN\n"
+        } else {
+            "SYNTHETIC_PLANTED_TOKEN\n"
+        };
+        fs::write(path, content).unwrap();
     }
 
-    let before_atime: Vec<_> = planted_paths
-        .iter()
-        .map(|p| fs::metadata(p).unwrap().accessed().ok())
-        .collect();
+    let exe = std::env::current_exe().unwrap();
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    let watch_script = r#"
+import ctypes, json, os, struct, subprocess, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+IN_OPEN = 0x00000020
+IN_NONBLOCK = 0x800
+fd = libc.inotify_init1(IN_NONBLOCK)
+assert fd >= 0
+cfg = json.loads(sys.argv[1])
+wds = {}
+for p in cfg["watch"]:
+    wd = libc.inotify_add_watch(fd, p.encode(), IN_OPEN)
+    assert wd >= 0, p
+    wds[wd] = p
+r = subprocess.run(cfg["cmd"], env=cfg["env"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+opened = []
+try:
+    buf = os.read(fd, 65536)
+except BlockingIOError:
+    buf = b""
+os.close(fd)
+off = 0
+while off + 16 <= len(buf):
+    wd, mask, cookie, length = struct.unpack_from("iIII", buf, off)
+    off += 16 + length
+    if wd in wds:
+        opened.append(wds[wd])
+print(json.dumps({"rc": r.returncode, "opened": opened, "stdout": r.stdout, "stderr": r.stderr}))
+"#;
 
-    let source = FakeSource::ok(REGISTRY_FIXTURE);
-    let probe = FakeProbe {
-        path_env: home.as_os_str().to_os_string(),
-        gh_auth: GithubAuth::Unknown,
-        gh_calls: AtomicUsize::new(0),
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = market::run_with(
-        &os_args(&["search", "review", "--json"]),
-        &source,
-        &probe,
-        &mut out,
-        &mut err,
-    );
-    assert_eq!(code, 0);
-    assert!(!String::from_utf8_lossy(&out).contains("SYNTHETIC_PLANTED_TOKEN"));
-    assert!(!String::from_utf8_lossy(&err).contains("SYNTHETIC_PLANTED_TOKEN"));
+    let cases: [(&str, Vec<(&str, String)>, &str); 4] = [
+        ("home-hosts", vec![("HOME", home.display().to_string())], "unknown"),
+        (
+            "gh-config-dir",
+            vec![
+                ("HOME", empty_home.display().to_string()),
+                ("GH_CONFIG_DIR", gh_cfg.display().to_string()),
+            ],
+            "unknown",
+        ),
+        (
+            "xdg-config-home",
+            vec![
+                ("HOME", empty_home.display().to_string()),
+                ("XDG_CONFIG_HOME", xdg_cfg.display().to_string()),
+            ],
+            "unknown",
+        ),
+        (
+            "no-hosts-real-gh",
+            vec![("HOME", empty_home.display().to_string())],
+            "no",
+        ),
+    ];
 
-    let cli_help = sandbox.run(&["market", "search", "--help"]);
-    assert_eq!(cli_help.status.code(), Some(0));
-    assert!(!sandbox.0.join("calls").exists());
-
-    for (path, before) in planted_paths.iter().zip(before_atime) {
-        assert_eq!(fs::metadata(path).unwrap().accessed().ok(), before);
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let watch_list: Vec<String> = planted_all.iter().map(|p| p.display().to_string()).collect();
+    for (label, extra_env, expected_gh_auth) in cases {
+        let out_file = sandbox.0.join(format!("r2-{label}.json"));
+        let mut env_map = serde_json::Map::new();
+        env_map.insert("PATH".into(), json!(path_env.to_string_lossy()));
+        env_map.insert(
+            "OPENWIZ_MARKET_R2_OUT".into(),
+            json!(out_file.display().to_string()),
+        );
+        for (k, v) in extra_env {
+            env_map.insert(k.into(), json!(v));
+        }
+        let payload = json!({
+            "watch": watch_list,
+            "cmd": [
+                exe.display().to_string(),
+                "--exact",
+                "market::market_search_real_system_probe_never_opens_planted_token_files",
+                "--nocapture"
+            ],
+            "env": env_map,
+        })
+        .to_string();
+        let output = Command::new("python3")
+            .args(["-I", "-c", watch_script, &payload])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "inotify wrapper failed on {label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["rc"], 0, "child failed on {label}: {result}");
         assert_eq!(
-            fs::read_to_string(path).unwrap(),
-            "SYNTHETIC_PLANTED_TOKEN\n"
+            result["opened"],
+            json!([]),
+            "planted credential file was opened during {label}: {result}"
+        );
+        let doc_bytes = fs::read_to_string(&out_file).unwrap();
+        assert!(!doc_bytes.contains("SYNTHETIC_PLANTED_TOKEN"));
+        let doc: Value = serde_json::from_str(&doc_bytes).unwrap();
+        let gh_hit = doc["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["local_fit"]["github_backed"] == true)
+            .unwrap();
+        assert_eq!(
+            gh_hit["local_fit"]["github_signed_in"], expected_gh_auth,
+            "case {label}"
         );
     }
 
@@ -328,7 +579,6 @@ fn market_search_never_opens_planted_token_files_in_fake_home() {
         "OpenOptions",
         ".netrc",
         ".git-credentials",
-        "hosts.yml",
         "GH_TOKEN",
         "GITHUB_TOKEN",
     ] {
