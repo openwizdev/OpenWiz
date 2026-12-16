@@ -227,8 +227,20 @@ SHARE = os.environ.pop('KIT_SHARE', '')
 WORKER_SECONDS = 900
 
 
+def _available_cpus(cgroup='/sys/fs/cgroup/cpu.max'):
+    detected = os.cpu_count() or 1
+    try:
+        with open(cgroup) as f:
+            quota, period = f.read().split()
+        if quota != 'max' and int(period) > 0:
+            detected = min(detected, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return detected
+
+
 def default_jobs(cpus=None):
-    return min(12, max(4, (cpus if cpus is not None else (os.cpu_count() or 1)) * 3))
+    return min(8, max(1, cpus if cpus is not None else _available_cpus()))
 
 
 def share(cases):
@@ -1004,8 +1016,8 @@ class Kit(unittest.TestCase):
 
     def test_a_detached_worker_from_the_unsupported_effort_probe_fails_the_leftover_check(self):
         cases = [('linux', sys.executable, '0'),
-                 ('macos', os.path.join(NO_PROC, 'python3'), '0.15')] if os.path.isdir('/proc/self') else [
-            ('macos', sys.executable, '0.15')]
+                 ('macos', os.path.join(NO_PROC, 'python3'), '0.75')] if os.path.isdir('/proc/self') else [
+            ('macos', sys.executable, '0.75')]
         for label, python, delay in cases:
             with self.subTest(label):
                 self.tearDown()
