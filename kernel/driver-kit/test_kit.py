@@ -2113,6 +2113,11 @@ class Kit(unittest.TestCase):
                 self.assertRegex(text, r'Ran 2 tests in [0-9.]+s as 4 workers, 3 at a time\n\nFAILED \(workers=1\)\n$')
                 self.assertEqual([c for c, _ in cases], list('0123456'), 'a failure stopped the other workers')
 
+    def test_default_jobs_bounds_parallelism_for_subprocess_waits(self):
+        self.assertTrue(callable(globals().get('default_jobs')), 'missing worker default')
+        for cpus, jobs in ((1, 4), (2, 6), (3, 9), (4, 12), (8, 12)):
+            self.assertEqual(default_jobs(cpus), jobs, cpus)
+
     def test_the_parallel_plan_holds_every_test_once_or_once_in_each_of_its_shares(self):
         p = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--plan'], env=self.env,
                            capture_output=True, text=True, timeout=60)
@@ -2123,7 +2128,10 @@ class Kit(unittest.TestCase):
         self.assertEqual(sorted(plan), sorted([c.__name__ + '.' + n for c in (Kit, AdapterTestHelpers)
                                                for n in unittest.defaultTestLoader.getTestCaseNames(c)]))
         split = {name: parts for name, parts in plan.items() if parts != ['']}
-        self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 4, 4, 6, 8], 'the split tests')
+        self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 2, 2, 3, 4, 4, 6, 8], 'the split tests')
+        singles = [name for name in plan if name not in split]
+        self.assertLess(singles.index('Kit.test_without_proc_or_the_runs_visible_environment_stop_and_token_fail_unverified'),
+                        singles.index('Kit.test_default_jobs_bounds_parallelism_for_subprocess_waits'))
         for name, parts in split.items():
             self.assertEqual(parts, ['%d/%d' % (k, len(parts)) for k in range(len(parts))], name)
 
