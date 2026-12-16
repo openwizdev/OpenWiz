@@ -301,8 +301,30 @@ fn version_usage_errors_emit_cli_error_json_only_on_genuine_json_option() {
     assert!(!sandbox.0.join("home").exists());
 }
 
+fn extract_version_module(_lib_rs: &str) -> Result<&str, &'static str> {
+    Err("not implemented")
+}
+
+fn assert_version_module_extractor(lib_rs: &str) -> &str {
+    assert!(extract_version_module("").is_err());
+    assert!(extract_version_module("pub fn other() {}").is_err());
+    assert!(extract_version_module("pub mod version { fn unclosed() {").is_err());
+    let sample = "// pub mod version { }\n/* pub mod version { } */\npub mod version { fn f() { let _ = \"}\"; let _ = '}'; /* } */ } }\nfn after() {}\n";
+    assert_eq!(
+        extract_version_module(sample),
+        Ok("pub mod version { fn f() { let _ = \"}\"; let _ = '}'; /* } */ } }")
+    );
+    let block = extract_version_module(lib_rs).expect("crates/cli/src/lib.rs version module");
+    assert!(block.starts_with("pub mod version {") && block.ends_with('}'));
+    assert!(block.contains("option_env!(\"OPENWIZ_RELEASE_BUILD\")"));
+    assert!(block.contains("cfg!(debug_assertions)"));
+    block
+}
+
 #[test]
 fn stable_release_profile_builds_distinguish_source_from_explicit_packaged_release() {
+    let lib_rs = fs::read_to_string(Path::new(ROOT).join("crates/cli/src/lib.rs")).unwrap();
+    let _version_mod = assert_version_module_extractor(&lib_rs);
     let sandbox = Sandbox::new();
     let (ws, target, empty_cwd) = (
         sandbox.0.join("ws"),
