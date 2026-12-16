@@ -1384,6 +1384,10 @@ class ReleaseRunner(unittest.TestCase):
         positions = {t.id(): index for index, t in enumerate(ordered)}
         rehearsal = "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish"
         self.assertLess(positions[rehearsal], 8, f"slowest rehearsal test queued at position {positions[rehearsal]}")
+        for slow in ("__main__.ReleaseCheck.test_numeric_colour_literals_pass_without_scan_exceptions",
+                     "__main__.ReleaseCheck.test_public_literal_exemptions_keep_privacy_guards",
+                     "test_backfill.Backfill.test_r16_successor_module_is_bound_to_its_declared_file"):
+            self.assertLess(positions[slow], 8)
         for fast in (t.id() for t in ordered if ".ExportFindings." in t.id()):
             self.assertLess(positions[rehearsal], positions[fast])
 

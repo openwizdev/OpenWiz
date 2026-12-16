@@ -771,6 +771,35 @@ class World(unittest.TestCase):
         return [c['args'][0] for c in self.calls() if c['tool'] == 'https']
 
 
+class Templates(unittest.TestCase):
+    def test_world_and_ready_isolate_parallel_mutations(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def build(_):
+            case = World()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.ready()
+            return case
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(build, range(2))
+        self.assertIsNotNone(globals().get('_WORLD_TEMPLATE'))
+        self.assertIsNotNone(globals().get('_READY_TEMPLATE'))
+        self.assertEqual(first.made, second.made)
+        self.assertNotEqual(first.helper.tmp.name, second.helper.tmp.name)
+        first.helper.tmp.cleanup()
+        (first.repo / 'README.md').unlink()
+        (first.state / 'record.json').write_text('broken')
+        first.world.clear()
+        first.made['products'].clear()
+        for case in (second, build(None)):
+            self.assertTrue((case.repo / 'README.md').is_file())
+            self.assertTrue(case.made['products'])
+            self.assertIn(f'repos/{PUBLIC}', case.world)
+            self.assertEqual(case.evaluate()[0], 0)
+
+
 class Candidate(World):
     def test_one_checked_candidate_publishes_without_a_third_human_action(self):
         self.ready()
