@@ -408,6 +408,33 @@ class ReleaseCheck(unittest.TestCase):
                     "--staging", self.stage,"--evidence",self.evidence, *inputs],
                    env=dict(self.env, **env))
 
+    def test_check_worker_rechecks_fixture_tools_and_retries_with_original_plan(self):
+        plan = self.plan.read_bytes()
+        self.assertEqual(self.check().returncode, 0)
+        worker = getattr(globals().get("_WORKERS"), "proc", None)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(worker)
+        policy = self.cli.parent.parent / "privacy-check/check.py"
+        for path, replacement in ((self.bin / "git", b"#!/bin/sh\nexit 42\n"),
+                                  (policy, b"raise SystemExit(42)\n"), (policy, None)):
+            with self.subTest(tool=path.name, missing=replacement is None):
+                self.outputs_clear()
+                original = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                result = self.check()
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(self.plan.read_bytes(), plan)
+                path.write_bytes(original)
+        self.outputs_clear()
+        self.assertEqual(self.check().returncode, 0)
+        self.assertEqual(self.plan.read_bytes(), plan)
+        if worker:
+            self.assertIs(_WORKERS.proc, worker)
+            self.assertIsNone(worker.poll())
+
     def test_named_terms_input_refuses_before_output_creation(self):
         for value in (None, b"", b"\n", b" \t\n", b"synthetic-private-name\n\n", b"\xff", b"synthetic-private-name\0\n"):
             with self.subTest(value=value):
