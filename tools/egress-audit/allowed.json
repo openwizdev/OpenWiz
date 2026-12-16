@@ -35,6 +35,7 @@
   {"path": "crates/adapters/github/src/tickets.rs", "call": "gh pr", "site": "bda6078ee9a33b62-1", "reason": "owner-started: check CI for the owner-started fleet's pull request"},
   {"path": "crates/cli/src/fleet_tick_graph.rs", "call": "gh repo", "site": "3081ece84e2952fe-1", "reason": "owner-started: read repository metadata during the owner-started fleet tick"},
   {"path": "crates/cli/src/ghost/model.rs", "call": "TcpStream::connect_timeout", "site": "285caae7c98d794e-1", "reason": "owner-started: send the enabled Ghost request to the local model endpoint"},
+  {"path": "crates/cli/src/market.rs", "call": "curl", "site": "10080d19ee7ccaaf-1", "reason": "owner-started: read the public OpenWiz market index for the requested market search"},
   {"path": "kernel/driver-kit/hostkey.py", "call": "http.client.HTTPConnection", "site": "1d129d1ad7a9cb6c-1", "reason": "owner-started: send the enabled driver's request through the registered host helper"},
   {"path": "kernel/driver-kit/hostkey.py", "call": "http.client.HTTPConnection.request", "site": "38f700c39ae056f4-1", "reason": "owner-started: send the enabled driver's request through the registered host helper"},
   {"path": "kernel/driver-kit/hostkey.py", "call": "http.client.HTTPSConnection", "site": "79ae0f772e15e321-1", "reason": "owner-started: send the enabled driver's request through the registered host helper"},
