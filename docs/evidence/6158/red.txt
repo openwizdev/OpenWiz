@@ -1,0 +1,3 @@
+test_idle_slot_reads_once_per_agent_and_notes (__main__.Traversal.test_idle_slot_reads_once_per_agent_and_notes) ... FAIL
+AssertionError: ((), 0) unexpectedly found in {((), 0)}
+FAILED (failures=1)
