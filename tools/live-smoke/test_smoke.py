@@ -941,15 +941,39 @@ class ParallelRunner(unittest.TestCase):
         suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
         expected = [case.id().removeprefix(__name__ + '.') for group in suite for case in group]
         names = collect_test_names(suite)
-        buckets = plan_buckets(names)
-        self.assertGreaterEqual(len(buckets), 2)
+        buckets = plan_buckets(names, len(SLOW_TESTS))
+        self.assertEqual(len(buckets), len(SLOW_TESTS))
         self.assertCountEqual([name for bucket in buckets for name in bucket], expected)
         self.assertEqual(len(expected), len(set(expected)))
         self.assertEqual(len(SLOW_TESTS), 8)
-        self.assertEqual([bucket[0] for bucket in buckets[:8]], list(SLOW_TESTS))
+        self.assertEqual([bucket[0] for bucket in buckets], list(SLOW_TESTS))
         self.assertEqual(plan_buckets([]), [])
         self.assertEqual(plan_buckets(['a']), [['a']])
         self.assertEqual(plan_buckets(['a', 'b', 'c'], 2), [['a', 'c'], ['b']])
+
+    def test_default_buckets_respect_cpu_and_quota_limits(self):
+        from unittest.mock import patch
+
+        for cpus, limit, count in (
+                (16, '250000 100000', 2), (4, '50000 100000', 1),
+                (3, '900000 100000', 3), (4, 'max 100000', 4),
+                (None, 'max 100000', 1), (3, '200000', 3), (2, '100000 0', 2)):
+            with self.subTest(cpus=cpus, limit=limit), patch.object(os, 'cpu_count', return_value=cpus), \
+                    patch.object(Path, 'read_text', return_value=limit):
+                buckets = plan_buckets(SLOW_TESTS)
+                self.assertEqual(len(buckets), count)
+                self.assertEqual([bucket[0] for bucket in buckets], list(SLOW_TESTS[:count]))
+                self.assertCountEqual([name for bucket in buckets for name in bucket], SLOW_TESTS)
+
+    def test_failed_quota_read_falls_back_and_retries_without_changing_names(self):
+        from unittest.mock import patch
+
+        names = list(reversed(SLOW_TESTS))
+        with patch.object(os, 'cpu_count', return_value=4), \
+                patch.object(Path, 'read_text', side_effect=[OSError(), '200000 100000']):
+            self.assertEqual(len(plan_buckets(names)), 4)
+            self.assertEqual(len(plan_buckets(names)), 2)
+        self.assertEqual(names, list(reversed(SLOW_TESTS)))
 
     def test_only_a_complete_successful_bucket_counts(self):
         self.assertIn('verify_bucket_result', globals())
