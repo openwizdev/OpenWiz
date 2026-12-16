@@ -69,15 +69,13 @@ function liveFormula(v, s) {
 }
 
 function stripCaveatsAndLine4(text) {
-  const out = [];
   let skip = false;
-  text.split('\n').forEach((line, i) => {
-    if (i === 3) return;
-    if (line === '  def caveats') { skip = true; return; }
-    if (skip) { if (line === '  end') skip = false; return; }
-    out.push(line);
-  });
-  return out.join('\n');
+  return text.split('\n').filter((line, i) => {
+    if (i === 3) return false;
+    if (line === '  def caveats') { skip = true; return false; }
+    if (skip) { if (line === '  end') skip = false; return false; }
+    return true;
+  }).join('\n');
 }
 
 test('rendering v0.1.2 and v0.1.3 matches live formula byte-for-byte outside line 4 and caveats', () => {
@@ -98,10 +96,8 @@ test('rendering v0.1.2 and v0.1.3 matches live formula byte-for-byte outside lin
 test('render CLI refuses mismatches, duplicates, missing files, bad flags, and preserves existing output on failure', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-brew-render-'));
   try {
-    const outFile = path.join(tmp, 'openwiz.rb');
-    const sumsFile = path.join(tmp, 'SHA256SUMS');
-    const badAssets = path.join(tmp, 'assets.json');
-    const dupSums = path.join(tmp, 'DUP');
+    const outFile = path.join(tmp, 'openwiz.rb'), sumsFile = path.join(tmp, 'SHA256SUMS');
+    const badAssets = path.join(tmp, 'assets.json'), dupSums = path.join(tmp, 'DUP');
     fs.writeFileSync(outFile, '# existing-formula\n');
     fs.writeFileSync(sumsFile, V012);
     fs.writeFileSync(dupSums, V012 + V012.split('\n')[0] + '\n');
@@ -120,16 +116,12 @@ test('render CLI refuses mismatches, duplicates, missing files, bad flags, and p
     assert.equal(ok.status, 0, ok.stderr);
     assert.equal(ok.stderr, '');
     assert.match(fs.readFileSync(outFile, 'utf8'), /openwiz-0\.1\.2-aarch64-apple-darwin\.tar\.gz/);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test('bump CLI runs end-to-end against a fake tap, retries same branch idempotently, and refuses conflicts', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-brew-bump-'));
-  const bare = path.join(tmp, 'tap.git');
-  const seed = path.join(tmp, 'seed');
-  const sumsFile = path.join(tmp, 'SHA256SUMS');
+  const bare = path.join(tmp, 'tap.git'), seed = path.join(tmp, 'seed'), sumsFile = path.join(tmp, 'SHA256SUMS');
   fs.writeFileSync(sumsFile, V013);
   const mkEnv = (date) => ({
     ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
@@ -143,16 +135,11 @@ test('bump CLI runs end-to-end against a fake tap, retries same branch idempoten
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
-      if (req.method === 'GET') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify(prs));
-      }
-      if (prMode !== 201) {
-        res.writeHead(prMode, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ message: 'boom' }));
-      }
+      if (req.method === 'GET') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(prs)); }
+      if (prMode === 422) { const p = JSON.parse(body); prs.push({ number: prs.length + 1, html_url: 'https://example.invalid/pulls/race', state: 'open', head: { ref: p.head, label: `openwizdev:${p.head}` }, base: { ref: p.base } }); res.writeHead(422, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ message: 'already exists' })); }
+      if (prMode !== 201) { res.writeHead(prMode, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ message: 'boom' })); }
       const parsed = JSON.parse(body);
-      const pr = { number: prs.length + 1, html_url: `https://example.invalid/pulls/${prs.length + 1}`, state: 'open', head: { ref: parsed.head }, base: { ref: parsed.base } };
+      const pr = { number: prs.length + 1, html_url: `https://example.invalid/pulls/${prs.length + 1}`, state: 'open', head: { ref: parsed.head, label: `openwizdev:${parsed.head}` }, base: { ref: parsed.base } };
       prs.push(pr);
       res.writeHead(201, { 'content-type': 'application/json' });
       res.end(JSON.stringify(pr));
@@ -194,6 +181,12 @@ test('bump CLI runs end-to-end against a fake tap, retries same branch idempoten
     assert.equal(idempotent.reusedPr, true);
     assert.equal(prs.length, 2);
 
+    prMode = 422;
+    const raced = JSON.parse((await execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-race', '--pr-api', api], { encoding: 'utf8', env: env1 })).stdout);
+    assert.equal(raced.reusedPr, true);
+    assert.equal(prs.length, 3);
+    prMode = 201;
+
     execFileSync('git', ['-C', seed, 'checkout', '-b', 'bump/openwiz-v0.1.3-conflict'], { env: env1 });
     fs.writeFileSync(path.join(seed, 'Formula/openwiz.rb'), '# conflicting-formula\n');
     execFileSync('git', ['-C', seed, 'commit', '-am', 'conflict'], { env: env1 });
@@ -202,11 +195,17 @@ test('bump CLI runs end-to-end against a fake tap, retries same branch idempoten
       () => execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-conflict', '--pr-api', api], { encoding: 'utf8', env: env1 }),
       (err) => err.code !== 0 && /conflict/i.test(err.stderr),
     );
-    assert.equal(prs.length, 2);
-  } finally {
-    server.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+    execFileSync('git', ['-C', seed, 'checkout', '-b', 'bump/openwiz-v0.1.3-extra', 'main'], { env: env1 });
+    fs.writeFileSync(path.join(seed, 'Formula/openwiz.rb'), renderFormula({ version: '0.1.3', sha256sumsText: V013 }));
+    fs.writeFileSync(path.join(seed, 'README.md'), '# extra change\n');
+    execFileSync('git', ['-C', seed, 'commit', '-am', 'extra'], { env: env1 });
+    execFileSync('git', ['-C', seed, 'push', 'origin', 'HEAD:bump/openwiz-v0.1.3-extra'], { env: env1 });
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-extra', '--pr-api', api], { encoding: 'utf8', env: env1 }),
+      (err) => err.code !== 0 && /conflict/i.test(err.stderr),
+    );
+    assert.equal(prs.length, 3);
+  } finally { server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test('publish.yml gates npm latest and Homebrew on stable released promotion with no secret', () => {

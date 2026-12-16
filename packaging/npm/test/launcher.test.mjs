@@ -104,17 +104,13 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   const workPkg = path.join(tmp, 'pkg');
   fs.cpSync(PKG_DIR, workPkg, { recursive: true });
   const targets = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'];
-  const lines = [];
-  const assets = [];
+  const lines = [], assets = [];
   targets.forEach((t, i) => {
-    const mSha = `${i}1`.repeat(32);
-    const aSha = `${i}2`.repeat(32);
+    const mSha = `${i}1`.repeat(32), aSha = `${i}2`.repeat(32);
     lines.push(`${mSha}  openwiz-0.1.4-${t}.manifest.json`, `${aSha}  openwiz-0.1.4-${t}.tar.gz`);
     assets.push({ name: `openwiz-0.1.4-${t}.manifest.json`, digest: `sha256:${mSha}` }, { name: `openwiz-0.1.4-${t}.tar.gz`, digest: `sha256:${aSha}` });
   });
-  const sumsFile = path.join(tmp, 'SHA256SUMS');
-  const assetsFile = path.join(tmp, 'assets.json');
-  const badAssetsFile = path.join(tmp, 'bad-assets.json');
+  const sumsFile = path.join(tmp, 'SHA256SUMS'), assetsFile = path.join(tmp, 'assets.json'), badAssetsFile = path.join(tmp, 'bad-assets.json');
   fs.writeFileSync(sumsFile, lines.join('\n') + '\n');
   fs.writeFileSync(assetsFile, JSON.stringify(assets));
   fs.writeFileSync(badAssetsFile, JSON.stringify([{ ...assets[0], digest: `sha256:${'f'.repeat(64)}` }, ...assets.slice(1)]));
@@ -151,18 +147,14 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
     assert.equal(verMeta.name, 'openwiz-cli');
     assert.equal(verMeta.dependencies, undefined);
     assert.equal(verMeta.scripts?.postinstall, undefined);
-  } finally {
-    server.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  } finally { server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test('prepare.mjs --check-release-event refuses prereleases and drafts and accepts promoted stable releases', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-npm-event-'));
   try {
     const run = (event, api) => {
-      const evPath = path.join(tmp, 'event.json');
-      const apiPath = path.join(tmp, 'api.json');
+      const evPath = path.join(tmp, 'event.json'), apiPath = path.join(tmp, 'api.json');
       fs.writeFileSync(evPath, JSON.stringify(event));
       fs.writeFileSync(apiPath, JSON.stringify(api));
       return spawnSync(process.execPath, [PREPARE, '--check-release-event', evPath, '--release-json', apiPath], { encoding: 'utf8' });
@@ -174,13 +166,9 @@ test('prepare.mjs --check-release-event refuses prereleases and drafts and accep
       [{ action: 'released', release: { tag_name: 'v0.1.4', draft: true, prerelease: false } }, { tag_name: 'v0.1.4', draft: true, prerelease: false }],
       [{ action: 'released', release: stableRel }, { tag_name: 'v0.1.4', draft: false, prerelease: true }],
       [{ action: 'released', release: { tag_name: 'v0.1.4-rc.1', draft: false, prerelease: false } }, { tag_name: 'v0.1.4-rc.1', draft: false, prerelease: false }],
-    ]) {
-      assert.notEqual(run(ev, api).status, 0);
-    }
+    ]) assert.notEqual(run(ev, api).status, 0);
     const ok = run({ action: 'released', release: stableRel }, stableRel);
     assert.equal(ok.status, 0, ok.stderr);
     assert.deepEqual(JSON.parse(ok.stdout), { version: '0.1.4', tag: 'latest' });
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

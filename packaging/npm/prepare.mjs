@@ -6,6 +6,7 @@ import {
   extractTargetDigests,
   parseArgs,
   validateRepo,
+  validateVersion,
   writeFileAtomic,
 } from '../homebrew/render.mjs';
 
@@ -55,8 +56,36 @@ export function preparePackage({
   return { version: v, release };
 }
 
+export function verifyReleaseEvent(event, releaseApi) {
+  if (!event || typeof event !== 'object') throw new Error('release event payload is not an object');
+  if (event.action !== 'released') {
+    throw new Error(`release event action must be "released", got ${JSON.stringify(event.action)}`);
+  }
+  const evRel = event.release;
+  if (!evRel || typeof evRel !== 'object') throw new Error('release event missing release object');
+  if (evRel.draft !== false) throw new Error('release event is a draft');
+  if (evRel.prerelease !== false) throw new Error('release event is a prerelease');
+  if (typeof evRel.tag_name !== 'string' || !evRel.tag_name.startsWith('v')) {
+    throw new Error(`release event tag_name must start with "v", got ${JSON.stringify(evRel.tag_name)}`);
+  }
+  const version = validateVersion(evRel.tag_name);
+  if (evRel.tag_name !== `v${version}`) {
+    throw new Error(`invalid release event tag_name: ${JSON.stringify(evRel.tag_name)}`);
+  }
+
+  if (!releaseApi || typeof releaseApi !== 'object') throw new Error('release API payload is not an object');
+  if (releaseApi.tag_name !== evRel.tag_name) {
+    throw new Error(`release API tag_name ${JSON.stringify(releaseApi.tag_name)} does not match event ${JSON.stringify(evRel.tag_name)}`);
+  }
+  if (releaseApi.draft !== false) throw new Error('release API reports a draft release');
+  if (releaseApi.prerelease !== false) throw new Error('release API reports a prerelease');
+  return { version, tag: 'latest' };
+}
+
 function cli(argv) {
   const opts = parseArgs(argv, {
+    'check-release-event': 'value',
+    'release-json': 'value',
     version: 'value',
     sha256sums: 'value',
     'assets-json': 'value',
@@ -64,6 +93,19 @@ function cli(argv) {
     repo: 'value',
     'package-dir': 'value',
   });
+  if (opts['check-release-event'] || opts['release-json']) {
+    if (!opts['check-release-event'] || !opts['release-json']) {
+      throw new Error('required flags: --check-release-event <event.json> --release-json <api.json>');
+    }
+    if (opts.version || opts.sha256sums || opts['assets-json'] || opts['check-dir'] || opts.repo || opts['package-dir']) {
+      throw new Error('--check-release-event cannot be combined with package preparation flags');
+    }
+    const event = JSON.parse(fs.readFileSync(opts['check-release-event'], 'utf8'));
+    const releaseApi = JSON.parse(fs.readFileSync(opts['release-json'], 'utf8'));
+    const verified = verifyReleaseEvent(event, releaseApi);
+    process.stdout.write(`${JSON.stringify(verified)}\n`);
+    return;
+  }
   if (!opts.version || !opts.sha256sums || !opts['package-dir']) {
     throw new Error('required flags: --version <0.x.y> --sha256sums <file> --package-dir <dir>');
   }
