@@ -2,7 +2,7 @@ name: Publish
 
 on:
   release:
-    types: [published]
+    types: [released]
   pull_request:
     branches: [main]
     paths:
@@ -34,7 +34,7 @@ jobs:
 
   npm:
     needs: verify
-    if: ${{ github.event_name == 'release' && github.event.action == 'published' }}
+    if: ${{ github.event_name == 'release' && github.event.action == 'released' && github.event.release.draft == false && github.event.release.prerelease == false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -49,7 +49,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: 'https://registry.npmjs.org'
-      - name: Check release version and fetch SHA256SUMS
+      - name: Check promoted stable release and fetch SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -61,8 +61,13 @@ jobs:
             *) echo "publish: unsupported release tag: $RELEASE_TAG" >&2; exit 1 ;;
           esac
           python3 -I tools/release/version.py check "$VERSION"
+          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          node packaging/npm/prepare.mjs \
+            --check-release-event "$GITHUB_EVENT_PATH" \
+            --release-json "$RUNNER_TEMP/release.json"
+          node -e 'const fs = require("node:fs"); const rel = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], JSON.stringify(rel.assets ?? []));' \
+            "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/assets.json"
           gh release download "$RELEASE_TAG" -R "$REPO" -p SHA256SUMS -O "$RUNNER_TEMP/SHA256SUMS"
-          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq '.assets' > "$RUNNER_TEMP/assets.json"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Prepare and verify openwiz-cli package
         run: |
@@ -75,11 +80,11 @@ jobs:
           node --test packaging/npm/test/launcher.test.mjs
       - name: Publish openwiz-cli via npm trusted publishing
         working-directory: packaging/npm
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag latest
 
   homebrew:
     needs: verify
-    if: ${{ github.event_name == 'release' && github.event.action == 'published' }}
+    if: ${{ github.event_name == 'release' && github.event.action == 'released' && github.event.release.draft == false && github.event.release.prerelease == false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -92,7 +97,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Check release version and render verified Homebrew formula
+      - name: Check promoted stable release and render verified Homebrew formula
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -104,8 +109,13 @@ jobs:
             *) echo "publish: unsupported release tag: $RELEASE_TAG" >&2; exit 1 ;;
           esac
           python3 -I tools/release/version.py check "$VERSION"
+          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          node packaging/npm/prepare.mjs \
+            --check-release-event "$GITHUB_EVENT_PATH" \
+            --release-json "$RUNNER_TEMP/release.json"
+          node -e 'const fs = require("node:fs"); const rel = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); fs.writeFileSync(process.argv[2], JSON.stringify(rel.assets ?? []));' \
+            "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/assets.json"
           gh release download "$RELEASE_TAG" -R "$REPO" -p SHA256SUMS -O "$RUNNER_TEMP/SHA256SUMS"
-          gh api "repos/$REPO/releases/tags/$RELEASE_TAG" --jq '.assets' > "$RUNNER_TEMP/assets.json"
           mkdir -p "$RUNNER_TEMP/homebrew/Formula"
           node packaging/homebrew/render.mjs \
             --version "$VERSION" \
@@ -114,7 +124,7 @@ jobs:
             --repo "$REPO" \
             --out "$RUNNER_TEMP/homebrew/Formula/openwiz.rb"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-      - name: Attach rendered Homebrew formula artifact
+      - name: Upload rendered Homebrew formula workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: homebrew-formula-v${{ env.VERSION }}
