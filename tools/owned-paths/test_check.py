@@ -454,6 +454,62 @@ class Check(unittest.TestCase):
         self.verdict('unrelated-broken-alongside-valid-protected',
                      self._reaction_scenario(fixture, mixed_case, reaction_page_error=True))
 
+    def test_protected_grant_rejects_excluded_or_ambiguous_text(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        base = fixture['cases'][0]['ticket_comments'][0]
+        path = 'tools/egress-audit/allowed.json'
+
+        def comment_with(body):
+            return dict(base, body=body)
+
+        refused_cases = [
+            ('excluded-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nExcluded: `{path}`.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('excluded-same-line-parens', f'**F4 supporting edit granted:** `notes/ok.md` (excluding `{path}`).',
+             [path], []),
+            ('negated-same-line', f'**F4 supporting edit granted:** `notes/ok.md`, not `{path}`.',
+             [path], []),
+            ('excluded-second-sentence', f'**F4 supporting edit granted:** `notes/ok.md`. Excluded: `{path}`.',
+             [path], []),
+            ('unrelated-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nNote: `{path}` stays protected.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('next-line-excluded', f'**F4 supporting edit granted:** `notes/ok.md`.\nExcluded: `{path}`.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('bullet-with-excluded-note', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}` (excluded)',
+             [path], []),
+            ('contradicted-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nExcluded: `{path}`.',
+             [path], []),
+            ('revoked-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nRevoked.',
+             [path], []),
+            ('blockquoted-marker', f'> **F4 supporting edit granted:** `{path}`.',
+             [path], []),
+            ('fenced-marker', f'```\n**F4 supporting edit granted:** `{path}`.\n```',
+             [path], []),
+            ('mid-sentence-marker', f'Do not treat as F4 supporting edit granted: `{path}`.',
+             [path], []),
+            ('other-repo-declaration', f'**F4 supporting edit granted:** `{path}` in `example/other`.',
+             [path], []),
+            ('multi-repo-ambiguous', f'**F4 supporting edits granted:** `notes/ok.md` in `example/project`, `{path}` in `example/other`.',
+             [path], []),
+        ]
+        for name, body, files, admitted in refused_cases:
+            case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                    'exit': 1, 'admitted': admitted, 'refused': [path]}
+            self.verdict(name, self._reaction_scenario(fixture, case))
+
+        admitted_cases = [
+            ('positive-multi-path', f'**F4 supporting edits granted:** `notes/ok.md`, `{path}`.',
+             ['notes/ok.md', path]),
+            ('positive-bullets', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}`',
+             ['notes/ok.md', path]),
+            ('positive-repo-with-why', f'**F4 supporting edit granted:** `{path}` in `example/project`.\n\nWhy: synthetic allowlist update.',
+             [path]),
+        ]
+        for name, body, files in admitted_cases:
+            case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                    'exit': 0, 'admitted': files, 'refused': []}
+            self.verdict(name, self._reaction_scenario(fixture, case))
+
 
 if __name__ == '__main__':
     unittest.main()
