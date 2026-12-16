@@ -356,6 +356,11 @@ fn stable_release_profile_builds_distinguish_source_from_explicit_packaged_relea
         .arg("--target-dir")
         .arg(&target)
         .current_dir(&ws)
+        // External: Cargo keeps debug assertions off in release at opt-level 0,
+        // avoiding three opt-level 3 builds of openwiz-cli during parallel tests.
+        // https://doc.rust-lang.org/cargo/reference/profiles.html#release
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
+        .env("CARGO_INCREMENTAL", "1")
         .env("OPENWIZ_SERVICE_BUILD", sha)
         .env_remove("OPENWIZ_RELEASE_BUILD");
         if let Some(value) = signal {
