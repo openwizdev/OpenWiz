@@ -5,8 +5,14 @@ import fnmatch
 import json
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import unittest
 from urllib.parse import unquote
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_contracts
+import install
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / 'contracts/wizskills.v1.md'
@@ -133,6 +139,27 @@ class ContractTests(unittest.TestCase):
         rules = read_json(blocks[0])
         self.assertEqual(rules['schema'], 'openwiz.wizskills.v1')
         return rules
+
+    def test_lock_tracks_newest_wizskills_release(self):
+        rules = self.rules()
+        lock = install.read_lock(ROOT, rules)
+        code, output = install.git(['ls-remote', '--tags', '--exit-code', install.URL, 'refs/tags/v*'],
+                                   dict(install.caller_env(), GIT_TERMINAL_PROMPT='0'))
+        self.assertEqual(code, 0, 'cannot list WizSkills release tags')
+        check_contracts.check_release(lock, output.decode('utf-8'), rules)
+
+    def test_older_annotated_release_is_stale(self):
+        rules = self.rules()
+        lock = {'version': '0.7.0', 'commit': 'b' * 40, 'tree': 'c' * 40}
+
+        def tag(version, commit):
+            ref = 'refs/tags/v' + version
+            return 'a' * 40 + '\t' + ref + '\n' + commit + '\t' + ref + '^{}\n'
+
+        current = tag('0.7.0', lock['commit'])
+        check_contracts.check_release(lock, tag('0.6.99', 'd' * 40) + current, rules)
+        with self.assertRaisesRegex(ValueError, 'stale.*0.7.0.*0.10.0'):
+            check_contracts.check_release(lock, tag('0.10.0', 'd' * 40) + current, rules)
 
     def test_valid_package_and_carried_sources(self):
         rules = self.rules()

@@ -29,6 +29,25 @@ def read(path):
     return path.read_bytes()
 
 
+def check_release(lock, refs, rules):
+    tags = {}
+    for line in refs.splitlines():
+        oid, ref = line.split('\t')
+        if not re.fullmatch(rules['oid_pattern'], oid) or not ref.startswith('refs/tags/v') or ref in tags:
+            raise ValueError('invalid or duplicate WizSkills tag')
+        tags[ref] = oid
+    releases = {}
+    for ref, oid in tags.items():
+        if ref.endswith('^{}'):
+            if ref[:-3] not in tags:
+                raise ValueError('incomplete WizSkills tag listing')
+            version = ref[:-3].removeprefix('refs/tags/v')
+            if re.fullmatch(rules['version_pattern'], version):
+                releases[version] = oid
+    if releases.get(lock['version']) != lock['commit']:
+        raise ValueError('wizskills.lock does not match an annotated WizSkills tag')
+
+
 def problems(root):
     found = []
     for rel in carried(root):
