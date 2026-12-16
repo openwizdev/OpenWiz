@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gc
 import os
 import re
 import subprocess
@@ -100,6 +101,7 @@ class FixedWrites(unittest.TestCase):
         code, out, err = run('--writes', 'fixed')
         self.assertEqual((code, err), (0, ''), out)
         self.assertEqual(len(out), 1, out)
+        self.assertEqual(out[0], 'ok: fixed writes, current rules: P1 to P5 hold over 1403942 states')
         self.assertRegex(out[0], r'^ok: fixed writes, current rules: P1 to P5 hold over \d+ states$')
 
     def test_a_release_lost_under_a_failed_readback_breaks_p3(self):
@@ -148,6 +150,61 @@ class NotVacuous(unittest.TestCase):
         _, found, seen = model.check(Frozen())
         self.assertEqual(found, {})
         self.assertNotIn('lapsed beside a newer holder', seen)
+
+
+class Traversal(unittest.TestCase):
+    def test_idle_slot_reads_once_per_agent_and_notes(self):
+        class CountReads(model.Model):
+            def read(self, notes, agent):
+                self_outer.assertNotIn((notes, agent), reads)
+                reads.add((notes, agent))
+                return super().read(notes, agent)
+
+        self_outer = self
+        reads = set()
+        m = CountReads(None, 'split')
+        m.max_notes = 0
+        self.assertEqual(model.check(m), (8, {}, set()))
+        self.assertEqual(reads, {((), 0), ((), 1)})
+
+    def test_exact_parity(self):
+        class NoReadback(model.Model):
+            def readback_edit(self, notes, pending):
+                return notes, 'kept'
+
+        for m in (model.Model(), model.Model(None, 'split'), NoReadback(None, 'fixed'),
+                  *(model.Model(v) for v in model.VARIANTS)):
+            with self.subTest(writes=m.writes, variant=m.variant):
+                self.assertEqual(model.check(m), model._check_generic(m))
+
+    def test_custom_steps_keep_their_own_trace(self):
+        class Custom(model.Model):
+            def steps(self, s):
+                for label, nxt, events in super().steps(s):
+                    yield 'custom ' + label, nxt, events
+
+        m = Custom('no-post-fence')
+        m.max_notes = 2
+        result = model.check(m)
+        self.assertTrue(result[1]['P1'][0].startswith('custom '))
+        self.assertEqual(result, model._check_generic(m))
+
+    def test_failed_read_restores_gc_and_allows_retry(self):
+        class Interrupted(model.Model):
+            def read(self, notes, agent):
+                if notes and self.fail:
+                    raise OSError('read interrupted')
+                return super().read(notes, agent)
+
+        m = Interrupted()
+        m.max_notes = 1
+        m.fail = True
+        enabled = gc.isenabled()
+        with self.assertRaisesRegex(OSError, 'read interrupted'):
+            model.check(m)
+        self.assertEqual(gc.isenabled(), enabled)
+        m.fail = False
+        self.assertEqual(model.check(m), model._check_generic(m))
 
 
 def _iter_tests(suite):
