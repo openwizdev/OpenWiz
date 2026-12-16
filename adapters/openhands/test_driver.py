@@ -722,6 +722,85 @@ class InProcessDriverTests(unittest.TestCase):
             self.assertIsNotNone(cases, rel)
             self.assertGreaterEqual(len(cases), expected_min, rel)
 
+    def test_inproc_hostkey_requires_validated_loopback_origin_before_disabling_tls_guard(self):
+        self.assertTrue(hasattr(adapter_tests, '_run_hostkey_inproc'), 'adapter_tests._run_hostkey_inproc is missing')
+        import _ssl
+        self.assertIn('_ssl', sys.modules)
+        prev_hk = adapter_tests._HOSTKEY_MOD
+        self.addCleanup(setattr, adapter_tests, '_HOSTKEY_MOD', prev_hk)
+        hk = adapter_tests._load_hostkey()
+        argv = [sys.executable, '-I', adapter_tests.HOSTKEY_PATH]
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        host = fake.FakeOpenHands(KEY, tracker(folder))
+        self.addCleanup(host.close)
+
+        def fail_run(*args, **kwargs):
+            raise AssertionError('hk.run must not be reached when origin or isolation guard refuses')
+
+        if sys.flags.isolated:
+            with self.subTest(variant='missing-origin-tls-loaded'):
+                with patch.object(hk, 'run', fail_run):
+                    res = adapter_tests._run_hostkey_inproc(argv, b'', {})
+                body = json.loads(res.stdout)
+                self.assertEqual((res.returncode, res.stderr), (1, ''))
+                self.assertIn('native TLS loaded before the helper cleared its environment', body['error'])
+                self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+
+            with self.subTest(variant='missing-origin-tls-absent'):
+                with patch.object(hk, 'NATIVE_TLS', ('_synthetic_absent_tls',)), patch.object(hk, 'run', fail_run):
+                    res = adapter_tests._run_hostkey_inproc(argv, b'', {})
+                body = json.loads(res.stdout)
+                self.assertEqual((res.returncode, res.stderr), (1, ''))
+                self.assertIn('OPENWIZ_HOSTKEY_TEST_ORIGIN', body['error'])
+
+            for bad in ('https://example.com', 'http://127.0.0.1:0', 'http://127.0.0.1:65536',
+                        'http://127.0.0.1:8080/evil', '', None, 123):
+                with self.subTest(variant='invalid-origin', bad_origin=bad):
+                    with patch.object(hk, 'run', fail_run):
+                        res = adapter_tests._run_hostkey_inproc(argv, b'', {'OPENWIZ_HOSTKEY_TEST_ORIGIN': bad})
+                    body = json.loads(res.stdout)
+                    self.assertEqual((res.returncode, res.stderr), (1, ''))
+                    self.assertIn('OPENWIZ_HOSTKEY_TEST_ORIGIN', body['error'])
+                    self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+
+            driver_mod = adapter_tests.module(DRIVER, 'openhands_inproc_missing_origin_probe')
+            attrs = (
+                ('STATE', lambda e: e.get('OPENWIZ_OPENHANDS_STATE') or os.path.expanduser('~/.local/state/openwiz/openhands')),
+                ('POLL', lambda e: float(e.get('OPENWIZ_OPENHANDS_POLL') or 3)),
+                ('WAIT', lambda e: float(e.get('OPENWIZ_OPENHANDS_WAIT') or 90)),
+            )
+            planted = 'synthetic-planted-' + 'GuardKey0' * 2
+            key_var = hk.registry()['openhands']['variable']
+            no_origin_env = {k: v for k, v in os.environ.items() if k != 'OPENWIZ_HOSTKEY_TEST_ORIGIN'}
+            no_origin_env.update(OPENWIZ_OPENHANDS_POLL='0.01', OPENWIZ_OPENHANDS_STATE=folder, **{key_var: planted})
+            with self.subTest(variant='call-driver-missing-origin'):
+                with patch.object(hk, 'run', fail_run):
+                    code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, no_origin_env, attrs)
+                body = json.loads(out)
+                self.assertEqual((code, err), (1, ''))
+                self.assertIn('native TLS loaded before the helper cleared its environment', body['error'])
+                self.assertNotIn(planted, out + err)
+                self.assertEqual(host.requests, [])
+                self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+
+            with self.subTest(variant='valid-loopback-origin'):
+                valid_env = dict(no_origin_env, OPENWIZ_HOSTKEY_TEST_ORIGIN=host.origin)
+                valid_env.pop(key_var, None)
+                code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, valid_env, attrs)
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertIn('run', json.loads(out))
+                self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+                self.assertEqual(hk._key, [])
+
+        with self.subTest(variant='non-isolated-mode'):
+            with patch.object(adapter_tests, '_isolated_mode', lambda: False), patch.object(hk, 'run', fail_run):
+                res = adapter_tests._run_hostkey_inproc(argv, b'', {'OPENWIZ_HOSTKEY_TEST_ORIGIN': host.origin})
+            body = json.loads(res.stdout)
+            self.assertEqual((res.returncode, res.stderr), (1, ''))
+            self.assertIn('isolated mode', body['error'])
+            self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+
 
 if __name__ == '__main__':
     unittest.main()
