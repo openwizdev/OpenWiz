@@ -41,7 +41,8 @@ comparison wording below) are stated here and checked by
     },
     "spend": {
       "labels": {"unit": "credits", "method": "metered-cost-sum", "source": "fleet-cost-records"},
-      "unknown_reasons": ["no-records", "unreadable", "incomplete-read", "unmetered"]
+      "unknown_reasons": ["no-records", "unreadable", "incomplete-read", "unmetered"],
+      "unmetered_reasons": ["cost-unknown", "cost-unreadable", "no-cost-record", "not-merged", "not-read"]
     }
   },
   "banned_phrases": [
@@ -72,8 +73,12 @@ comparison wording below) are stated here and checked by
    a repeated JSON key at any depth and a non-finite number (`NaN`,
    `Infinity`) before it applies the schema.
 6. **Private values stay out.** No absolute path, home folder, email address,
-   account id, conversation text, prompt or tool output. Lanes appear by
-   their [usage v1](usage.v1.md) lane id; repositories as `owner/name`.
+   account id, key, conversation text, prompt or tool output, and no free
+   text: every reason is a code from a closed list. Lane ids and window
+   labels carry usage v1's [public label](usage.v1.md#lane-readings)
+   restrictions (the schema's `public_text`, copied from usage v1), so a
+   value shaped like an email, an account or organisation id or a key fails;
+   repositories appear as `owner/name`.
 
 ## The report
 
@@ -130,10 +135,18 @@ The `openwiz usage --record` readings in its 14-day history
 
 | Field | Rule |
 | --- | --- |
-| `value` | Integer `>= 1`: the number of readings counted in `lanes` |
+| `value` | Integer `>= 1`: the number of history readings, the sum of each lane's `readings` |
 | `unit`, `method`, `source` | `readings`, `usage-history-14d`, `usage-history` |
 | `window` | `days` is `14`; `to` is `measured_at`; `from` is `to` minus 14 days |
-| `lanes` | One or more rows, one per lane id and window label: `lane`, `window` (the reading's window label), `readings` (integer `>= 1`), `latest_used_percent` and `max_used_percent` (0 through 100, latest not above max), and `last_checked_at` inside `window` |
+| `lanes` | One or more rows, one per lane id: `lane`, `readings` (integer `>= 1`, the history lines of that lane in the window) and `windows` |
+| `windows` | One or more rows, one per window label in that lane: `label`, `readings` (how many of the lane's readings carried that label), `latest_used_percent` and `max_used_percent` (0 through 100, latest not above max), and `last_checked_at` inside `window` |
+
+Each history line is one lane reading, which may carry several windows. A
+reading counts once in its lane's `readings` and once in each window it
+carries, so one reading with a short and a weekly window gives `value` 1 and
+two window rows of 1 each. No window counts more readings than its lane, and
+a lane counts no more readings than its windows together (every counted
+reading carries at least one window).
 
 Only `signed-in` readings carry windows, so only they are counted. A
 `signed-out` or `unavailable` line is not a reading. With no history file,
@@ -166,7 +179,12 @@ reads them.
 | `value` | Number `>= 0`: the sum of `credits` over metered rows |
 | `unit`, `method`, `source` | `credits`, `metered-cost-sum`, `fleet-cost-records` |
 | `metered_count`, `unmetered_count` | How many rows are metered (at least 1) and unmetered |
-| `tickets` | One row per `repository` (compared without case) and `ticket`: `state` `metered` with `credits` (number `>= 0`) and `reason` `null`, or `state` `unmetered` with `credits` `null` and a non-empty `reason` |
+| `tickets` | One row per `repository` (compared without case) and `ticket`: `state` `metered` with `credits` (number `>= 0`) and `reason` `null`, or `state` `unmetered` with `credits` `null` and a `reason` from the pin's `unmetered_reasons` |
+
+The unmetered reasons are receipt v1's, as codes: `cost-unknown` (the cost
+record says unknown), `cost-unreadable` (it cannot be read), `no-cost-record`
+(a merged ticket with none), `not-merged` (the ticket is not merged yet) and
+`not-read` (its records were not read).
 
 Unmetered stays unmetered: an unmetered row adds nothing to `value`, is never
 written as `0` credits, and a rendering says how many tickets were left out.

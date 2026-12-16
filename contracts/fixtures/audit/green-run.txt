@@ -1,5 +1,4 @@
-# Green run at the hand-back head
-# python3 -I contracts/fixtures/audit/test_fixtures.py -v
+$ python3 -I contracts/fixtures/audit/test_fixtures.py -v
 test_agrees_with_a_reference_validator (__main__.AuditFixtures.test_agrees_with_a_reference_validator) ... ok
 test_boundary_values_pass (__main__.AuditFixtures.test_boundary_values_pass) ... ok
 test_contract_has_no_comparison_claim (__main__.AuditFixtures.test_contract_has_no_comparison_claim) ... ok
@@ -12,6 +11,6 @@ test_planted_comparison_is_caught (__main__.AuditFixtures.test_planted_compariso
 test_valid_fixtures_pass (__main__.AuditFixtures.test_valid_fixtures_pass) ... ok
 
 ----------------------------------------------------------------------
-Ran 10 tests in 0.221s
+Ran 10 tests in 0.159s
 
 OK

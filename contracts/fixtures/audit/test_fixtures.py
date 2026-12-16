@@ -53,9 +53,17 @@ def is_type(value, kind):
         "string": isinstance(value, str),
         "boolean": type(value) is bool,
         "null": value is None,
-        "integer": type(value) is int,
+        "integer": type(value) is int or (type(value) is float and value.is_integer()),
         "number": type(value) in (int, float) and math.isfinite(value),
     }[kind]
+
+
+def is_num(value):
+    return type(value) in (int, float)
+
+
+def same(a, b):
+    return a == b if is_num(a) and is_num(b) else a == b and type(a) is type(b)
 
 
 def validate_2020_12_subset(value, schema, root, path="$"):
@@ -64,13 +72,18 @@ def validate_2020_12_subset(value, schema, root, path="$"):
     if "oneOf" in schema:
         hits = sum(not validate_2020_12_subset(value, branch, root, path) for branch in schema["oneOf"])
         return [] if hits == 1 else [f"{path}: matches {hits} of oneOf"]
+    if "not" in schema and not validate_2020_12_subset(value, schema["not"], root, path):
+        return [f"{path}: matches not"]
+    for branch in schema.get("allOf", []):
+        if validate_2020_12_subset(value, branch, root, path):
+            return [f"{path}: fails allOf"]
     kinds = schema.get("type")
     if kinds is not None:
         kinds = kinds if isinstance(kinds, list) else [kinds]
         if not any(is_type(value, kind) for kind in kinds):
             return [f"{path}: not {'/'.join(kinds)}"]
     errors = []
-    if "const" in schema and (value != schema["const"] or type(value) is not type(schema["const"])):
+    if "const" in schema and not same(value, schema["const"]):
         errors.append(f"{path}: not {json.dumps(schema['const'])}")
     if "enum" in schema and value not in schema["enum"]:
         errors.append(f"{path}: not one of the enum")
@@ -80,8 +93,8 @@ def validate_2020_12_subset(value, schema, root, path="$"):
         if "maximum" in schema and value > schema["maximum"]:
             errors.append(f"{path}: above maximum")
     if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0):
-            errors.append(f"{path}: too short")
+        if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", len(value)):
+            errors.append(f"{path}: wrong length")
         if "pattern" in schema and not re.search(schema["pattern"], value):
             errors.append(f"{path}: does not match pattern")
     if isinstance(value, list):
@@ -140,14 +153,22 @@ def rules_beyond_schema(doc, phrases):
             errors.append("usage: window is not the 14 days ending at measured_at")
         if use["value"] != sum(lane["readings"] for lane in use["lanes"]):
             errors.append("usage: value is not the number of readings")
-        keys = [(lane["lane"], lane["window"]) for lane in use["lanes"]]
-        if len(set(keys)) != len(keys):
-            errors.append("usage: a lane window is listed twice")
+        ids = [lane["lane"] for lane in use["lanes"]]
+        if len(set(ids)) != len(ids):
+            errors.append("usage: a lane is listed twice")
         for lane in use["lanes"]:
-            if lane["latest_used_percent"] > lane["max_used_percent"]:
-                errors.append("usage: latest reading above the highest")
-            if not utc(w["from"]) <= utc(lane["last_checked_at"]) <= utc(w["to"]):
-                errors.append("usage: a reading outside the window")
+            labels = [win["label"] for win in lane["windows"]]
+            if len(set(labels)) != len(labels):
+                errors.append("usage: a window label is listed twice in a lane")
+            if max(win["readings"] for win in lane["windows"]) > lane["readings"]:
+                errors.append("usage: a window counts more readings than its lane")
+            if lane["readings"] > sum(win["readings"] for win in lane["windows"]):
+                errors.append("usage: a lane counts a reading with no window")
+            for win in lane["windows"]:
+                if win["latest_used_percent"] > win["max_used_percent"]:
+                    errors.append("usage: latest reading above the highest")
+                if not utc(w["from"]) <= utc(win["last_checked_at"]) <= utc(w["to"]):
+                    errors.append("usage: a reading outside the window")
     waste = s["waste_avoided"]
     if waste["state"] == "measured" and waste["value"] != sum(waste["counts"].values()):
         errors.append("waste_avoided: value is not the sum of the counts")
@@ -274,7 +295,7 @@ INVALID_BY_CATCH = {
         ("usage over 100", put(101, *SEC, "usage", "lanes", 0, "windows", 0, "max_used_percent"), "usage: matches 0 of oneOf"),
         ("usage window above lane", put(7, *SEC, "usage", "lanes", 0, "windows", 0, "readings"),
          "usage: a window counts more readings than its lane"),
-        ("usage lane above windows", put(11, *SEC, "usage", "lanes", 0, "readings"),
+        ("usage lane above windows", lambda d: (put(11, *SEC, "usage", "lanes", 0, "readings")(d), put(14, *SEC, "usage", "value")(d)),
          "usage: a lane counts a reading with no window"),
         ("usage duplicate window", put("5h", *SEC, "usage", "lanes", 0, "windows", 1, "label"),
          "usage: a window label is listed twice in a lane"),
@@ -409,6 +430,8 @@ class AuditFixtures(unittest.TestCase):
         self.assertEqual(p["sections"]["context_trimmed"]["labels"]["label"], "estimate")
         self.assertIn("no-before-state", p["sections"]["context_trimmed"]["unknown_reasons"])
         self.assertIn("unmetered", p["sections"]["spend"]["unknown_reasons"])
+        unmetered = at(defs, "unmetered_reason", "enum")
+        self.assertEqual(unmetered, p["sections"]["spend"]["unmetered_reasons"])
 
     def test_contract_has_no_comparison_claim(self):
         prose = re.sub(r"^```audit-v1\n.*?^```", "", CONTRACT.read_text(encoding="utf-8"), flags=re.M | re.S)
