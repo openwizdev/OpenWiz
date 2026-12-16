@@ -18,7 +18,95 @@ def _load(name, path):
     return mod
 
 
+_ISSUE_VIEW_SUB_ISSUES = '.subIssues.totalCount, (.subIssues.nodes[].number)'
+_ISSUE_VIEW_BODY = '.body'
+_ISSUE_VIEW_META = (
+    '"#\\(.number)\\t\\([.blockedBy.nodes[].number] | sort | map("#" + tostring) '
+    '| join(" ") | if . == "" then "none" else . end)\\t\\(.title)"'
+)
+_FAST_ISSUE_VIEW = {
+    ('subIssues', _ISSUE_VIEW_SUB_ISSUES),
+    ('body', _ISSUE_VIEW_BODY),
+    ('number,title,blockedBy', _ISSUE_VIEW_META),
+}
+
+
+def _fast_issue_view(argv):
+    if not (len(argv) == 7 and argv[:2] == ['issue', 'view'] and argv[3] == '--json' and argv[5] == '--jq'):
+        return None
+    if not (argv[2].isascii() and argv[2].isdigit()):
+        return None
+    fields, expr = argv[4], argv[6]
+    if (fields, expr) not in _FAST_ISSUE_VIEW:
+        return None
+    if os.environ.get('FAKE_GH_REVISION_WORLD') or os.environ.get('FAKE_GH_FAIL'):
+        return None
+    world_path = os.environ.get('FAKE_GH_WORLD') or ''
+    logfile = os.environ.get('FAKE_GH_LOG') or ''
+    if not world_path or not logfile:
+        return None
+    import json
+    try:
+        with open(world_path, encoding='utf-8') as handle:
+            world = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(world, dict):
+        return None
+    repo = world.get('repo')
+    issues = world.get('issues')
+    if not isinstance(repo, str) or not repo or not isinstance(issues, list):
+        return None
+    view_repo = os.environ.get('GH_REPO') or repo
+    number = int(argv[2])
+
+    def issue_repo(item):
+        return (item.get('repo') or repo) if isinstance(item, dict) else repo
+
+    def parent_repo(item):
+        return (item.get('parentRepo') or issue_repo(item)) if isinstance(item, dict) else repo
+
+    found = [item for item in issues
+             if isinstance(item, dict) and type(item.get('number')) is int
+             and item['number'] == number and issue_repo(item) == view_repo]
+    if not found:
+        return None
+    issue = found[0]
+    if fields == 'subIssues':
+        subs = [s.get('number') for s in issues
+                if isinstance(s, dict) and type(s.get('parent')) is int
+                and s['parent'] == number and parent_repo(s) == view_repo]
+        if not all(type(num) is int for num in subs):
+            return None
+        rendered = '\n'.join([str(len(subs)), *[str(num) for num in subs]]) + '\n'
+    elif fields == 'body':
+        body = issue.get('body')
+        if body is None or body is False:
+            body = ''
+        if not isinstance(body, str):
+            return None
+        rendered = body + '\n'
+    else:
+        title = issue.get('title')
+        raw_blocked = issue.get('blockedBy')
+        blocked = [] if raw_blocked is None else raw_blocked
+        if not isinstance(title, str) or not isinstance(blocked, list) or not all(type(b) is int for b in blocked):
+            return None
+        blockers = ' '.join('#%d' % b for b in sorted(blocked)) or 'none'
+        rendered = '#%d\t%s\t%s\n' % (number, blockers, title)
+    try:
+        with open(logfile, 'a', encoding='utf-8') as log:
+            log.write('issue view %s %s\n' % (argv[2], fields))
+    except OSError:
+        return None
+    sys.stdout.write(rendered)
+    return 0
+
+
 def main(argv):
+    fast = _fast_issue_view(argv)
+    if fast is not None:
+        return fast
     if (argv == ['api', 'user', '--jq', '.login']
             or argv[:2] == ['repo', 'view'] and len(argv) > 2 and not argv[2].startswith('-')
             or argv[:3] == ['api', '-X', 'POST'] and len(argv) > 3 and argv[3] == 'user/repos'
