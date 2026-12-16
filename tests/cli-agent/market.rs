@@ -794,7 +794,9 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
         }
         let (mut out, mut err) = (vec![], vec![]);
         let rc = market::run_with(&args, &src, &SystemProbe, &mut out, &mut err);
-        if rc != 0 {assert!(out.is_empty(),"failure leaked a success card");}
+        if rc != 0 {
+            assert!(out.is_empty(), "failure leaked a success card");
+        }
         let text = String::from_utf8([out, err].concat()).unwrap();
         assert_eq!(rc, expected, "{catches}: {text}");
         assert_eq!(src.calls.load(Ordering::Relaxed), 1);

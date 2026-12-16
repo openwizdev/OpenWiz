@@ -9,11 +9,14 @@ use serde_json::Value;
 
 use crate::{EXIT_OK, EXIT_READ_FAILED, EXIT_USAGE, UsageError, response};
 
+mod install;
+
 pub const INDEX_URL: &str = "https://openwiz.dev/market/registry.json";
 pub const READ_TIMEOUT_SECS: u64 = 60;
 pub const SCHEMA_ID: &str = "openwiz.market.v1";
 
-pub const USAGE: &str = "  openwiz market search <need> [--json]\n";
+pub const USAGE: &str =
+    "  openwiz market search <need> [--json]\n  openwiz market install <id> [--yes]\n";
 pub const HELP: &str = "market search <need> [--json]
   Searches the public OpenWiz market index at
   https://openwiz.dev/market/registry.json for tools, skills and drivers that
@@ -25,8 +28,12 @@ pub const HELP: &str = "market search <need> [--json]
   disk (otherwise github_signed_in reports unknown without opening credentials).
   A read timeout reports unknown, never zero results. --json prints
   openwiz.market.v1.
+market install <id> [--yes]
+  Preview one listing and its files without writing. --yes installs a verified
+  bundled skill or starts the verified driver fetcher, which may ask for
+  terminal confirmation. Successful installs record a local receipt.
 ";
-pub const EXIT_CODES: &str = "  0  market search: index read and search report printed
+pub const EXIT_CODES: &str = "  0  market install: preview or installation complete\n  1  market install: listing refused, read or installation failed\n  0  market search: index read and search report printed
   1  market search: index read timed out or failed (state unknown), or output failed
 ";
 
@@ -40,6 +47,7 @@ pub struct SearchArgs {
 pub enum Parsed {
     Help { json: bool },
     Search(SearchArgs),
+    Install { id: String, yes: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,6 +94,7 @@ pub struct MarketListing {
     pub status: ListingStatus,
     pub command: Option<String>,
     pub category: Option<String>,
+    details: Value,
     pub has_proof: bool,
     pub has_package: bool,
     pub package_driver: Option<String>,
@@ -345,10 +354,23 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
         return Ok(Parsed::Help { json });
     }
     let Some((first, rest)) = words.split_first() else {
-        return usage("the only market command is search");
+        return usage("expected search or install");
     };
+    if *first == "install" {
+        return match rest {
+            [id] if is_valid_id(id) => Ok(Parsed::Install {
+                id: id.to_string(),
+                yes: false,
+            }),
+            [id, "--yes"] | ["--yes", id] if is_valid_id(id) => Ok(Parsed::Install {
+                id: id.to_string(),
+                yes: true,
+            }),
+            _ => Err(UsageError("expected market install <id> [--yes]".into())),
+        };
+    }
     if *first != "search" {
-        return usage("the only market command is search");
+        return usage("expected search or install");
     }
     let mut json = false;
     let mut need: Option<String> = None;
@@ -460,6 +482,13 @@ fn parse_listing(value: &Value) -> Result<MarketListing, &'static str> {
         Some(_) => return Err("invalid listing category"),
     };
     let key_host = match obj.get("key_host") {
+        Some(Value::Object(host)) => Some(
+            host.get("origin")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("https://"))
+                .ok_or("invalid listing key_host origin")?
+                .to_owned(),
+        ),
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(_) => return Err("invalid listing key_host"),
@@ -507,6 +536,7 @@ fn parse_listing(value: &Value) -> Result<MarketListing, &'static str> {
         status,
         command,
         category,
+        details: value.clone(),
         has_proof: proof_obj.is_some(),
         has_package: package_obj.is_some(),
         package_driver,
@@ -606,6 +636,15 @@ pub fn run_with(
             return write_output(stdout, stderr, &text, EXIT_OK);
         }
         Ok(Parsed::Search(search)) => search,
+        Ok(Parsed::Install { id, yes }) => {
+            return match install::run(source, &id, yes, stdout) {
+                Ok(()) => EXIT_OK,
+                Err(reason) => {
+                    let _ = writeln!(stderr, "openwiz: market install: {reason}");
+                    EXIT_READ_FAILED
+                }
+            };
+        }
         Err(UsageError(message)) => {
             let _ = writeln!(stderr, "openwiz: {message} (see openwiz --help)");
             return EXIT_USAGE;

@@ -549,6 +549,7 @@ const LOOP_SCHEDULER_LAUNCHER: &str = "../crates/cli/src/loop_apply.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
 const LOOP_FIRE: &str = "../crates/cli/src/loop_fire.rs";
 
+const MARKET_INSTALL: &str = "../crates/cli/src/market/install.rs";
 const MARKET_SEARCH: &str = "../crates/cli/src/market.rs";
 
 #[test]
@@ -697,6 +698,8 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
         .canonicalize()
         .expect("the market search source");
     let mut market_checked = false;
+    let market_install = canonical_loop(MARKET_INSTALL);
+    let mut install_checked = false;
     for (path, text) in product_sources() {
         let starts_process = text.contains("process::Command")
             || text.contains("Command::new")
@@ -755,6 +758,15 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
                 "{USAGE_DRIVER_RUNNER}"
             );
             usage_ran = true;
+            continue;
+        }
+        if canonical == market_install {
+            assert_eq!(
+                install_source_problems(&text),
+                Vec::<String>::new(),
+                "{MARKET_INSTALL}"
+            );
+            install_checked = true;
             continue;
         }
         if canonical == market_search {
@@ -843,6 +855,7 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
         "{LOOP_SCHEDULER_LAUNCHER} was not checked"
     );
     assert!(fired, "{LOOP_FIRE} was not checked");
+    assert!(install_checked, "{MARKET_INSTALL} was not checked");
     assert!(market_checked, "{MARKET_SEARCH} was not checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
@@ -2930,6 +2943,123 @@ fn market_search_exception_rejects_planted_widening() {
         assert!(
             !market_source_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
             "missed {extra}"
+        );
+    }
+}
+
+fn install_source_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 1),
+            ("process::{", 0),
+            (".spawn(", 1),
+            (".status(", 0),
+            (".output(", 0),
+            (".exec(", 0),
+            ("fetch_driver", 2),
+            (
+                "fetch_driver(yes,&build,name,&index.commit,package,&item.publisher)",
+                1,
+            ),
+            ("if!yes{returnout.write_all(card.as_bytes())", 1),
+            ("--loopback", 0),
+            (".arg(", 5),
+            (".args(", 2),
+            (".env_clear(", 1),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn fetch_driver(yes:bool,build:&Build,name:&str,commit:&str,package:&Value,publisher:&str,)->io::Result<()>",
+        r#"fn fetch_driver(
+    yes: bool,
+    build: &Build,
+    name: &str,
+    commit: &str,
+    package: &Value,
+    publisher: &str,
+) -> io::Result<()> {
+    if !yes || !name_ok(name) || !is_hex40(commit) {
+        return Err(io::Error::other(REFUSAL));
+    }
+    let script = "runtime/drivers/fetch.py";
+    build.asset(script)?;
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg(build.path.join(script))
+        .args(["add", name, "--root"])
+        .arg(&build.root)
+        .arg("--build")
+        .arg(&build.path)
+        .args(["--market-commit", commit])
+        .env_clear()
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?;
+    let limit = Instant::now() + Duration::from_secs(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(
+                    "driver fetch timed out or could not be observed",
+                ));
+            }
+        }
+    }
+    rustix::fs::fcntl_setfl(child.stdout.as_ref().unwrap(), rustix::fs::OFlags::NONBLOCK)?;
+    let output = child.wait_with_output()?;
+    let reply = json_once::parse(&output.stdout, false).ok();
+    if !output.status.success()
+        || reply
+            != Some(
+                json!({"name":name,"version":package["version"],"publisher":publisher,"repository":package["repository"],"sha256":package["sha256"]}),
+            )
+    {
+        return Err(io::Error::other(
+            "driver install not confirmed; check the selected build and run in a terminal",
+        ));
+    }
+    Ok(())
+}
+"#,
+    );
+    problems
+}
+
+#[test]
+fn market_install_rejects_launcher_widening() {
+    let catches = "catches: unconfirmed installs or a different program, script, argument or second launch outside the search guard";
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_INSTALL)).unwrap();
+    assert_eq!(install_source_problems(&text), Vec::<String>::new());
+    for (before, after) in [
+        ("/usr/bin/python3", "python3"),
+        ("runtime/drivers/fetch.py", "other.py"),
+        ("--market-commit", "--loopback"),
+        ("--build", "--other"),
+        ("!yes ||", "false ||"),
+        ("fetch_driver(yes,", "fetch_driver(true,"),
+        (".spawn()?", ".arg(name).spawn()?"),
+        (
+            ".env_clear()",
+            ".env_clear(); std::process::Command::new(name)",
+        ),
+    ] {
+        let planted = text.replacen(before, after, 1);
+        assert_ne!(planted, text);
+        assert!(
+            !install_source_problems(&planted).is_empty(),
+            "{catches}: {after}"
         );
     }
 }
