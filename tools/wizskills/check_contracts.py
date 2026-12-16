@@ -29,6 +29,13 @@ def read(path):
     return path.read_bytes()
 
 
+def precedence(version):
+    core, dash, pre = version.partition('+')[0].partition('-')
+    identifiers = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                        for part in pre.split('.') if part)
+    return tuple(map(int, core.split('.'))), not dash, identifiers
+
+
 def check_release(lock, refs, rules):
     tags = {}
     for line in refs.splitlines():
@@ -46,6 +53,10 @@ def check_release(lock, refs, rules):
                 releases[version] = oid
     if releases.get(lock['version']) != lock['commit']:
         raise ValueError('wizskills.lock does not match an annotated WizSkills tag')
+
+    newest = max(releases, key=precedence)
+    if precedence(lock['version']) < precedence(newest):
+        raise ValueError(f"stale wizskills.lock: v{lock['version']} is behind WizSkills v{newest}")
 
 
 def problems(root):
