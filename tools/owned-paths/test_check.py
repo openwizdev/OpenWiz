@@ -351,6 +351,10 @@ class Check(unittest.TestCase):
             ('empty', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`\n', '')),
             ('unbackticked', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', '- tools/egress-audit/allowed.json')),
             ('duplicate-section', fixture['fleet_md'] + '\n## Protected paths\n\n- `tools/other.json`\n'),
+            ('indented-bullet', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', '  - `tools/egress-audit/allowed.json`')),
+            ('valid-plus-indented-bullet', fixture['fleet_md'].replace(
+                '- `tools/egress-audit/allowed.json`', '- `tools/other.json`\n  - `tools/egress-audit/allowed.json`')),
+            ('none-mixed-indented', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`')),
         ):
             with self.subTest(case=label):
                 broken = dict(valid_case, exit=2, admitted=[], refused=[])
@@ -491,11 +495,26 @@ class Check(unittest.TestCase):
              [path], []),
             ('multi-repo-ambiguous', f'**F4 supporting edits granted:** `notes/ok.md` in `example/project`, `{path}` in `example/other`.',
              [path], []),
+            ('header-paren-exclusion', f'**F4 supporting edit granted (excluding `{path}`):** `{path}`.',
+             [path], []),
+            ('header-paren-revoked', f'**F4 supporting edit granted (revoked):** `{path}`.',
+             [path], []),
+            ('header-paren-note', f'**F4 supporting edit granted (notes only):** `{path}`.',
+             [path], []),
+            ('header-unbalanced-bold', f'**F4 supporting edit granted: `{path}`.',
+             [path], []),
+            ('header-code-indented', f'    **F4 supporting edit granted:** `{path}`.',
+             [path], []),
+            ('header-dangling-and', f'**F4 supporting edits granted:** and\n- `{path}`',
+             [path], []),
+            ('bullet-code-indented', f'**F4 supporting edits granted:**\n    - `{path}`',
+             [path], []),
         ]
         for name, body, files, admitted in refused_cases:
-            case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
-                    'exit': 1, 'admitted': admitted, 'refused': [path]}
-            self.verdict(name, self._reaction_scenario(fixture, case))
+            with self.subTest(case=name, catches=f'{name} bypasses canonical protected F4 declaration guard'):
+                case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                        'exit': 1, 'admitted': admitted, 'refused': [path]}
+                self.verdict(name, self._reaction_scenario(fixture, case))
 
         admitted_cases = [
             ('positive-multi-path', f'**F4 supporting edits granted:** `notes/ok.md`, `{path}`.',
@@ -504,11 +523,16 @@ class Check(unittest.TestCase):
              ['notes/ok.md', path]),
             ('positive-repo-with-why', f'**F4 supporting edit granted:** `{path}` in `example/project`.\n\nWhy: synthetic allowlist update.',
              [path]),
+            ('positive-bold-before-colon', f'**F4 supporting edit granted**: `{path}`.',
+             [path]),
+            ('positive-plain-marker', f'F4 supporting edit granted: `{path}`.',
+             [path]),
         ]
         for name, body, files in admitted_cases:
-            case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
-                    'exit': 0, 'admitted': files, 'refused': []}
-            self.verdict(name, self._reaction_scenario(fixture, case))
+            with self.subTest(case=name, catches=f'{name} valid canonical protected F4 grant wrongly refused'):
+                case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                        'exit': 0, 'admitted': files, 'refused': []}
+                self.verdict(name, self._reaction_scenario(fixture, case))
 
 
 if __name__ == '__main__':
