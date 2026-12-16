@@ -1,0 +1,62 @@
+{
+  "scenario": "width",
+  "description": "Synthetic serial plan. The test supplies the fleet rules and approval comment.",
+  "synthetic_assumptions": [
+    "Synthetic serial plan with three tickets in unsorted membership order."
+  ],
+  "responses": [
+    {
+      "argv": [
+        "repo",
+        "view",
+        "--json",
+        "defaultBranchRef,nameWithOwner,url"
+      ],
+      "stdout": "{\"defaultBranchRef\":{\"name\":\"main\"},\"nameWithOwner\":\"synthetic/example\",\"url\":\"https://example.invalid/synthetic/example\"}"
+    },
+    {
+      "argv": [
+        "issue",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "1000",
+        "--json",
+        "blockedBy,body,id,labels,milestone,number,state,subIssues,title"
+      ],
+      "stdout_file": "issues.json"
+    },
+    {
+      "argv": [
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "1000",
+        "--json",
+        "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title"
+      ],
+      "stdout": "[]"
+    },
+    {
+      "argv": [
+        "api",
+        "repos/{owner}/{repo}/git/ref/heads/main",
+        "--jq",
+        "{sha: .object.sha}"
+      ],
+      "stdout": "{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}"
+    },
+    {
+      "argv": [
+        "repo",
+        "view",
+        "--json",
+        "nameWithOwner,isPrivate"
+      ],
+      "stdout": "{\"nameWithOwner\": \"synthetic/example\", \"isPrivate\": true}"
+    }
+  ]
+}
