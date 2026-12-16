@@ -553,6 +553,17 @@ class Sprites(unittest.TestCase):
             f.seek(0)
             self.assertEqual(f.read(), '', 'the driver read an ambient value')
 
+    def test_a_symlink_state_folder_is_refused_without_changing_target_mode(self):
+        state = self.env['OPENWIZ_SPRITES_STATE']
+        target = os.path.join(os.path.dirname(state), 'target-state')
+        os.mkdir(target, 0o755)
+        os.chmod(target, 0o755)
+        os.symlink(target, state)
+        code, err = self.driver('start', REQUEST)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o755)
+        self.assertEqual(os.listdir(target), [])
+
     def test_the_state_folder_and_every_file_in_it_are_owner_only(self):
         state = self.env['OPENWIZ_SPRITES_STATE']
         os.mkdir(state, 0o755)
