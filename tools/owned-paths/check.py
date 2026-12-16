@@ -12,6 +12,14 @@ USAGE = """  check.py --pr N [--repo OWNER/NAME]           a pull request's chan
 REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
 GRANT = re.compile(r'F4 supporting edits? granted', re.I)
+PROTECTED_F4_LINE = re.compile(
+    r'^\s*(?:\*\*)?F4 supporting edits? granted(?:\s*\([^)]*\))?(?:\*\*)?:(?:\*\*)?\s*(.*?)\s*$', re.I)
+PROTECTED_F4_BULLET = re.compile(r'^\s*[-*]\s+(.*?)\s*$')
+PROTECTED_F4_NEGATION = re.compile(
+    r'\b(?:exclud(?:e[sd]?|ing)|not|except|without|never|no|none|deny|denied|'
+    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|outside|unrelated|instead|rather|'
+    r'omit(?:ted|ting)?|reject(?:ed|ing)?|skip(?:ped|ping)?|other\s+than)\b', re.I)
+PROTECTED_F4_RESIDUAL = re.compile(r'[\s,;:.]*(?:and[\s,;:.]*)*', re.I)
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
@@ -355,6 +363,75 @@ def _f4_grant_paths(body, repo):
     return paths if (not repos or repo in repos) else []
 
 
+def _parse_protected_f4_entry(text, owner, repos, paths):
+    pos = 0
+    residual_parts = []
+    for t in re.finditer(r'`([^`]*)`', text):
+        prefix = text[pos:t.start()]
+        token = t.group(1)
+        in_repo = re.search(r'\bin\s+$', prefix, re.I)
+        if (in_repo and REPO_NAME.fullmatch(token)
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+            residual_parts.append(prefix[:in_repo.start()])
+        elif is_path(token):
+            paths.append(token)
+            residual_parts.append(prefix)
+        else:
+            return False
+        pos = t.end()
+    residual_parts.append(text[pos:])
+    residual = ''.join(residual_parts)
+    if '`' in residual:
+        return False
+    return PROTECTED_F4_RESIDUAL.fullmatch(residual) is not None
+
+
+def _protected_f4_grant_paths(body, repo):
+    if not body or len(GRANT.findall(body)) != 1:
+        return []
+    lines = body.splitlines()
+    owner = repo.split('/')[0]
+    in_fence = False
+    decl_idx = None
+    decl_rest = ''
+    for idx, line in enumerate(lines):
+        if re.match(r'^\s*(```|~~~)', line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = PROTECTED_F4_LINE.match(line)
+        if m:
+            decl_idx = idx
+            decl_rest = m.group(1)
+            break
+    if decl_idx is None:
+        return []
+    decl_lines = {decl_idx}
+    repos, paths = set(), []
+    if decl_rest and not _parse_protected_f4_entry(decl_rest, owner, repos, paths):
+        return []
+    idx = decl_idx + 1
+    while idx < len(lines):
+        bm = PROTECTED_F4_BULLET.match(lines[idx])
+        if not bm:
+            break
+        decl_lines.add(idx)
+        if not _parse_protected_f4_entry(bm.group(1), owner, repos, paths):
+            return []
+        idx += 1
+    if not paths or len(repos) > 1 or (repos and repo not in repos):
+        return []
+    for idx, line in enumerate(lines):
+        if idx in decl_lines or not PROTECTED_F4_NEGATION.search(line):
+            continue
+        mentioned = [t.group(1) for t in re.finditer(r'`([^`]*)`', line) if is_path(t.group(1))]
+        if not mentioned or any(covers(m, p) or covers(p, m) for p in paths for m in mentioned):
+            return []
+    return paths
+
+
 def grant_paths(body, repo):
     return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
@@ -412,7 +489,7 @@ def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown)
         if author(c) & trusted:
             granted += grant_paths(body, repo)
         if needed_protected and is_trusted_bot(c, bots):
-            matching = [r for r in _f4_grant_paths(body, repo)
+            matching = [r for r in _protected_f4_grant_paths(body, repo)
                         if any(exact_path(r, p) for p in needed_protected)]
             if matching:
                 complete_comment_reactions(c, source_label)
