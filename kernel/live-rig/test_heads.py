@@ -337,7 +337,7 @@ class Heads(unittest.TestCase):
         self.assertEqual(lines[:3], ['ran fixture-four: 4 of 5 at %s' % self.head[:12],
                                      'would post on openwizdev/OpenWiz#202:',
                                      '**FX2L live kit run: 4 of 5 pass**, at head `%s`' % self.head])
-        self.assertIn('fail wake: builder status note 2 did not change after the wake', lines)
+        self.assertIn('fail wake: cannot wake; next: fix the fixture', lines)
         self.assertNotIn('would add', out)
         self.assertEqual((self.found('.txt'), self.writes()), ([], []))
 
