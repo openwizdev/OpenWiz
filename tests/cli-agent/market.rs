@@ -670,3 +670,221 @@ fn market_search_help_and_usage_errors_keep_cli_contract() {
     assert_eq!(err_doc["schema"], "openwiz.cli-error.v1");
     assert!(!sandbox.0.join("calls").exists());
 }
+
+#[test]
+fn market_install_requires_one_id_and_explicit_consent() {
+    let catches =
+        "catches: ambiguous flags or a second id reaching a write through search dispatch";
+    for argv in [
+        &["install", "demo"][..],
+        &["install", "demo", "--yes"],
+        &["install", "--yes", "demo"],
+    ] {
+        assert!(market::parse(&os_args(argv)).is_ok(), "{catches}: {argv:?}");
+    }
+    for argv in [
+        &["install"][..],
+        &["install", ""],
+        &["install", "../demo"],
+        &["install", "demo", "other"],
+        &["install", "demo", "--yes", "--yes"],
+        &["install", "demo", "--json"],
+    ] {
+        assert!(
+            market::parse(&os_args(argv)).is_err(),
+            "{catches}: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn market_install_selected_build() {
+    let catches = "catches: preview writes, missing or substituted pins, duplicate selections, receipt loss and unconfirmed driver installs";
+    let source = "1".repeat(40);
+    let pin = "2".repeat(40);
+    let snapshot = "3".repeat(40);
+    let skill = "runtime/skills/demo/SKILL.md";
+    let script = "runtime/drivers/fetch.py";
+    let Some(root) = std::env::var_os("SYN_MARKET_ROOT") else {
+        let sandbox = Sandbox::new();
+        let root = sandbox
+            .0
+            .canonicalize()
+            .unwrap()
+            .join("install with ' spaces");
+        let build = root.join("state/service/builds").join(&source);
+        fs::create_dir_all(&build).unwrap();
+        std::os::unix::fs::symlink(&build, root.join("current")).unwrap();
+        let exe = build.join("openwiz");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let output = Command::new(exe)
+            .env_clear()
+            .env("SYN_MARKET_ROOT", &root)
+            .env("HOME", root.join("home"))
+            .arg("--exact")
+            .arg("market::market_install_selected_build")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{catches}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let root = Path::new(&root);
+    let build = root.join("current").canonicalize().unwrap();
+    let dest = root.join("home/.codex/skills/demo");
+    let log = root.join("state/market/installs.jsonl");
+    fs::create_dir_all(root.join("home/.codex")).unwrap();
+    let fake = r#"#!/not/an/interpreter
+import sys, json, pathlib, os, signal
+root = pathlib.Path(sys.argv[4])
+(root/'calls').write_text(json.dumps(sys.argv))
+assert sys.flags.isolated
+mode = (root/'answer').read_text()
+if mode == 'signal': os.kill(os.getpid(), signal.SIGTERM)
+if mode == 'error': print('{"error":"refused"}')
+elif mode != 'yes': sys.exit(1)
+else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',repository='synthetic/relay',sha256='a'*64)))
+"#;
+    let mut assets = vec![];
+    for (path, data) in [
+        ("runtime/openwiz-build.txt", "test".to_string()),
+        (
+            "runtime/wizskills.lock",
+            json!({"version":"0.5.1","commit":pin,"tree":snapshot}).to_string(),
+        ),
+        (skill, "# Synthetic".into()),
+        ("runtime/skills/demo/scripts/run.sh", "#!/bin/sh\n".into()),
+        (script, fake.into()),
+    ] {
+        let file = build.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, &data).unwrap();
+        let mode = if path.ends_with(".sh") { 0o700 } else { 0o600 };
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        assets.push(json!({"path":path,"mode":format!("{mode:04o}"),"bytes":data.len(),"sha256":openwiz_core::messaging::sha256_hex(data.as_bytes())}));
+    }
+    fs::write(
+        build.join("install-manifest.json"),
+        json!({"schema":"openwiz.install.v1","source":source,"assets":assets}).to_string(),
+    )
+    .unwrap();
+    let mut index = load_fixture("registry.json");
+    index["commit"] = json!(snapshot);
+    let item = &mut index["listings"][1];
+    item["id"] = json!("wizskills-demo");
+    item["proof"] = json!({"skill":{"source":format!("openwizdev/WizSkills@{pin}")}});
+    let driver = &mut index["listings"][2];
+    driver["publisher"] = json!("synthetic");
+    driver["package"] = json!({"driver":"relay","version":"1.0.0","commit":pin,"sha256":"a".repeat(64),"kit_commit":source,"repository":"synthetic/relay","asset_url":"https://github.com/synthetic/relay/releases/download/v1.0.0/driver.tar.gz"});
+    driver["proof"] =
+        json!({"receipt":{"path":"receipts/syn-review-driver/2026-01-01-222222222222.txt"}});
+    let run = |data: &str, id: &str, yes: bool, expected: i32| {
+        let src = FakeSource::ok(data);
+        let mut args = os_args(&["install", id]);
+        if yes {
+            args.push("--yes".into());
+        }
+        let (mut out, mut err) = (vec![], vec![]);
+        let rc = market::run_with(&args, &src, &SystemProbe, &mut out, &mut err);
+        let text = String::from_utf8([out, err].concat()).unwrap();
+        assert_eq!(rc, expected, "{catches}: {text}");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        text
+    };
+    let full = index.to_string();
+    let id = "wizskills-demo";
+    let card = run(&full, id, false, 0);
+    for label in [
+        "Repositories",
+        "Secrets",
+        "Network",
+        "Money",
+        "Cost",
+        "verified",
+        "scripts/run.sh",
+        ".openwiz-skill",
+        "installs.jsonl",
+    ] {
+        assert!(card.contains(label), "{card}");
+    }
+    assert!(!dest.parent().unwrap().exists() && !log.parent().unwrap().exists());
+    assert!(run(&full, "review", true, 1).contains("listed only: no verified package yet"));
+    run(&full[..full.len() - 1], id, true, 1);
+    let mut dup = index.clone();
+    dup["listings"]
+        .as_array_mut()
+        .unwrap()
+        .push(index["listings"][1].clone());
+    run(&dup.to_string(), id, true, 1);
+    run(&full.replace(&pin, &"4".repeat(40)), id, true, 1);
+    let extra = build.join("runtime/skills/demo/extra");
+    fs::write(&extra, "extra").unwrap();
+    run(&full, id, true, 1);
+    fs::remove_file(extra).unwrap();
+    fs::write(build.join(skill), "changed").unwrap();
+    run(&full, id, true, 1);
+    fs::write(build.join(skill), "# Synthetic").unwrap();
+    assert!(!log.exists() && !dest.exists());
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let old =
+        format!("{{\"id\":\"other\",\"version\":\"1.0.0\",\"time\":1,\"ref\":\"{source}\"}}\n");
+    fs::write(&log, &old).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("mine"), "keep").unwrap();
+    run(&full, id, true, 1);
+    assert_eq!(fs::read_to_string(dest.join("mine")).unwrap(), "keep");
+    fs::rename(&dest, dest.with_file_name("other")).unwrap();
+    run(&full, id, true, 0);
+    assert_eq!(
+        fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+        "# Synthetic"
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join(".openwiz-skill")).unwrap(),
+        format!("openwiz.skill-copy.v1\n{source}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dest.with_file_name("other").join("mine")).unwrap(),
+        "keep"
+    );
+    let first = fs::read_to_string(&log).unwrap();
+    assert!(first.starts_with(&old));
+    let row: Value = serde_json::from_str(first.strip_prefix(&old).unwrap()).unwrap();
+    assert_eq!(row["ref"], pin);
+    assert_eq!(row["version"], "0.5.1");
+    let driver = "syn-review-driver";
+    assert!(run(&full, driver, false, 0).contains("drivers/relay/approval.json"));
+    assert!(!root.join("calls").exists());
+    for answer in ["no", "signal", "error", "yes"] {
+        fs::write(root.join("answer"), answer).unwrap();
+        run(&full, driver, true, if answer == "yes" { 0 } else { 1 });
+        if answer != "yes" {
+            assert_eq!(fs::read_to_string(&log).unwrap(), first);
+        }
+    }
+    let args: Value = serde_json::from_slice(&fs::read(root.join("calls")).unwrap()).unwrap();
+    assert_eq!(
+        args,
+        json!([
+            build.join(script),
+            "add",
+            "relay",
+            "--root",
+            root,
+            "--build",
+            build,
+            "--market-commit",
+            snapshot
+        ])
+    );
+    let last = fs::read_to_string(log).unwrap();
+    let row: Value = serde_json::from_str(last.strip_prefix(&first).unwrap()).unwrap();
+    assert_eq!(row["id"], driver);
+    assert_eq!(row["ref"], pin);
+    assert!(row["time"].is_u64());
+}
