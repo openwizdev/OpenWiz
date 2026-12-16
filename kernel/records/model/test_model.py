@@ -172,9 +172,14 @@ class Traversal(unittest.TestCase):
             def readback_edit(self, notes, pending):
                 return notes, 'kept'
 
-        for m in (model.Model(), model.Model(None, 'split'), NoReadback(None, 'fixed'),
-                  *(model.Model(v) for v in model.VARIANTS)):
+        for m in (model.Model(), model.Model(None, 'split'), NoReadback(None, 'fixed')):
             with self.subTest(writes=m.writes, variant=m.variant):
+                self.assertEqual(model.check(m), model._check_generic(m))
+
+    def test_variant_parity(self):
+        for variant in model.VARIANTS:
+            with self.subTest(variant=variant):
+                m = model.Model(variant)
                 self.assertEqual(model.check(m), model._check_generic(m))
 
     def test_custom_steps_keep_their_own_trace(self):
@@ -277,8 +282,10 @@ def _run_parallel(heavy=(), verbosity=2):
 if __name__ == '__main__':
     _run_parallel(
         heavy=(
+            'test_variant_parity',
             'test_the_fixed_write_order_holds_every_rule',
             'test_a_release_lost_under_a_failed_readback_breaks_p3',
+            'test_exact_parity',
             'test_each_variant_breaks_the_rule_it_drops',
             'test_the_lost_release_needs_two_overlapping_wakes',
             'test_the_fixed_order_without_its_edit_readback_breaks_again',
