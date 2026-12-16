@@ -549,12 +549,6 @@ const LOOP_SCHEDULER_LAUNCHER: &str = "../crates/cli/src/loop_apply.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
 const LOOP_FIRE: &str = "../crates/cli/src/loop_fire.rs";
 
-/// #5942, F4 grant approved by jparker2006 2026-12-16: `openwiz market search`
-/// starts only `/usr/bin/curl` with fixed HTTPS-only arguments capped at 60s
-/// for `https://openwiz.dev/market/registry.json` (cleared environment, closed
-/// stdin) and the read-only `gh auth status` probe with closed stdin and
-/// discarded stdout/stderr (no token output).
-/// Record: https://github.com/openwizdev/OpenWiz/issues/5942#issuecomment-7776374201
 const MARKET_SEARCH: &str = "../crates/cli/src/market.rs";
 
 #[test]
@@ -2674,7 +2668,8 @@ fn lr11_loop_fire_exception_rejects_planted_widening() {
 const MARKET_FETCH_CURL_SIGNATURE: &str =
     "fn fetch_registry_curl() -> std::io::Result<std::process::Output>";
 const MARKET_FETCH_CURL: &str = r#"fn fetch_registry_curl() -> std::io::Result<std::process::Output> {
-    let out = std::process::Command::new("/usr/bin/curl")
+    let mut command = std::process::Command::new("/usr/bin/curl");
+    command
         .args([
             "--disable",
             "--silent",
@@ -2691,8 +2686,7 @@ const MARKET_FETCH_CURL: &str = r#"fn fetch_registry_curl() -> std::io::Result<s
         ])
         .env_clear()
         .stdin(std::process::Stdio::null())
-        .output();
-    out
+        .output()
 }"#;
 
 const MARKET_PROBE_GH_SIGNATURE: &str =
@@ -2761,30 +2755,34 @@ fn market_search_exception_rejects_planted_widening() {
     assert_eq!(market_source_problems(&code), Vec::<String>::new());
     for (from, to) in [
         ("\"--max-time\",\"60\"", "\"--max-time\",\"120\""),
-        ("\"--no-progress-meter\",", "\"--no-progress-meter\",\"--location\","),
         (
-            "\"https://openwiz.dev/market/registry.json\"",
-            "\"https://example.invalid/market/registry.json\"",
+            "\"--no-progress-meter\",",
+            "\"--no-progress-meter\",\"--location\",",
         ),
         (
-            "\"https://openwiz.dev/market/registry.json\"",
-            "\"https://openwiz.dev/other.json\"",
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"https://example.invalid/market/registry.json\"",
+        ),
+        (
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"https://openwiz.dev/other.json\"",
         ),
         ("\"=https\"", "\"=http\""),
         (
-            "\"https://openwiz.dev/market/registry.json\"",
-            "\"http://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"http://openwiz.dev/market/registry.json\"",
         ),
         ("[\"auth\",\"status\"]", "[\"auth\",\"token\"]"),
         ("[\"auth\",\"status\"]", "[\"api\",\"user\"]"),
-        ("[\"auth\",\"status\"]", "[\"auth\",\"status\",\"--show-token\"]"),
+        (
+            "[\"auth\",\"status\"]",
+            "[\"auth\",\"status\",\"--show-token\"]",
+        ),
         (".stdout(std::process::Stdio::null())", ""),
         (".stderr(std::process::Stdio::null())", ""),
-        (".env_clear()", ""),
-        (
-            "\"GH_CONFIG_DIR\"",
-            "\"GH_CONFIG_DIR\",\"GH_TOKEN\"",
-        ),
+        ("]).env_clear().stdin(", "]).stdin("),
+        ("\"status\"]).env_clear();", "\"status\"]);"),
+        ("\"GH_CONFIG_DIR\"", "\"GH_CONFIG_DIR\",\"GH_TOKEN\""),
     ] {
         let planted = l3_plant(&code, from, to);
         assert!(

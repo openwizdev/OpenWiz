@@ -6,7 +6,7 @@ drivers that fit a need.
 
 ## Usage
 
-```sh
+```text
 openwiz market search review
 openwiz market search review --json
 ```
