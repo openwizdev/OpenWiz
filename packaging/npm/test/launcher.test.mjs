@@ -12,7 +12,6 @@ import { gzipSync } from 'node:zlib';
 import { LauncherError, detectTarget, ensureInstalled, parseTar, verifyDigest } from '../lib/launcher.mjs';
 
 const execFileAsync = promisify(execFile);
-
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PREPARE = path.join(PKG_DIR, 'prepare.mjs');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -84,25 +83,16 @@ test('ensureInstalled emits first-run ?ref=npm line, reuses verified cache, and 
     };
     const files = new Map([[manifestObj.archive, archive], ['openwiz-0.1.4-x86_64-unknown-linux-gnu.manifest.json', manifest]]);
     let fetches = 0;
-    const fetchImpl = async (url) => {
-      fetches++;
-      const hit = files.get(url.split('/').pop());
-      return hit ? { ok: true, status: 200, arrayBuffer: async () => hit } : { ok: false, status: 404 };
-    };
+    const fetchImpl = async (url) => { fetches++; const hit = files.get(url.split('/').pop()); return hit ? { ok: true, status: 200, arrayBuffer: async () => hit } : { ok: false, status: 404 }; };
     const logs = [];
     const prog = await ensureInstalled({ release, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl, log: (m) => logs.push(m) });
     assert.equal(fetches, 2);
     assert.equal(fs.readFileSync(prog, 'utf8'), bin.toString('utf8'));
     assert.ok(logs.some((m) => m.includes('https://openwiz.dev/market?ref=npm')));
-
     const logs2 = [];
     await ensureInstalled({ release, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl: async () => { throw new Error('no net'); }, log: (m) => logs2.push(m) });
     assert.equal(logs2.length, 0);
-
-    await assert.rejects(
-      () => ensureInstalled({ release: { ...release, version: '0.1.5', tag: 'v0.1.5' }, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl: async () => ({ ok: false, status: 503 }) }),
-      LauncherError,
-    );
+    await assert.rejects(() => ensureInstalled({ release: { ...release, version: '0.1.5', tag: 'v0.1.5' }, target: 'x86_64-unknown-linux-gnu', cacheRoot: tmp, fetchImpl: async () => ({ ok: false, status: 503 }) }), LauncherError);
     assert.equal(fs.readFileSync(prog, 'utf8'), bin.toString('utf8'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -130,8 +120,7 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   fs.writeFileSync(badAssetsFile, JSON.stringify([{ ...assets[0], digest: `sha256:${'f'.repeat(64)}` }, ...assets.slice(1)]));
 
   const beforePkg = fs.readFileSync(path.join(workPkg, 'package.json'), 'utf8');
-  const bad = spawnSync(process.execPath, [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', badAssetsFile, '--package-dir', workPkg], { encoding: 'utf8' });
-  assert.notEqual(bad.status, 0);
+  assert.notEqual(spawnSync(process.execPath, [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', badAssetsFile, '--package-dir', workPkg]).status, 0);
   assert.equal(fs.readFileSync(path.join(workPkg, 'package.json'), 'utf8'), beforePkg);
 
   const ok = spawnSync(process.execPath, [PREPARE, '--version', '0.1.4', '--sha256sums', sumsFile, '--assets-json', assetsFile, '--package-dir', workPkg], { encoding: 'utf8' });
@@ -154,15 +143,44 @@ test('prepare.mjs refuses mismatches keeping files intact, then publishes end-to
   try {
     const userconfig = path.join(tmp, '.npmrc');
     fs.writeFileSync(userconfig, `//127.0.0.1:${port}/:_authToken=synthetic-registry-token\n`);
-    await execFileAsync('npm', ['publish', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=http://127.0.0.1:${port}/`, `--userconfig=${userconfig}`, `--cache=${path.join(tmp, 'npm-cache')}`], { cwd: workPkg, encoding: 'utf8', timeout: 30_000, env: { ...process.env, npm_config_update_notifier: 'false' } });
+    await execFileAsync('npm', ['publish', '--tag', 'latest', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=http://127.0.0.1:${port}/`, `--userconfig=${userconfig}`, `--cache=${path.join(tmp, 'npm-cache')}`], { cwd: workPkg, encoding: 'utf8', timeout: 30_000, env: { ...process.env, npm_config_update_notifier: 'false' } });
     const put = published.find((r) => r.method === 'PUT' && r.url === '/openwiz-cli');
-    assert.ok(put, `expected PUT /openwiz-cli, got ${JSON.stringify(published.map((r) => [r.method, r.url]))}`);
+    assert.ok(put);
+    assert.equal(put.body['dist-tags'].latest, '0.1.4');
     const verMeta = put.body.versions['0.1.4'];
     assert.equal(verMeta.name, 'openwiz-cli');
     assert.equal(verMeta.dependencies, undefined);
     assert.equal(verMeta.scripts?.postinstall, undefined);
   } finally {
     server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('prepare.mjs --check-release-event refuses prereleases and drafts and accepts promoted stable releases', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-npm-event-'));
+  try {
+    const run = (event, api) => {
+      const evPath = path.join(tmp, 'event.json');
+      const apiPath = path.join(tmp, 'api.json');
+      fs.writeFileSync(evPath, JSON.stringify(event));
+      fs.writeFileSync(apiPath, JSON.stringify(api));
+      return spawnSync(process.execPath, [PREPARE, '--check-release-event', evPath, '--release-json', apiPath], { encoding: 'utf8' });
+    };
+    const stableRel = { tag_name: 'v0.1.4', draft: false, prerelease: false };
+    for (const [ev, api] of [
+      [{ action: 'published', release: { tag_name: 'v0.1.4', draft: false, prerelease: true } }, { tag_name: 'v0.1.4', draft: false, prerelease: true }],
+      [{ action: 'released', release: { tag_name: 'v0.1.4', draft: false, prerelease: true } }, { tag_name: 'v0.1.4', draft: false, prerelease: true }],
+      [{ action: 'released', release: { tag_name: 'v0.1.4', draft: true, prerelease: false } }, { tag_name: 'v0.1.4', draft: true, prerelease: false }],
+      [{ action: 'released', release: stableRel }, { tag_name: 'v0.1.4', draft: false, prerelease: true }],
+      [{ action: 'released', release: { tag_name: 'v0.1.4-rc.1', draft: false, prerelease: false } }, { tag_name: 'v0.1.4-rc.1', draft: false, prerelease: false }],
+    ]) {
+      assert.notEqual(run(ev, api).status, 0);
+    }
+    const ok = run({ action: 'released', release: stableRel }, stableRel);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(JSON.parse(ok.stdout), { version: '0.1.4', tag: 'latest' });
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

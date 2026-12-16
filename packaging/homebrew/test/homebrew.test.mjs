@@ -10,7 +10,6 @@ import { promisify } from 'node:util';
 import { renderFormula } from '../render.mjs';
 
 const execFileAsync = promisify(execFile);
-
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../../..');
 const RENDER = path.resolve(HERE, '../render.mjs');
@@ -83,14 +82,8 @@ function stripCaveatsAndLine4(text) {
 
 test('rendering v0.1.2 and v0.1.3 matches live formula byte-for-byte outside line 4 and caveats', () => {
   const cases = [
-    ['0.1.2', V012, ['897a0c69a68c6947aaa2410a5a5bc9a817d2ceec09a0a61f7c1e145c79e1a4e4',
-      '314ddde0d3aec114059c55d605c181ae68db5780ce1e095fbb0447ce071d661d',
-      '8ceb3bdd4729f8559a5d4e2384f9e20fb50cb251d6f9f4ab46fbe3fda62c2bdf',
-      'ca94df17dc42bec82a31e11368fad382d58e9d393c6e7cf66f0b10d1affbfcc6']],
-    ['0.1.3', V013, ['0f29966512054b25b27c584855da06e56c4d9264396ad8fa028a27a92a9cf020',
-      '6a38d0a37549d3bb3ad2fc19f6bf05ea17bad988709cd0fe3c513acf6fadd747',
-      '9cb94e2a8a097357789ebff511529dad8808d2e799e121104e5b4fb87c7658b7',
-      '55edccedbe5cb227b19996a470d0cdb2017f537dda141efa9affb631a884e256']],
+    ['0.1.2', V012, ['897a0c69a68c6947aaa2410a5a5bc9a817d2ceec09a0a61f7c1e145c79e1a4e4', '314ddde0d3aec114059c55d605c181ae68db5780ce1e095fbb0447ce071d661d', '8ceb3bdd4729f8559a5d4e2384f9e20fb50cb251d6f9f4ab46fbe3fda62c2bdf', 'ca94df17dc42bec82a31e11368fad382d58e9d393c6e7cf66f0b10d1affbfcc6']],
+    ['0.1.3', V013, ['0f29966512054b25b27c584855da06e56c4d9264396ad8fa028a27a92a9cf020', '6a38d0a37549d3bb3ad2fc19f6bf05ea17bad988709cd0fe3c513acf6fadd747', '9cb94e2a8a097357789ebff511529dad8808d2e799e121104e5b4fb87c7658b7', '55edccedbe5cb227b19996a470d0cdb2017f537dda141efa9affb631a884e256']],
   ];
   for (const [ver, sums, shas] of cases) {
     const rendered = renderFormula({ version: ver, sha256sumsText: sums });
@@ -132,67 +125,101 @@ test('render CLI refuses mismatches, duplicates, missing files, bad flags, and p
   }
 });
 
-test('bump CLI runs end-to-end against a fake tap and fake PR server, preserving README and recording errors', async () => {
+test('bump CLI runs end-to-end against a fake tap, retries same branch idempotently, and refuses conflicts', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-brew-bump-'));
   const bare = path.join(tmp, 'tap.git');
   const seed = path.join(tmp, 'seed');
   const sumsFile = path.join(tmp, 'SHA256SUMS');
   fs.writeFileSync(sumsFile, V013);
-  const gitEnv = {
+  const mkEnv = (date) => ({
     ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
     GIT_AUTHOR_NAME: 'openwiz[bot]', GIT_AUTHOR_EMAIL: '356443998+openwiz[bot]@users.noreply.github.com',
     GIT_COMMITTER_NAME: 'openwiz[bot]', GIT_COMMITTER_EMAIL: '356443998+openwiz[bot]@users.noreply.github.com',
-  };
+    GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date,
+  });
   let prMode = 201;
-  const requests = [];
+  const prs = [];
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
-      requests.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
-      res.writeHead(prMode, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(prMode === 201 ? { html_url: 'https://example.invalid/pulls/1', number: 1 } : { message: 'boom' }));
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(prs));
+      }
+      if (prMode !== 201) {
+        res.writeHead(prMode, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ message: 'boom' }));
+      }
+      const parsed = JSON.parse(body);
+      const pr = { number: prs.length + 1, html_url: `https://example.invalid/pulls/${prs.length + 1}`, state: 'open', head: { ref: parsed.head }, base: { ref: parsed.base } };
+      prs.push(pr);
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(pr));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   try {
-    execFileSync('git', ['init', '--bare', '-b', 'main', bare], { env: gitEnv });
-    execFileSync('git', ['clone', bare, seed], { env: gitEnv });
+    const env1 = mkEnv('2026-12-16T00:00:01Z');
+    execFileSync('git', ['init', '--bare', '-b', 'main', bare], { env: env1 });
+    execFileSync('git', ['clone', bare, seed], { env: env1 });
     fs.mkdirSync(path.join(seed, 'Formula'), { recursive: true });
     fs.writeFileSync(path.join(seed, 'README.md'), '# Unrelated tap readme\n');
     fs.writeFileSync(path.join(seed, 'Formula/openwiz.rb'), '# old-v0.1.2\n');
-    execFileSync('git', ['-C', seed, 'add', '.'], { env: gitEnv });
-    execFileSync('git', ['-C', seed, 'commit', '-m', 'seed'], { env: gitEnv });
-    execFileSync('git', ['-C', seed, 'push', 'origin', 'HEAD:main'], { env: gitEnv });
+    execFileSync('git', ['-C', seed, 'add', '.'], { env: env1 });
+    execFileSync('git', ['-C', seed, 'commit', '-m', 'seed'], { env: env1 });
+    execFileSync('git', ['-C', seed, 'push', 'origin', 'HEAD:main'], { env: env1 });
 
     const api = `http://127.0.0.1:${port}/repos/openwizdev/homebrew-tap/pulls`;
-    const r = await execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--pr-api', api], { encoding: 'utf8', env: gitEnv });
+    const r = await execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--pr-api', api], { encoding: 'utf8', env: env1 });
     assert.equal(r.stderr, '');
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].body.head, 'bump/openwiz-v0.1.3');
-    assert.equal(requests[0].body.base, 'main');
+    assert.equal(prs.length, 1);
+    assert.equal(prs[0].head.ref, 'bump/openwiz-v0.1.3');
+    assert.equal(prs[0].base.ref, 'main');
     assert.match(execFileSync('git', ['--git-dir', bare, 'show', 'bump/openwiz-v0.1.3:Formula/openwiz.rb'], { encoding: 'utf8' }), /openwiz-0\.1\.3-aarch64-apple-darwin\.tar\.gz/);
     assert.equal(execFileSync('git', ['--git-dir', bare, 'show', 'bump/openwiz-v0.1.3:README.md'], { encoding: 'utf8' }), '# Unrelated tap readme\n');
     assert.equal(execFileSync('git', ['--git-dir', bare, 'show', 'main:Formula/openwiz.rb'], { encoding: 'utf8' }), '# old-v0.1.2\n');
 
     prMode = 500;
+    const retryArgs = [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-retry', '--pr-api', api];
+    await assert.rejects(() => execFileAsync(process.execPath, retryArgs, { encoding: 'utf8', env: env1 }), (err) => err.code !== 0 && /500/.test(err.stderr));
+    prMode = 201;
+    const retried = JSON.parse((await execFileAsync(process.execPath, retryArgs, { encoding: 'utf8', env: mkEnv('2026-12-16T00:00:05Z') })).stdout);
+    assert.equal(retried.reusedBranch, true);
+    assert.equal(retried.reusedPr, false);
+    assert.equal(prs.length, 2);
+    const idempotent = JSON.parse((await execFileAsync(process.execPath, retryArgs, { encoding: 'utf8', env: mkEnv('2026-12-16T00:00:10Z') })).stdout);
+    assert.equal(idempotent.reusedBranch, true);
+    assert.equal(idempotent.reusedPr, true);
+    assert.equal(prs.length, 2);
+
+    execFileSync('git', ['-C', seed, 'checkout', '-b', 'bump/openwiz-v0.1.3-conflict'], { env: env1 });
+    fs.writeFileSync(path.join(seed, 'Formula/openwiz.rb'), '# conflicting-formula\n');
+    execFileSync('git', ['-C', seed, 'commit', '-am', 'conflict'], { env: env1 });
+    execFileSync('git', ['-C', seed, 'push', 'origin', 'HEAD:bump/openwiz-v0.1.3-conflict'], { env: env1 });
     await assert.rejects(
-      () => execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-retry', '--pr-api', api], { encoding: 'utf8', env: gitEnv }),
-      (err) => err.code !== 0 && /500/.test(err.stderr),
+      () => execFileAsync(process.execPath, [BUMP, '--version', '0.1.3', '--sha256sums', sumsFile, '--tap-repo', bare, '--push', '--branch', 'bump/openwiz-v0.1.3-conflict', '--pr-api', api], { encoding: 'utf8', env: env1 }),
+      (err) => err.code !== 0 && /conflict/i.test(err.stderr),
     );
+    assert.equal(prs.length, 2);
   } finally {
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('publish.yml exists, uses OIDC for npm, and references no secret', () => {
+test('publish.yml gates npm latest and Homebrew on stable released promotion with no secret', () => {
   const yml = fs.readFileSync(WORKFLOW, 'utf8');
   assert.doesNotMatch(yml, /secrets\./i);
+  assert.doesNotMatch(yml, /types:\s*\[[^\]]*published/);
+  assert.match(yml, /types:\s*\[released\]/);
+  assert.match(yml, /github\.event\.release\.prerelease == false/);
+  assert.match(yml, /github\.event\.release\.draft == false/);
   assert.match(yml, /id-token:\s*write/);
   assert.match(yml, /contents:\s*read/);
-  assert.match(yml, /npm publish --provenance --access public/);
+  assert.match(yml, /--check-release-event/);
+  assert.match(yml, /npm publish --provenance --access public --tag latest/);
   assert.match(yml, /packaging\/homebrew\/render\.mjs/);
   assert.match(yml, /tools\/release\/version\.py/);
 });
