@@ -1,0 +1,27 @@
+{
+  "schema": "openwiz.market.v1",
+  "need": "lint",
+  "source": "https://openwiz.dev/market/registry.json",
+  "state": "complete",
+  "reason": null,
+  "hits": [
+    {
+      "id": "syn-lint-tool",
+      "name": "Synthetic Listed Linter",
+      "summary": "Listed linter tool that must never be marked installable.",
+      "tags": ["tool", "lint"],
+      "url": "https://example.invalid/synthetic/syn-lint-tool",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Community",
+      "stage": "available",
+      "status": "listed",
+      "installable": false,
+      "local_fit": {
+        "command": "syn-lint-tool",
+        "on_path": "no",
+        "github_backed": false,
+        "github_signed_in": "not_applicable"
+      }
+    }
+  ]
+}

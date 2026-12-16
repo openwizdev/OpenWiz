@@ -185,6 +185,37 @@ def newest_released(changelog, note_names):
     return max(found, default=(0, 0, 0))
 
 
+ARM64_STALE_SKILL_REFUSAL = re.compile(
+    r'still turns ARM Linux away|install skill[^\n.]*(?:turns|refuses|rejects)[^\n.]*ARM'
+    r'|install by following \[What happens, in order\]\(#what-happens-in-order\) below for now',
+    re.I,
+)
+ARM64_CLOUDROOM_NOTE = (
+    'CloudRoom has no Intel Mac build and no ARM64 Linux build, '
+    'so on an Intel Mac or on ARM64 Linux, agents run on this computer or on boat.dev.'
+)
+
+
+def arm64_doc_failures(guide, lock_version):
+    match = re.fullmatch(r'([0-9]+)\.([0-9]+)\.([0-9]+)', lock_version)
+    if not match:
+        raise ValueError('wizskills.lock version')
+    version = tuple(map(int, match.groups()))
+    failures = []
+    for needed, why in (
+        ('ARM64 (aarch64)', 'the install guide omits ARM64 (aarch64) support'),
+        ('aarch64-unknown-linux-gnu', 'the install guide omits the aarch64-unknown-linux-gnu target'),
+        ('glibc 2.34', 'the install guide omits the glibc 2.34 requirement'),
+        ('hard `GLIBC_2.39` requirement does not start', 'the install guide omits the ARM64 GLIBC_2.39 requirement note'),
+        (ARM64_CLOUDROOM_NOTE, 'the install guide omits the CloudRoom Intel Mac / ARM64 Linux note'),
+    ):
+        if needed not in guide:
+            failures.append(why)
+    if version >= (0, 7, 0) and ARM64_STALE_SKILL_REFUSAL.search(guide):
+        failures.append('the install guide still claims the install skill turns ARM Linux away on WizSkills %s' % lock_version)
+    return failures
+
+
 def release_pin_failures(section, guide, changelog, note_names):
     pin = GUIDE_PIN.search(guide)
     if not pin or pin.groups()[:3] != pin.groups()[3:]:
@@ -264,14 +295,14 @@ class InstallPhrase(unittest.TestCase):
         guide = (ROOT / 'docs/install.md').read_text(encoding='utf-8')
         self.assertEqual(pin_failures(section, guide, version), [])
         for needed in (SKILL_010, '`0.1.0`', 'docs/install.md#openwiz-010', '`v0.1.0`', MISSING_LOCK,
-                       'including `v0.1.1` and `v0.1.2`', 'openwiz=$(mktemp -d)',
-                       "not the `commit` in that tag's `wizskills.lock`", 'expect build identity `0.1.2`',
-                       'When `<version>` is not `0.1.2`, stop unless that guide expects `<version>`'):
+                       'including `v0.1.1`, `v0.1.2` and `v0.1.3`', 'openwiz=$(mktemp -d)',
+                       "not the `commit` in that tag's `wizskills.lock`", 'expect build identity `0.1.3`',
+                       'When `<version>` is not `0.1.3`, stop unless that guide expects `<version>`'):
             self.assertIn(needed, section)
         self.assertNotEqual(commit, SKILL_010_COMMIT)
         self.assertNotIn('blob/%s/' % commit, section)
         self.assertNotIn('blob/%s/' % commit, guide)
-        for needed in ('command reference for OpenWiz 0.1.2', 'ARM64 (aarch64)',
+        for needed in ('command reference for OpenWiz 0.1.3', 'ARM64 (aarch64)',
                        'hard `GLIBC_2.39` requirement does not start'):
             self.assertIn(needed, guide)
         self.assertNotIn('command reference for that same tag', guide)
@@ -511,6 +542,31 @@ class InstallPhrase(unittest.TestCase):
         self.assertIn('git clone --depth 1 --branch v0.4.2 https://github.com/openwizdev/WizSkills', grok)
         self.assertIn('OpenWiz 0.1.1, the current release', grok)
         self.assertIn('[install guide](install.md)', grok)
+
+    def test_arm64_linux_doc_has_no_stale_skill_refusal_on_070_or_later(self):
+        version, _ = lock_pin()
+        guide = (ROOT / 'docs/install.md').read_text(encoding='utf-8')
+        self.assertGreaterEqual(tuple(map(int, version.split('.'))), (0, 7, 0))
+        self.assertEqual(arm64_doc_failures(guide, version), [])
+        stale = (guide + '\nOn ARM64 Linux, install by following [What happens, in order](#what-happens-in-order) '
+                 'below for now, because the install skill your agent follows still turns ARM Linux away.\n')
+        for newer in ('0.7.0', '0.10.0', '1.0.0'):
+            with self.subTest(newer=newer):
+                failures = arm64_doc_failures(stale, newer)
+                self.assertTrue(any('turns ARM Linux away' in item for item in failures), failures)
+        self.assertEqual(arm64_doc_failures(stale, '0.6.9'), [])
+        for bad_guide, needle in (
+            ('', 'ARM64 (aarch64)'),
+            (guide.replace(ARM64_CLOUDROOM_NOTE, ''), 'CloudRoom Intel Mac / ARM64 Linux'),
+            (guide.replace('glibc 2.34', 'glibc'), 'glibc 2.34'),
+        ):
+            with self.subTest(needle=needle):
+                failures = arm64_doc_failures(bad_guide, version)
+                self.assertTrue(any(needle in item for item in failures), failures)
+        for bad_ver in ('', 'v0.7.0', '0.7', 'bad'):
+            with self.subTest(bad_ver=bad_ver):
+                with self.assertRaises(ValueError):
+                    arm64_doc_failures(guide, bad_ver)
 
     def test_install_help_names_the_phrase_and_keeps_the_commands(self):
         text = (ROOT / 'tools/install/install').read_text(encoding='utf-8')

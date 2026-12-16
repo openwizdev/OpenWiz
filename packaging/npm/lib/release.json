@@ -1,0 +1,47 @@
+{
+  "version": "0.1.3",
+  "tag": "v0.1.3",
+  "repo": "openwizdev/OpenWiz",
+  "targets": {
+    "aarch64-apple-darwin": {
+      "archive": {
+        "name": "openwiz-0.1.3-aarch64-apple-darwin.tar.gz",
+        "sha256": "0f29966512054b25b27c584855da06e56c4d9264396ad8fa028a27a92a9cf020"
+      },
+      "manifest": {
+        "name": "openwiz-0.1.3-aarch64-apple-darwin.manifest.json",
+        "sha256": "96cf06365c613a72727414f19ce7179a09cc19179d45ae4d691bed29d2e1b8b0"
+      }
+    },
+    "x86_64-apple-darwin": {
+      "archive": {
+        "name": "openwiz-0.1.3-x86_64-apple-darwin.tar.gz",
+        "sha256": "6a38d0a37549d3bb3ad2fc19f6bf05ea17bad988709cd0fe3c513acf6fadd747"
+      },
+      "manifest": {
+        "name": "openwiz-0.1.3-x86_64-apple-darwin.manifest.json",
+        "sha256": "8347bb9e3b628010b82cb62b0872c45ef1761cda75425d0052c433f87719babd"
+      }
+    },
+    "x86_64-unknown-linux-gnu": {
+      "archive": {
+        "name": "openwiz-0.1.3-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "55edccedbe5cb227b19996a470d0cdb2017f537dda141efa9affb631a884e256"
+      },
+      "manifest": {
+        "name": "openwiz-0.1.3-x86_64-unknown-linux-gnu.manifest.json",
+        "sha256": "b72051aa811b0e69e185a3caa7b08579dc8fe5fb26c53637c8f0ee754f75d829"
+      }
+    },
+    "aarch64-unknown-linux-gnu": {
+      "archive": {
+        "name": "openwiz-0.1.3-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "9cb94e2a8a097357789ebff511529dad8808d2e799e121104e5b4fb87c7658b7"
+      },
+      "manifest": {
+        "name": "openwiz-0.1.3-aarch64-unknown-linux-gnu.manifest.json",
+        "sha256": "97755d33436b1e202490b53afeaf4e331b0dcd47e506531265af2e304d97de1b"
+      }
+    }
+  }
+}

@@ -50,7 +50,6 @@ TARGET = 'x86_64-unknown-linux-gnu'
 VERSION = '0.0.99'
 NAME = 'openwiz-' + TARGET
 BASE = 'https://github.com/openwizdev/OpenWiz/releases/'
-LINE = 'Install OpenWiz from github.com/openwizdev/OpenWiz'
 ORDER = ['Preflight', 'Verified install', 'Setup and connections', 'Skills into your agents, then carry on', 'Teach',
          'The onboarding road']
 # #2293 (PR6, copy only): independent literals for the free-only release copy.
@@ -143,7 +142,7 @@ def bundle_assets(source):
     assets.update(tracked(TOOLS / 'setup', 'runtime/setup/'))
     assets.update(tracked(ROOT / 'tools/github-app', 'runtime/github-app/'))
     assets['runtime/access/access.py'] = (TOOLS / 'access/access.py').read_bytes()
-    for skill in ('setup', 'grill', 'to-spec', 'to-tickets', 'launch-fleet', 'install'):  # the 0.2.0 catalog (#1187)
+    for skill in json.loads((ROOT / 'skills/install/core.json').read_bytes())['skills']:
         assets.update(tracked(ROOT / 'skills' / skill, f'runtime/skills/{skill}/'))
     runtime_test = 'runtime/skills/launch-fleet/test/ops-protocol/'
     assets = {k: v for k, v in assets.items()
@@ -393,8 +392,9 @@ class InstallJourney(unittest.TestCase):
         plugin = json.loads((ROOT / '.wizskills/.claude-plugin/plugin.json').read_text())
         self.assertIn('./skills/install', plugin['skills'])
         skill = ROOT / 'skills/install/SKILL.md'
-        self.assertIn('> ' + LINE + '\n', skill.read_text())
-        self.assertIn('Install OpenWiz from', skill.read_text().split('\n---\n', 1)[0], 'its description names the line')
+        self.assertIn('> Install OpenWiz\n', skill.read_text())
+        self.assertIn('description: Install OpenWiz and guide first-fleet onboarding.',
+                      skill.read_text().split('\n---\n', 1)[0], 'its description names the line')
         self.assertEqual(steps(skill), ORDER)
 
     def test_the_packaged_skill_and_guide_offer_free_now_and_paid_plans_later(self):
@@ -402,10 +402,13 @@ class InstallJourney(unittest.TestCase):
         # OpenWiz upgrade; no price, trial or checkout; no referral, and the copy says why.
         for path in ('skills/install/SKILL.md', 'docs/install.md'):
             with self.subTest(path):
-                text = ' '.join((ROOT / path).read_text().split())
+                copy = (ROOT / path).read_text()
+                text = ' '.join(copy.split())
                 self.assertIn(FREE_ONLY, text)
                 self.assertIn(NO_REFERRAL, text)
-                self.assertEqual(not_offered((ROOT / path).read_text()), [])
+                reader = re.compile(r"line=\$\(awk 'NR==1 .*?}' ", re.S)
+                copy = reader.sub(lambda m: re.sub(r'\$0(?=!="---"| !~ |=="metadata:"|; sub)', 'RECORD', m[0]), copy)
+                self.assertEqual(not_offered(copy), [])
                 self.assertEqual(set(re.findall(r'cloudroom\.dev/[^\s`)]*', text)), {'cloudroom.dev/pricing'},
                                  "CloudRoom's own page, with no referral code or parameter")
 
@@ -485,7 +488,9 @@ class InstallJourney(unittest.TestCase):
             self.assertIn('[teach.md](teach.md)', section(installed / 'SKILL.md', 'Teach'))
             up_front = (installed / 'teach.md').read_text().split('## Up front\n', 1)[1].split('\n## ', 1)[0]
             said = ' '.join(line for line in up_front.splitlines() if line.startswith('> '))
-            for concept in ('factory of coding agents', 'tickets', 'review', 'merge', 'your yes'):
+            for concept in ('coordinates the AI tools', 'work stays in your own GitHub', 'wait for you',
+                            'follow the work at openwiz.dev/app',
+                            'before anything is created, changed, paid for or made public'):
                 self.assertIn(concept, said)
 
         def first_fleet():

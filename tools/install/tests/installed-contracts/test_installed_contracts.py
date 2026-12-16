@@ -60,6 +60,12 @@ class InstalledContracts(unittest.TestCase):
                      env={'PATH': os.environ['PATH'], 'HOME': str(cls.home)})
         cls.skills = json.loads(result.stdout or '{}')
         assert result.returncode == 0, 'install skills refused: ' + result.stdout + result.stderr
+        cls.defaults = {base: sorted(p.parent.name for p in (base / 'skills').glob('*/SKILL.md'))
+                        for base in [cls.root, *(cls.home / folder for folder in HARNESS_HOMES)]}
+        result = run([sys.executable, '-I', str(INSTALL / 'install'), 'skills', '--root', str(cls.root), '--all'],
+                     env={'PATH': os.environ['PATH'], 'HOME': str(cls.home)})
+        assert result.returncode == 0, 'install skills --all refused: ' + result.stdout + result.stderr
+        cls.all_skills = json.loads(result.stdout)
         cls.path_without_gh = work / 'nogh'
         cls.path_without_gh.mkdir()
         for tool in ('sh', 'python3', 'git', 'jq'):
@@ -74,6 +80,13 @@ class InstalledContracts(unittest.TestCase):
 
     def test_skills_install_reports_every_agent_installed(self):
         self.assertEqual(self.skills.get('outcome'), 'installed', self.skills)
+        core = json.loads((self.root / 'current/runtime/skills/install/core.json').read_text())['skills']
+        self.assertCountEqual(self.skills['skills'], core)
+        self.assertIn('wiz', core)
+        for base, names in self.defaults.items():
+            with self.subTest(installed=str(base)):
+                self.assertCountEqual(names, core)
+        self.assertEqual(self.all_skills['outcome'], 'installed', self.all_skills)
 
     def test_the_installed_plan_checker_reads_its_contract_from_every_install(self):
         def check_base(base):
@@ -99,9 +112,9 @@ class InstalledContracts(unittest.TestCase):
                     self.assertTrue((base / contract).is_file(), base / contract)
 
     def test_the_installed_status_note_accepts_the_skills_it_was_given(self):
-        version = next(line[len('version: '):] for line in
+        version = next(line.removeprefix('  version: ') for line in
                        (self.root / 'skills/launch-fleet/SKILL.md').read_text().splitlines()
-                       if line.startswith('version: '))
+                       if line.startswith('  version: '))
         targets = self.bases[:1] + self.bases[2:]
 
         def check_status(base):

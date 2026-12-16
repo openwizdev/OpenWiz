@@ -549,6 +549,9 @@ const LOOP_SCHEDULER_LAUNCHER: &str = "../crates/cli/src/loop_apply.rs";
 /// Private record: https://github.com/jparker2006/ClosedWiz/issues/3436#issuecomment-7300169765
 const LOOP_FIRE: &str = "../crates/cli/src/loop_fire.rs";
 
+const MARKET_INSTALL: &str = "../crates/cli/src/market/install.rs";
+const MARKET_SEARCH: &str = "../crates/cli/src/market.rs";
+
 #[test]
 fn allowlist_source_contracts_preserve_original_cases() {
     let cases: [(&str, fn()); 15] = [
@@ -690,6 +693,13 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
     let mut checked_loops = [false; 1];
     let loop_fire = canonical_loop(LOOP_FIRE);
     let mut fired = false;
+    let market_search = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(MARKET_SEARCH)
+        .canonicalize()
+        .expect("the market search source");
+    let mut market_checked = false;
+    let market_install = canonical_loop(MARKET_INSTALL);
+    let mut install_checked = false;
     for (path, text) in product_sources() {
         let starts_process = text.contains("process::Command")
             || text.contains("Command::new")
@@ -750,6 +760,28 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
             usage_ran = true;
             continue;
         }
+        if canonical == market_install {
+            assert_eq!(
+                install_source_problems(&text),
+                Vec::<String>::new(),
+                "{MARKET_INSTALL}"
+            );
+            install_checked = true;
+            continue;
+        }
+        if canonical == market_search {
+            assert_eq!(
+                market_source_problems(&text),
+                Vec::<String>::new(),
+                "{MARKET_SEARCH}"
+            );
+            market_checked = true;
+            continue;
+        }
+        assert!(
+            !text.contains("fetch_registry_curl") && !text.contains("probe_gh_auth_status"),
+            "{path:?} injects a market search process launcher"
+        );
         assert!(
             !text.contains("spawn_driver_usage"),
             "{path:?} injects a driver usage launcher"
@@ -823,6 +855,8 @@ fn only_the_adapter_can_start_a_process_and_only_from_the_allowlist() {
         "{LOOP_SCHEDULER_LAUNCHER} was not checked"
     );
     assert!(fired, "{LOOP_FIRE} was not checked");
+    assert!(install_checked, "{MARKET_INSTALL} was not checked");
+    assert!(market_checked, "{MARKET_SEARCH} was not checked");
     assert_eq!(checked_loops, [true; 1], "the canonical L3 gate checked");
 }
 
@@ -1836,23 +1870,32 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
         &mut problems,
         &code,
         &[
-            ("Command", 2),
-            ("Command::new(", 1),
+            ("Command", 3),
+            ("Command::new(", 2),
             ("init_process", 2),
+            ("login_status_process", 2),
             (".arg(", 2),
-            (".args(", 1),
-            (".env_clear(", 1),
-            (".env(", 1),
+            (".args(", 2),
+            (".env_clear(", 2),
+            (".env(", 2),
             (".envs(", 0),
             (".env_remove(", 0),
             (".current_dir(", 0),
             (".output(", 1),
-            (".spawn(", 0),
+            (".spawn(", 1),
             (".status(", 0),
             (".exec(", 0),
             ("std::env::current_exe(", 1),
-            ("std::env::var_os(", 1),
+            ("std::env::var_os(", 3),
             ("letSome(result)=init_process(args)else", 1),
+            ("login_status_process(tool,deadline)", 1),
+            ("TcpStream", 0),
+            ("UdpSocket", 0),
+            ("ToSocketAddrs", 0),
+            ("std::net", 0),
+            ("reqwest", 0),
+            ("ureq", 0),
+            ("hyper", 0),
         ],
     );
     l3_exact_function(
@@ -1887,6 +1930,68 @@ fn init_launcher_problems(text: &str) -> Vec<String> {
         }
     }
     command.stdin(std::process::Stdio::null()).output().ok()
+}
+"#,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn login_status_process(tool: LoginTool, deadline: std::time::Instant,) -> Option<std::process::ExitStatus>",
+        r#"fn login_status_process(
+    tool: LoginTool,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    let (program, probe_args): (&str, &[&str]) = match tool {
+        LoginTool::Gh => ("gh", &["auth", "status", "--hostname", "github.com"]),
+        LoginTool::Claude => ("claude", &["auth", "status"]),
+        LoginTool::Codex => ("codex", &["login", "status"]),
+    };
+    let mut command = Command::new(program);
+    command.args(probe_args).env_clear();
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+        "GH_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let per_call = std::time::Instant::now() + LOGIN_PROBE_TIMEOUT;
+    let stop = if per_call < deadline {
+        per_call
+    } else {
+        deadline
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= stop {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 "#,
     );
@@ -1978,7 +2083,7 @@ fn j306_models_lister_exception_rejects_planted_widening() {
 
 fn init_interpreter_exception_rejects_planted_widening() {
     let code = l3_compact(include_str!("../../crates/cli/src/init.rs"));
-    assert!(init_launcher_problems(&code).is_empty());
+    assert_eq!(init_launcher_problems(&code), Vec::<String>::new());
     let list = r#"["HOME","XDG_STATE_HOME","OPENWIZ_STATE_DIR","PATH","GH_CONFIG_DIR",]"#;
     for (from, to) in [
         (
@@ -1990,12 +2095,20 @@ fn init_interpreter_exception_rejects_planted_widening() {
             r#"Command::new("/bin/sh")"#,
         ),
         (r#".arg("-I")"#, r#".arg("-c")"#),
-        (".env_clear()", ""),
+        (".args(args).env_clear()", ".args(args)"),
         (
-            ".env_clear()",
-            r#".env_clear().env("PYTHONPATH", "/synthetic")"#,
+            ".args(args).env_clear()",
+            r#".args(args).env_clear().env("PYTHONPATH", "/synthetic")"#,
         ),
-        (".env_clear()", r#".env_clear().current_dir("/synthetic")"#),
+        (
+            ".args(args).env_clear()",
+            r#".args(args).env_clear().current_dir("/synthetic")"#,
+        ),
+        (".args(probe_args).env_clear()", ".args(probe_args)"),
+        (
+            ".args(probe_args).env_clear()",
+            r#".args(probe_args).env_clear().current_dir("/synthetic")"#,
+        ),
         (".args(args)", r#".arg("--extra").args(args)"#),
         ("std::env::current_exe()", "std::env::current_dir()"),
         (
@@ -2027,8 +2140,52 @@ fn init_interpreter_exception_rejects_planted_widening() {
             list,
             r#"["HOME","XDG_STATE_HOME","OPENWIZ_STATE_DIR","PATH","GH_CONFIG_DIR","GH_HOST",]"#,
         ),
-        (".stdin(std::process::Stdio::null())", ""),
+        (".stdin(std::process::Stdio::null()).output()", ".output()"),
+        (".stdin(std::process::Stdio::null()).stdout(", ".stdout("),
         (".output().ok()", ".status().ok()"),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "enterprise.example.invalid"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com", "--active"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "status", "--hostname", "github.com", "--show-token"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["auth", "token"])"#,
+        ),
+        (
+            r#"("gh", &["auth", "status", "--hostname", "github.com"])"#,
+            r#"("gh", &["api", "user"])"#,
+        ),
+        (
+            r#"("claude", &["auth", "status"])"#,
+            r#"("claude", &["mcp", "list"])"#,
+        ),
+        (
+            r#"("codex", &["login", "status"])"#,
+            r#"("codex", &["exec", "status"])"#,
+        ),
+        (
+            ".args(probe_args)",
+            r#".args(probe_args).arg("--show-token")"#,
+        ),
+        (
+            ".stdout(std::process::Stdio::null())",
+            ".stdout(std::process::Stdio::piped())",
+        ),
+        (".stderr(std::process::Stdio::null())", ""),
+        (r#""CODEX_HOME","#, r#""CODEX_HOME","GH_TOKEN","#),
+        (r#""CODEX_HOME","#, r#""CODEX_HOME","ANTHROPIC_API_KEY","#),
     ] {
         let planted = l3_plant(&code, from, to);
         assert!(
@@ -2038,10 +2195,14 @@ fn init_interpreter_exception_rejects_planted_widening() {
     }
     for extra in [
         r#"fn extra() { Command::new("/usr/bin/python3").output(); }"#,
+        r#"fn extra() { Command::new("gh").arg("auth").arg("token").output(); }"#,
         r#"use std::process::Command as C; fn extra() { C::new("/bin/sh").spawn(); }"#,
         r#"type C = Command; fn extra() { C::new("/bin/sh").spawn(); }"#,
         r#"fn extra(c: &mut Command) { let _ = Command::spawn(c); }"#,
         r#"fn extra() { let f = init_process; let _ = f(&[]); }"#,
+        r#"fn extra() { let f = login_status_process; let _ = f; }"#,
+        r#"fn extra() { let _ = std::net::TcpStream::connect("127.0.0.1:1"); }"#,
+        r#"fn extra() { let _ = reqwest::get("https://example.com"); }"#,
     ] {
         assert!(
             !init_launcher_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
@@ -2640,6 +2801,265 @@ fn lr11_loop_fire_exception_rejects_planted_widening() {
         assert!(
             !loop_fire_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
             "missed {extra}"
+        );
+    }
+}
+
+const MARKET_FETCH_CURL_SIGNATURE: &str =
+    "fn fetch_registry_curl() -> std::io::Result<std::process::Output>";
+const MARKET_FETCH_CURL: &str = r#"fn fetch_registry_curl() -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new("/usr/bin/curl");
+    command
+        .args([
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            "60",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--no-progress-meter",
+            "https://openwiz.dev/market/registry.json",
+        ])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+}"#;
+
+const MARKET_PROBE_GH_SIGNATURE: &str =
+    "fn probe_gh_auth_status() -> std::io::Result<std::process::ExitStatus>";
+const MARKET_PROBE_GH: &str = r#"fn probe_gh_auth_status() -> std::io::Result<std::process::ExitStatus> {
+    let mut command = std::process::Command::new("gh");
+    command.args(["auth", "status"]).env_clear();
+    for name in ["PATH", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+}"#;
+
+fn market_source_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 2),
+            ("std::process::Command::new(\"/usr/bin/curl\")", 1),
+            ("std::process::Command::new(\"gh\")", 1),
+            ("process::{", 0),
+            ("fetch_registry_curl(", 2),
+            ("probe_gh_auth_status(", 2),
+            (".arg(", 0),
+            (".args(", 2),
+            (".env_clear(", 2),
+            (".env(", 1),
+            (".envs(", 0),
+            (".env_remove(", 0),
+            (".current_dir(", 0),
+            (".output(", 1),
+            (".status(", 1),
+            (".spawn(", 0),
+            (".exec(", 0),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        MARKET_FETCH_CURL_SIGNATURE,
+        MARKET_FETCH_CURL,
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        MARKET_PROBE_GH_SIGNATURE,
+        MARKET_PROBE_GH,
+    );
+    problems
+}
+
+#[test]
+fn market_search_exception_rejects_planted_widening() {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_SEARCH))
+        .expect("market.rs source");
+    let code = l3_compact(&source);
+    assert_eq!(market_source_problems(&code), Vec::<String>::new());
+    for (from, to) in [
+        ("\"--max-time\",\"60\"", "\"--max-time\",\"120\""),
+        (
+            "\"--no-progress-meter\",",
+            "\"--no-progress-meter\",\"--location\",",
+        ),
+        (
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"https://example.invalid/market/registry.json\"",
+        ),
+        (
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"https://openwiz.dev/other.json\"",
+        ),
+        ("\"=https\"", "\"=http\""),
+        (
+            "\"--no-progress-meter\",\"https://openwiz.dev/market/registry.json\"",
+            "\"--no-progress-meter\",\"http://openwiz.dev/market/registry.json\"",
+        ),
+        ("[\"auth\",\"status\"]", "[\"auth\",\"token\"]"),
+        ("[\"auth\",\"status\"]", "[\"api\",\"user\"]"),
+        (
+            "[\"auth\",\"status\"]",
+            "[\"auth\",\"status\",\"--show-token\"]",
+        ),
+        (".stdout(std::process::Stdio::null())", ""),
+        (".stderr(std::process::Stdio::null())", ""),
+        ("]).env_clear().stdin(", "]).stdin("),
+        ("\"status\"]).env_clear();", "\"status\"]);"),
+        (
+            "\"XDG_CONFIG_HOME\",\"GH_CONFIG_DIR\"",
+            "\"XDG_CONFIG_HOME\",\"GH_CONFIG_DIR\",\"GH_TOKEN\"",
+        ),
+    ] {
+        let planted = l3_plant(&code, from, to);
+        assert!(
+            !market_source_problems(&planted).is_empty(),
+            "missed {from} -> {to}"
+        );
+    }
+    for extra in [
+        r#"fn extra() { let _ = std::process::Command::new("/bin/sh").status(); }"#,
+        r#"use std::process::Command as C; fn extra() { let _ = C::new("/bin/sh").status(); }"#,
+        r#"use std::process::{Command as C}; fn extra() { let _ = C::new("/bin/sh"); }"#,
+        r#"fn extra() { let _ = fetch_registry_curl(); }"#,
+        r#"fn extra() { let _ = probe_gh_auth_status(); }"#,
+    ] {
+        assert!(
+            !market_source_problems(&format!("{code}{}", l3_compact(extra))).is_empty(),
+            "missed {extra}"
+        );
+    }
+}
+
+fn install_source_problems(text: &str) -> Vec<String> {
+    let code = l3_compact(text);
+    let mut problems = Vec::new();
+    l3_counts(
+        &mut problems,
+        &code,
+        &[
+            ("Command", 1),
+            ("process::{", 0),
+            (".spawn(", 1),
+            (".status(", 0),
+            (".output(", 0),
+            (".exec(", 0),
+            ("fetch_driver", 2),
+            (
+                "fetch_driver(yes,&build,name,&index.commit,package,&item.publisher)",
+                1,
+            ),
+            ("if!yes{returnout.write_all(card.as_bytes())", 1),
+            ("--loopback", 0),
+            (".arg(", 5),
+            (".args(", 2),
+            (".env_clear(", 1),
+        ],
+    );
+    l3_exact_function(
+        &mut problems,
+        &code,
+        "fn fetch_driver(yes:bool,build:&Build,name:&str,commit:&str,package:&Value,publisher:&str,)->io::Result<()>",
+        r#"fn fetch_driver(
+    yes: bool,
+    build: &Build,
+    name: &str,
+    commit: &str,
+    package: &Value,
+    publisher: &str,
+) -> io::Result<()> {
+    if !yes || !name_ok(name) || !is_hex40(commit) {
+        return Err(io::Error::other(REFUSAL));
+    }
+    let script = "runtime/drivers/fetch.py";
+    build.asset(script)?;
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .arg("-I")
+        .arg(build.path.join(script))
+        .args(["add", name, "--root"])
+        .arg(&build.root)
+        .arg("--build")
+        .arg(&build.path)
+        .args(["--market-commit", commit])
+        .env_clear()
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?;
+    let limit = Instant::now() + Duration::from_secs(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(
+                    "driver fetch timed out or could not be observed",
+                ));
+            }
+        }
+    }
+    rustix::fs::fcntl_setfl(child.stdout.as_ref().unwrap(), rustix::fs::OFlags::NONBLOCK)?;
+    let output = child.wait_with_output()?;
+    let reply = json_once::parse(&output.stdout, false).ok();
+    if !output.status.success()
+        || reply
+            != Some(
+                json!({"name":name,"version":package["version"],"publisher":publisher,"repository":package["repository"],"sha256":package["sha256"]}),
+            )
+    {
+        return Err(io::Error::other(
+            "driver install not confirmed; check the selected build and run in a terminal",
+        ));
+    }
+    Ok(())
+}
+"#,
+    );
+    problems
+}
+
+#[test]
+fn market_install_rejects_launcher_widening() {
+    let catches = "catches: unconfirmed installs or a different program, script, argument or second launch outside the search guard";
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_INSTALL)).unwrap();
+    assert_eq!(install_source_problems(&text), Vec::<String>::new());
+    for (before, after) in [
+        ("/usr/bin/python3", "python3"),
+        ("runtime/drivers/fetch.py", "other.py"),
+        ("--market-commit", "--loopback"),
+        ("--build", "--other"),
+        ("!yes ||", "false ||"),
+        ("fetch_driver(yes,", "fetch_driver(true,"),
+        (".spawn()?", ".arg(name).spawn()?"),
+        (
+            ".env_clear()",
+            ".env_clear(); std::process::Command::new(name)",
+        ),
+    ] {
+        let planted = text.replacen(before, after, 1);
+        assert_ne!(planted, text);
+        assert!(
+            !install_source_problems(&planted).is_empty(),
+            "{catches}: {after}"
         );
     }
 }

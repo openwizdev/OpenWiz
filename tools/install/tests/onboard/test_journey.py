@@ -700,7 +700,7 @@ class Launch(unittest.TestCase):
         self.assertNotIn('#904', preview)
         started = results[-2][1].stdout
         for line in ("Spec #900 has its fleet record: launch-fleet's loop runs the spec.",
-                     'The plan passed its checks, so the fleet started: 3 builders'):
+                     'The plan passed its checks, so the helpers started: 3 AI helpers'):
             self.assertIn(line, started)
         watch = results[-1][1].stdout
         for line in ('Spec #900 has its fleet record', '#901 building', '#904 blocked',
@@ -722,7 +722,7 @@ class Launch(unittest.TestCase):
         self.assertEqual(j.tool(PREVIEW).returncode, 12)
         first = j.tool(YES)
         self.assertEqual(first.returncode, 0, first.stdout)
-        self.assertNotIn('so the fleet started', first.stdout)
+        self.assertNotIn('so the helpers started', first.stdout)
         second = j.tool(YES)
         self.assertEqual(second.returncode, 6, second.stdout)
         self.assertIn('no fleet record yet', second.stdout)
@@ -734,7 +734,7 @@ class Launch(unittest.TestCase):
         third = j.tool(YES)
         self.assertEqual(third.returncode, 0, third.stdout)
         self.assertIn('has its fleet record', third.stdout)
-        self.assertIn('so the fleet started', third.stdout)
+        self.assertIn('so the helpers started', third.stdout)
         self.assertEqual(j.spawns(), [], 'never a start of its own')
 
     def test_uncertain_launch_accepts_only_configured_record_authors(self):

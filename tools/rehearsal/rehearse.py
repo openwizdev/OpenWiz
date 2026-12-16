@@ -210,9 +210,22 @@ class Rehearsal:
         require(len(rows) == 1 and rows[0].get('state') == 'installed' and rows[0].get('path') == str(folder),
                 'Claude Code did not get the skills')
         pinned = Path(self.args.skills)
-        names = sorted(p.name for p in pinned.iterdir() if (p / 'SKILL.md').is_file())
+        shipped = {p.name for p in pinned.iterdir() if (p / 'SKILL.md').is_file()}
+        core = pinned / 'install/core.json'
+        try:
+            manifest = core.read_bytes()
+        except FileNotFoundError:
+            names = sorted(shipped)
+        else:
+            data = json.loads(manifest)
+            require(data['schema'] == 'openwiz.core-skills.v1', 'invalid pinned core schema')
+            names = data['skills']
+            require(isinstance(names, list) and all(isinstance(n, str) and n in shipped for n in names)
+                    and len(names) == len(set(names)), 'invalid pinned core skills')
         missing = [n for n in names if not (folder / n / 'SKILL.md').is_file()]
         require(names and not missing, 'the Claude Code skills folder lacks %s' % ', '.join(missing or ['all']))
+        require(sorted(p.parent.name for p in folder.glob('*/SKILL.md')) == sorted(names),
+                'the installed skills differ from the pinned defaults')
         for path in ('install/SKILL.md', 'install/scripts/first_fleet.py'):
             require((folder / path).read_bytes() == (pinned / path).read_bytes(),
                     'the installed %s is not the pinned release\'s' % path)

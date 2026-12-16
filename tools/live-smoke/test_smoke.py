@@ -935,10 +935,137 @@ class Teardown(FixtureCase):
                 self.assertEqual(self.call_list(), [])
 
 
+class ParallelRunner(unittest.TestCase):
+    def test_buckets_cover_discovery_once_and_start_slow_tests_apart(self):
+        self.assertIn('plan_buckets', globals())
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = [case.id().removeprefix(__name__ + '.') for group in suite for case in group]
+        names = collect_test_names(suite)
+        buckets = plan_buckets(names, len(SLOW_TESTS))
+        self.assertEqual(len(buckets), len(SLOW_TESTS))
+        self.assertCountEqual([name for bucket in buckets for name in bucket], expected)
+        self.assertEqual(len(expected), len(set(expected)))
+        self.assertEqual(len(SLOW_TESTS), 8)
+        self.assertEqual([bucket[0] for bucket in buckets], list(SLOW_TESTS))
+        self.assertEqual(plan_buckets([]), [])
+        self.assertEqual(plan_buckets(['a']), [['a']])
+        self.assertEqual(plan_buckets(['a', 'b', 'c'], 2), [['a', 'c'], ['b']])
+
+    def test_default_buckets_respect_cpu_and_quota_limits(self):
+        from unittest.mock import patch
+
+        for cpus, limit, count in (
+                (16, '250000 100000', 2), (4, '50000 100000', 1),
+                (3, '900000 100000', 3), (4, 'max 100000', 4),
+                (None, 'max 100000', 1), (3, '200000', 3), (2, '100000 0', 2)):
+            with self.subTest(cpus=cpus, limit=limit), patch.object(os, 'cpu_count', return_value=cpus), \
+                    patch.object(Path, 'read_text', return_value=limit):
+                buckets = plan_buckets(SLOW_TESTS)
+                self.assertEqual(len(buckets), count)
+                self.assertEqual([bucket[0] for bucket in buckets], list(SLOW_TESTS[:count]))
+                self.assertCountEqual([name for bucket in buckets for name in bucket], SLOW_TESTS)
+
+    def test_failed_quota_read_falls_back_and_retries_without_changing_names(self):
+        from unittest.mock import patch
+
+        names = list(reversed(SLOW_TESTS))
+        with patch.object(os, 'cpu_count', return_value=4), \
+                patch.object(Path, 'read_text', side_effect=[OSError(), '200000 100000']):
+            self.assertEqual(len(plan_buckets(names)), 4)
+            self.assertEqual(len(plan_buckets(names)), 2)
+        self.assertEqual(names, list(reversed(SLOW_TESTS)))
+
+    def test_only_a_complete_successful_bucket_counts(self):
+        self.assertIn('verify_bucket_result', globals())
+        ok = 'Ran 2 tests in 0.123s\n\nOK\n'
+        self.assertTrue(verify_bucket_result(0, '..\n' + ok, 2))
+        self.assertTrue(verify_bucket_result(0, 'Ran 1 test in 1.0s\n\nOK', 1))
+        for code, report, count in ((1, ok, 2), (-15, ok, 2), (0, '', 2),
+                                    (0, ok[:-3], 2), (0, ok.rstrip() + ' (skipped=1)', 2),
+                                    (0, ok, 3), (0, ok, 1), (0, ok + 'aborted', 2)):
+            with self.subTest(code=code, report=report, count=count):
+                self.assertFalse(verify_bucket_result(code, report, count))
+
+
 def runpy_path(name):
     import runpy
     return runpy.run_path(str(RUNNER.with_name(name)))
 
 
+SLOW_TESTS = (
+    'Smoke.test_only_a_write_step_may_wait_longer_up_to_130_seconds',
+    'Sheet.test_teardown_stops_only_the_runs_this_kit_started',
+    'Sheet.test_a_wake_the_thread_never_shows_fails_send_and_still_tears_down',
+    'Sheet.test_every_step_passes_on_a_local_and_a_cloud_room_cli',
+    'Sheet.test_a_refused_wake_fails_send_on_both_room_clis_and_still_tears_down',
+    'Smoke.test_timeout_write_cannot_be_replayed',
+    'Smoke.test_fleet_sitting_and_time_caps_allow_no_more_sittings',
+    'Smoke.test_fleet_block_rereads_once_per_event_until_readback',
+)
+
+
+def collect_test_names(suite):
+    names = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            names.extend(collect_test_names(item))
+        else:
+            names.append(item.id().removeprefix(__name__ + '.'))
+    return names
+
+
+def plan_buckets(names, workers=None):
+    priority = {name: index for index, name in enumerate(SLOW_TESTS)}
+    ordered = sorted(names, key=lambda name: priority.get(name, len(priority)))
+    if workers is None:
+        workers = os.cpu_count() or 1
+        try:
+            quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())
+        except (OSError, ValueError):
+            pass
+        else:
+            if quota > 0 and period > 0:
+                workers = min(workers, max(1, quota // period))
+    if workers < 1:
+        raise ValueError('workers must be positive')
+    workers = min(workers, len(ordered))
+    return [ordered[index::workers] for index in range(workers)]
+
+
+def verify_bucket_result(returncode, stderr, expected_count):
+    report = re.search(r'^Ran (\d+) tests? in [0-9.]+s\n\nOK\n?\Z', stderr, re.MULTILINE)
+    return returncode == 0 and report is not None and report[1] == str(expected_count)
+
+
+def run_parallel(workers=None):
+    from concurrent.futures import ThreadPoolExecutor
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = collect_test_names(suite)
+    buckets = plan_buckets(names, workers)
+    if not buckets:
+        print('No live-smoke tests discovered', file=sys.stderr)
+        return 1
+    env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
+
+    def run_bucket(bucket):
+        return subprocess.run([sys.executable, '-I', __file__, *bucket], env=env,
+                              capture_output=True, text=True)
+
+    verified = 0
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        for bucket, result in zip(buckets, pool.map(run_bucket, buckets)):
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if verify_bucket_result(result.returncode, result.stderr, len(bucket)):
+                verified += len(bucket)
+            else:
+                print(f'Unverified bucket (exit {result.returncode}): {bucket}', file=sys.stderr)
+    print(f'Verified {verified}/{len(names)} live-smoke tests', file=sys.stderr)
+    return 0 if verified == len(names) else 1
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('OPENWIZ_SERIAL_TESTS') != '1':
+        sys.exit(run_parallel())
     unittest.main()

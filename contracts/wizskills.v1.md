@@ -38,9 +38,13 @@ and resources under that folder. All skills move; none is silently dropped.
   (the orchestrator's build-ahead ruling for #2628's review, #2682). If he
   declines, they are dropped from the list and recorded as named gaps.
 
-WZ7 (#2632) owns the rules and suites implementation. The rules retain today's
-frontmatter (`name`, `description`; only `ask-wiz` additionally requires
-`disable-model-invocation: true`), only Codex `interface.display_name` and
+WZ7 (#2632) owns the rules and suites implementation. The rules require
+[Agent Skills frontmatter](https://agentskills.io/specification) with `name`
+(the folder name), `description` (at most 180 characters) and `metadata`
+containing a two-space-indented SemVer `metadata.version`. The only other
+top-level keys allowed are `license`, `compatibility` and `allowed-tools`.
+Version readers also accept a single legacy top-level `version` in older
+copies. The rules retain only Codex `interface.display_name` and
 `interface.short_description` (only `ask-wiz` also has
 `policy.allow_implicit_invocation: false`), Matt Pocock's exact MIT notice
 or the skill's listed original-source line, resolving relative links, no

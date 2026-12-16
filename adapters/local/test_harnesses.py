@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import contextlib, importlib.machinery, importlib.util, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 sys.dont_write_bytecode = True
 USAGE = '''usage: test_harnesses.py            the planted rows, then every row in adapters/local/harnesses/
-       test_harnesses.py --rows <dir> only the rows in <dir>'''
+       test_harnesses.py --rows <dir> only the rows in <dir>
+       add --jobs N or set OPENWIZ_HARNESS_JOBS for a positive worker count'''
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER = os.path.join(HERE, 'driver')
 KIT_DIR = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
@@ -520,6 +522,28 @@ def check_effort(env, row):
                              'starting nothing')
 
 
+def test_row_failure_detail(returncode, stdout, stderr, limit=400):
+    clean = lambda text: [re.sub(r'[\x00-\x1f\x7f]+', ' ', line).strip()
+                          for line in (text or '').replace('\r\n', '\n').split('\n') if line.strip()]
+    out_lines = [line for line in clean(stdout) if line]
+    err_lines = [line for line in clean(stderr) if line]
+    fail_lines = [line for line in out_lines if line.lower().startswith('fail')]
+    if fail_lines and err_lines:
+        picked = fail_lines[:2] + err_lines[-1:]
+    elif fail_lines:
+        picked = fail_lines[:3]
+    elif err_lines:
+        picked = err_lines[-3:]
+    else:
+        picked = out_lines[-3:]
+    if not picked:
+        return 'it failed (exit %d)' % returncode
+    excerpt = '; '.join(picked)
+    if len(excerpt) > limit:
+        excerpt = excerpt[:limit - 3] + '...'
+    return 'it failed (exit %d): %s' % (returncode, excerpt)
+
+
 def check(rows, name):
     try:
         folder, row = check_row(rows, name)
@@ -540,7 +564,7 @@ def check(rows, name):
         if os.path.exists(test):
             p = subprocess.run([sys.executable, '-I', test], cwd=folder, capture_output=True, text=True, timeout=600)
             if p.returncode:
-                raise Fail('test_row.py', 'it failed (exit %d)' % p.returncode)
+                raise Fail('test_row.py', test_row_failure_detail(p.returncode, p.stdout, p.stderr))
         return 'pass %s: %s' % (name, GOOD)
     except Fail as e:
         return 'fail %s: %s' % (name, ': '.join(x for x in e.args if x))
@@ -881,41 +905,132 @@ def longest_login_env_fits(planted):
             'c' * 122, 'K' * 64, 'p' * 60)) and longer and in_env
 
 
-def check_driver(rows):
-    found = [("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
+def test_row_failures_surface_output(planted):
+    with tempfile.TemporaryDirectory(prefix='row-fail-') as rows:
+        folder = os.path.join(rows, 'example')
+        shutil.copytree(os.path.join(planted, 'example'), folder)
+        with open(os.path.join(folder, 'test_row.py'), 'w') as f:
+            f.write("import sys\nprint('pass one')\nprint('fail goose row: wake recorded only 1 turn')\nsys.exit(1)\n")
+        got = check(rows, 'example')
+    if not (got.startswith('fail example: test_row.py: it failed (exit 1): ')
+            and 'fail goose row: wake recorded only 1 turn' in got and '\n' not in got):
+        return False
+    checks = [
+        (test_row_failure_detail(2, '', 'Traceback (most recent call last):\n  File "a.py", line 1\n    f()\n'
+                                        '  File "b.py", line 2\n    g()\nRuntimeError: synthetic boom\n'),
+         lambda s: s.startswith('it failed (exit 2): ') and 'RuntimeError: synthetic boom' in s and '\n' not in s),
+        (test_row_failure_detail(1, 'plain assertion mismatch\n', ''),
+         lambda s: s == 'it failed (exit 1): plain assertion mismatch'),
+        (test_row_failure_detail(1, '', ''),
+         lambda s: s == 'it failed (exit 1)'),
+        (test_row_failure_detail(1, 'fail ' + 'x' * 600 + '\n', ''),
+         lambda s: s.startswith('it failed (exit 1): fail ') and len(s) <= 430 and s.endswith('...') and '\n' not in s),
+        (test_row_failure_detail(1, 'fail row:\x07bad\rvalue\n', ''),
+         lambda s: s == 'it failed (exit 1): fail row: bad value'),
+    ]
+    return all(want(got) for got, want in checks)
+
+
+def slow_woken_row_tests_wait_before_stop(planted):
+    specs = (
+        ('goose', "if '--resume' in sys.argv:\n    time.sleep(0.25)\n"),
+        ('oz', "if '--conversation' in sys.argv:\n    time.sleep(0.25)\n"),
+        ('sculpt', "if len(sys.argv) > 2 and sys.argv[2] == 'send':\n    time.sleep(0.25)\n"),
+    )
+    for name, delay in specs:
+        src = os.path.join(ROWS, name)
+        with tempfile.TemporaryDirectory(prefix='slow-row-') as root:
+            with open(os.path.join(root, 'test_harnesses.py'), 'w') as f:
+                f.write("import importlib.machinery, importlib.util, sys\n"
+                        "_s = importlib.util.spec_from_loader('test_harnesses', "
+                        "importlib.machinery.SourceFileLoader('test_harnesses', %r))\n"
+                        "_m = importlib.util.module_from_spec(_s)\n"
+                        "sys.modules[__name__] = _m\n"
+                        "_s.loader.exec_module(_m)\n" % os.path.join(HERE, 'test_harnesses.py'))
+            os.symlink(FIXTURES, os.path.join(root, 'fixtures'))
+            harnesses = os.path.join(root, 'harnesses')
+            os.mkdir(harnesses)
+            dst = os.path.join(harnesses, name)
+            shutil.copytree(src, dst)
+            fake = os.path.join(dst, 'fake')
+            with open(fake) as f:
+                source = f.read()
+            delayed = source.replace('import fake_cli', 'import time, fake_cli\n' + delay, 1)
+            if delayed == source:
+                return False
+            with open(fake, 'w') as f:
+                f.write(delayed)
+            p = subprocess.run([sys.executable, '-I', os.path.join(dst, 'test_row.py')], cwd=dst,
+                               capture_output=True, text=True, timeout=60)
+            if p.returncode != 0:
+                return False
+    return True
+
+
+def check_driver(rows, pool):
+    checks = [("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
               "a harness that is not a string, and a 60-character harness with a missing field",
-              broken_rows_name_their_file(rows)),
+              broken_rows_name_their_file),
              ("a row's session id and signed_out patterns are read from its first turn's output, never the clone's, "
-              "and the first line that has the session's JSON path decides it", rows_read_first_turn_output(rows)),
+              "and the first line that has the session's JSON path decides it", rows_read_first_turn_output),
              ("the first-turn session-id check waits for the woken turn to record before stopping it",
-              rows_read_first_turn_output_waits_for_slow_woken_turn(rows)),
+              rows_read_first_turn_output_waits_for_slow_woken_turn),
              ("an effort the row can't take is refused before the driver looks for its program, and a row's effort "
-              "ids are lower-case words of up to 20 characters", effort_checked_first_with_its_grammar(rows)),
+              "ids are lower-case words of up to 20 characters", effort_checked_first_with_its_grammar),
              ("a row whose fixed arguments in start, wake, modes or effort look like a credential, joined or as a "
-              "flag and its value, is refused naming only its field", credential_arguments_refused(rows)),
+              "flag and its value, is refused naming only its field", credential_arguments_refused),
              ("a precheck that exits non-zero, does not match or runs past its timeout is a D3 refusal that starts "
               "no turn, runs outside the clone with the row's env, and keeps its output in the run's log only",
-              precheck_refusals_start_nothing(rows)),
+              precheck_refusals_start_nothing),
              ("a precheck that cannot open the run's log or its folder is the same D3 refusal, so its run is saved "
-              "as stopped", precheck_that_cannot_run_is_refused(rows)),
+              "as stopped", precheck_that_cannot_run_is_refused),
              ("a precheck's output is left out of the first turn's sign-in check, so a first turn that ends at once "
-              "with exit 0 still starts", precheck_output_is_not_the_turns(rows)),
+              "with exit 0 still starts", precheck_output_is_not_the_turns),
              ("a precheck that names {effort} is skipped for a start without an effort, and its model and effort "
-              "fill whole arguments and match as literal text", precheck_effort_skipped_and_escaped(rows)),
+              "fill whole arguments and match as literal text", precheck_effort_skipped_and_escaped),
              ("a row's stop runs with the run's session while the turns still run, and a failing or hanging stop "
               "still ends the process tree, saying so in fixed words with its output in the run's log only",
-              failing_stop_still_ends_the_tree(rows)),
+              failing_stop_still_ends_the_tree),
              ("a row's stop gets only its run's own reported session, and is skipped, still ending the tree, when "
-              "there is none or it starts with a dash", stop_uses_only_the_runs_own_session(rows)),
+              "there is none or it starts with a dash", stop_uses_only_the_runs_own_session),
              ("a precheck's or stop's env reaches only its own process, never the driver's environment",
-              row_commands_keep_the_drivers_environment(rows)),
+              row_commands_keep_the_drivers_environment),
              ("a precheck or stop is still ended when the driver's watch on it fails, as when ps fails on macOS",
-              row_command_ended_when_its_watch_fails(rows)),
+              row_command_ended_when_its_watch_fails),
              ("the longest valid login_env row's not-signed-in next fits D3's 300 characters, one character more "
-              "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits(rows))]
+              "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits),
+             ("a failing test_row.py surfaces its failing lines or stderr in the runner output and bounds long output",
+              test_row_failures_surface_output),
+             ("goose, oz and sculpt row tests wait for the woken turn to record before stopping it",
+              slow_woken_row_tests_wait_before_stop)]
     if os.path.isdir('/proc/self'):
-        found.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
-                      supervisor_keeps_the_drivers_environment(rows)))
+        checks.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
+                      supervisor_keeps_the_drivers_environment))
+    patch_driver = {precheck_that_cannot_run_is_refused, row_commands_keep_the_drivers_environment,
+                    row_command_ended_when_its_watch_fails}
+
+    def run(test):
+        try:
+            return test(rows)
+        except Exception:
+            return False
+
+    independent = [test for _, test in checks if test not in patch_driver]
+    wakes = pool.submit(check_wakes, rows)
+    results = dict(zip(independent, pool.map(run, independent)))
+    try:
+        extra = wakes.result()
+    except Exception:
+        extra = [('wake checks raised an exception', False)]
+    for _, test in checks:
+        if test in patch_driver:
+            results[test] = run(test)
+    found = [(what, results[test]) for what, test in checks] + extra
+    return ['%s driver: %s' % ('pass' if ok else 'fail', what) for what, ok in found]
+
+
+def check_wakes(rows):
+    found = []
     with ThrowawayMachine(rows, 'example', 'example-cli', os.path.join(rows, 'example', 'fake'), 'auto') as env:
         lists = lambda out: out['next'].startswith('use one of: claude, codex, ') and 'example-none' in out['next']
         found.append(('an unknown harness is a D3 error that lists the built-ins and the row folders, and starts '
@@ -934,7 +1049,17 @@ def check_driver(rows):
                       'the first turn has ended or still runs', all(early)))
         found.append(("a wake while the first turn runs saves its newly reported session id, and once it is saved "
                       "answers woke with no state write and starts nothing", busy_wake_needs_no_write(env)))
-    return ['%s driver: %s' % ('pass' if ok else 'fail', what) for what, ok in found]
+    return found
+
+
+def check_rows(pool, rows, names):
+    def run(name):
+        try:
+            return check(rows, name)
+        except Exception:
+            return 'fail %s: check raised an exception' % name
+
+    return pool.map(run, names)
 
 
 def folders(rows):
@@ -942,30 +1067,42 @@ def folders(rows):
 
 
 def main(argv):
-    if argv[:1] == ['--rows'] and len(argv) == 2:
-        lines = [check(os.path.abspath(argv[1]), name) for name in folders(argv[1])]
-        print('\n'.join(lines))
-        return 1 if any(x.startswith('fail ') for x in lines) else 0
-    if argv:
+    options = dict(zip(argv[::2], argv[1::2]))
+    default = min(4, max(1, os.cpu_count() or 1))
+    jobs = options.get('--jobs', os.environ.get('OPENWIZ_HARNESS_JOBS', str(default)))
+    try:
+        workers = int(jobs) if jobs.isascii() and jobs.isdecimal() else 0
+    except ValueError:
+        workers = 0
+    if len(options) * 2 != len(argv) or options.keys() - {'--rows', '--jobs'} or workers < 1:
         print(USAGE, file=sys.stderr)
         return 2
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        if '--rows' in options:
+            rows = options['--rows']
+            lines = list(check_rows(pool, os.path.abspath(rows), folders(rows)))
+            print('\n'.join(lines))
+            return 1 if any(x.startswith('fail ') for x in lines) else 0
+        return check_all(pool)
+
+
+def check_all(pool):
     planted, ok = os.path.join(FIXTURES, 'rows'), True
     if folders(planted) != sorted(PLANTED):
         print('unexpected: fixtures/rows holds other rows than the planted ones')
         ok = False
-    for name in sorted(PLANTED):
-        got = check(planted, name)
+    names = sorted(PLANTED)
+    for name, got in zip(names, check_rows(pool, planted, names)):
         print(got)
         if got != PLANTED[name]:
             print('unexpected: planted row %s should give: %s' % (name, PLANTED[name]))
             ok = False
-    for line in check_driver(planted):
+    for line in check_driver(planted, pool):
         print(line)
         ok = ok and line.startswith('pass ')
     rows = folders(ROWS)
     print('rows in adapters/local/harnesses: %s' % (', '.join(rows) or 'none yet'))
-    for name in rows:
-        line = check(ROWS, name)
+    for line in check_rows(pool, ROWS, rows):
         print(line)
         ok = ok and line.startswith('pass ')
     return 0 if ok else 1
