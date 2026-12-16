@@ -235,14 +235,20 @@ class FetchTests(unittest.TestCase):
         self.route('api.github.com', ref, json.dumps({
             'ref': 'refs/tags/v' + package['version'],
             'object': {'type': 'commit', 'sha': package['commit']}}).encode())
-        market_path = '/repos/openwizdev/WizMarket/contents/listings?ref=' + MARKET
         self.route_market_main(MARKET)
-        rows = json.loads(self.server.routes.get(('api.github.com', market_path), b'[]'))
+        listings_sha = self.market_listings_sha(MARKET)
+        listings_path = '/repos/openwizdev/WizMarket/git/trees/' + listings_sha
+        existing = self.server.routes.get(('api.github.com', listings_path))
+        rows = json.loads(existing)['tree'] if existing is not None else []
         filename = package['driver'] + '.json'
+        seen_paths = {row['path'] for row in rows if isinstance(row, dict) and 'path' in row}
         for name in (filename, 'plain.json'):
-            if {'name': name, 'type': 'file'} not in rows:
-                rows.append({'name': name, 'type': 'file'})
-        self.route('api.github.com', market_path, json.dumps(rows).encode())
+            if name not in seen_paths:
+                rows.append({
+                    'path': name, 'mode': '100644', 'type': 'blob',
+                    'sha': hashlib.sha256(name.encode()).hexdigest()[:40]})
+                seen_paths.add(name)
+        self.route_market_trees(MARKET, rows, listings_sha=listings_sha)
         self.route('raw.githubusercontent.com', '/openwizdev/WizMarket/%s/listings/%s' % (MARKET, filename),
                    listing(package, status, publisher, key_host))
         self.route('raw.githubusercontent.com',
@@ -817,6 +823,25 @@ class FetchTests(unittest.TestCase):
             'ref': 'refs/heads/main',
             'object': {'type': 'commit', 'sha': main_sha}}).encode())
 
+    def market_listings_sha(self, commit=MARKET):
+        return hashlib.sha256(('listings:' + commit).encode()).hexdigest()[:40]
+
+    def route_market_trees(self, commit=MARKET, entries=(), listings_sha=None,
+                           root_truncated=False, listings_truncated=False,
+                           root_entries=None):
+        listings_sha = listings_sha or self.market_listings_sha(commit)
+        if root_entries is None:
+            root_entries = [
+                {'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': '0' * 40},
+                {'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': listings_sha},
+            ]
+        root_sha = hashlib.sha256(('root:' + commit).encode()).hexdigest()[:40]
+        self.route('api.github.com', '/repos/openwizdev/WizMarket/git/trees/' + commit, json.dumps({
+            'sha': root_sha, 'truncated': root_truncated, 'tree': list(root_entries)}).encode())
+        self.route('api.github.com', '/repos/openwizdev/WizMarket/git/trees/' + listings_sha, json.dumps({
+            'sha': listings_sha, 'truncated': listings_truncated, 'tree': list(entries)}).encode())
+        return listings_sha
+
     def route_market_compare(self, main_sha, commit, status, ahead_by=0, behind_by=0,
                              base_sha=None, merge_base_sha=None):
         self.route('api.github.com', '/repos/openwizdev/WizMarket/compare/%s...%s' % (main_sha, commit), json.dumps({
@@ -1132,8 +1157,9 @@ class FetchTests(unittest.TestCase):
         self.route_market_main(MARKET)
 
         for commit in (fork_commit, ancestor_commit):
-            self.route('api.github.com', '/repos/openwizdev/WizMarket/contents/listings?ref=' + commit,
-                       json.dumps([{'name': 'synthetic-host.json', 'type': 'file'}]).encode())
+            self.route_market_trees(commit, [{
+                'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob',
+                'sha': hashlib.sha256(b'synthetic-host.json').hexdigest()[:40]}])
             self.route('raw.githubusercontent.com',
                        '/openwizdev/WizMarket/%s/listings/synthetic-host.json' % commit,
                        listing(package, 'verified'))
@@ -1152,7 +1178,7 @@ class FetchTests(unittest.TestCase):
                 self.server.seen.clear()
                 self.route_market_compare(MARKET, fork_commit, status, ahead, behind, base, merge_base)
                 self.assert_refused(self.add_with_tty(response='yes\n', market_commit=fork_commit)[0], 'WizMarket main')
-                self.assertFalse(any('/listings' in path for _, path in self.server.seen))
+                self.assertFalse(any('/listings' in path or '/git/trees/' in path for _, path in self.server.seen))
                 self.assertEqual(self.calls, [])
 
         with self.subTest(case='ancestor_on_main_allowed'):
@@ -1198,6 +1224,200 @@ class FetchTests(unittest.TestCase):
         finally:
             adapters.chmod(0o700)
             adapters.rmdir()
+
+    def test_market_tree_resolves_past_1000_and_refuses_duplicate_past_1000(self):
+        # comment-ok: catches: silently truncating WizMarket listings at 1,000 entries and missing a driver or duplicate past entry 1,000.
+        package = self.package()
+        self.publish(package, FIXTURES / 'good')
+        plain_body = (
+            b'{"name":"Plain","summary":"Synthetic non-driver listing.","tags":["skill"],'
+            b'"url":"https://example.com/plain","plugs_into":"OpenWiz","publisher":"example-publisher",'
+            b'"stage":"available","status":"listed"}')
+        fillers = []
+        for idx in range(1004):
+            fname = 'filler-%04d.json' % idx
+            fillers.append({'path': fname, 'mode': '100644', 'type': 'blob', 'sha': '%040x' % (idx + 1)})
+            self.route('raw.githubusercontent.com',
+                       '/openwizdev/WizMarket/%s/listings/%s' % (MARKET, fname), plain_body)
+        target_entry = {'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}
+        self.route_market_trees(MARKET, [*fillers, target_entry])
+        self.server.seen.clear()
+        installed, _ = self.assert_ok(self.add(answer='yes'))
+        self.assertEqual(installed['name'], 'synthetic-host')
+        self.assertEqual(installed['version'], package['version'])
+        self.assertFalse(any('/contents/listings' in path for _, path in self.server.seen))
+        self.assertTrue({host for host, _ in self.server.seen} <= {
+            'api.github.com', 'raw.githubusercontent.com', 'github.com'})
+
+        note = self.root / 'owner-note.txt'
+        note.write_text('keep\n')
+        before = self.saved()
+        dup_pkg, dup_folder = self.release('synthetic-host', '1.9.0', 'd' * 40)
+        self.route('raw.githubusercontent.com',
+                   '/openwizdev/WizMarket/%s/listings/synthetic-host-dup.json' % MARKET,
+                   listing(dup_pkg, 'listed', publisher='other-publisher'))
+        dup_entry = {'path': 'synthetic-host-dup.json', 'mode': '100644', 'type': 'blob', 'sha': 'b' * 40}
+        self.route_market_trees(MARKET, [target_entry, *fillers, dup_entry])
+        self.assert_refused(self.add(answer='yes'), 'more than one WizMarket listing matches this host')
+        self.assert_refused(self.update(), 'more than one WizMarket listing matches this host')
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(note.read_text(), 'keep\n')
+
+    def test_truncated_or_malformed_market_trees_refuse_and_safe_retry_keeps_installed_data(self):
+        # comment-ok: catches: accepting a truncated, missing-flag, malformed or failed WizMarket tree read, or losing installed data before retry.
+        package = self.package()
+        self.publish(package, FIXTURES / 'good')
+        self.assert_ok(self.add(answer='yes'))
+        note = self.root / 'owner-note.txt'
+        note.write_text('keep\n')
+        before = self.saved()
+
+        moved, moved_folder = self.release('synthetic-host', '1.3.0', 'd' * 40)
+        self.publish(moved, moved_folder)
+        listings_sha = self.market_listings_sha(MARKET)
+        root_path = '/repos/openwizdev/WizMarket/git/trees/' + MARKET
+        listings_path = '/repos/openwizdev/WizMarket/git/trees/' + listings_sha
+        good_root = self.server.routes[('api.github.com', root_path)]
+        good_listings = self.server.routes[('api.github.com', listings_path)]
+
+        cases = (
+            ('root_truncated_true', root_path, json.dumps({
+                'sha': '1' * 40, 'truncated': True,
+                'tree': [{'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': listings_sha}]}).encode()),
+            ('listings_truncated_true', listings_path, json.dumps({
+                'sha': listings_sha, 'truncated': True,
+                'tree': [{'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}]}).encode()),
+            ('root_truncated_missing', root_path, json.dumps({
+                'sha': '1' * 40,
+                'tree': [{'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': listings_sha}]}).encode()),
+            ('listings_truncated_missing', listings_path, json.dumps({
+                'sha': listings_sha,
+                'tree': [{'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}]}).encode()),
+            ('listings_truncated_zero', listings_path, json.dumps({
+                'sha': listings_sha, 'truncated': 0,
+                'tree': [{'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}]}).encode()),
+            ('listings_truncated_string', listings_path, json.dumps({
+                'sha': listings_sha, 'truncated': 'false',
+                'tree': [{'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}]}).encode()),
+            ('root_not_dict', root_path, b'[]'),
+            ('listings_tree_not_list', listings_path, json.dumps({
+                'sha': listings_sha, 'truncated': False, 'tree': {}}).encode()),
+            ('listings_duplicate_json_key', listings_path,
+             b'{"truncated": true, "truncated": false, "tree": []}'),
+            ('root_missing_listings', root_path, json.dumps({
+                'sha': '1' * 40, 'truncated': False,
+                'tree': [{'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': '0' * 40}]}).encode()),
+            ('root_listings_is_blob', root_path, json.dumps({
+                'sha': '1' * 40, 'truncated': False,
+                'tree': [{'path': 'listings', 'mode': '100644', 'type': 'blob', 'sha': listings_sha}]}).encode()),
+            ('root_listings_bad_sha', root_path, json.dumps({
+                'sha': '1' * 40, 'truncated': False,
+                'tree': [{'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': '../bad'}]}).encode()),
+            ('root_duplicate_listings', root_path, json.dumps({
+                'sha': '1' * 40, 'truncated': False,
+                'tree': [
+                    {'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': listings_sha},
+                    {'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': 'e' * 40}]}).encode()),
+            ('listings_sha_mismatch', listings_path, json.dumps({
+                'sha': 'f' * 40, 'truncated': False,
+                'tree': [{'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}]}).encode()),
+        )
+        for label, bad_path, payload in cases:
+            with self.subTest(case=label):
+                self.route('api.github.com', root_path, good_root)
+                self.route('api.github.com', listings_path, good_listings)
+                self.route('api.github.com', bad_path, payload)
+                self.server.seen.clear()
+                self.assert_refused(self.update(), 'the WizMarket snapshot could not be read')
+                self.assertFalse(any(host == 'raw.githubusercontent.com' for host, _ in self.server.seen))
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.saved(), before)
+                self.assertEqual(note.read_text(), 'keep\n')
+
+        with self.subTest(case='failed_tree_http_read_and_safe_retry'):
+            self.route('api.github.com', root_path, good_root)
+            self.route('api.github.com', listings_path, None)
+            self.assert_refused(self.update(), 'could not be downloaded')
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.saved(), before)
+            self.assertEqual(note.read_text(), 'keep\n')
+
+            self.route('api.github.com', listings_path, good_listings)
+            result, _ = self.assert_ok(self.update())
+            self.assertEqual(result['updated'][0]['to'], '1.3.0')
+            self.assertEqual(note.read_text(), 'keep\n')
+
+        with self.subTest(case='empty_listings_tree_matches_nothing'):
+            self.route_market_trees(MARKET, [], listings_sha=listings_sha)
+            self.assert_refused(self.add('unlisted-host', answer='yes'), 'no WizMarket listing matches this host')
+
+    def test_non_dict_non_blob_or_bad_name_tree_entries_refuse_without_fetching_listings(self):
+        # comment-ok: catches: raising AttributeError on non-dict tree entries or silently skipping non-blob, symlink, invalid-name or duplicate entries.
+        self.publish(self.package(), FIXTURES / 'good')
+        listings_sha = self.market_listings_sha(MARKET)
+        valid_blob = {'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}
+        valid_listings_dir = {'path': 'listings', 'mode': '040000', 'type': 'tree', 'sha': listings_sha}
+
+        for label, bad_root_entry in (
+            ('root_str_entry', 'not-a-dict'),
+            ('root_none_entry', None),
+            ('root_non_str_path', {'path': 123, 'type': 'blob', 'sha': 'a' * 40}),
+        ):
+            with self.subTest(case=label):
+                self.route_market_trees(MARKET, [valid_blob], listings_sha=listings_sha,
+                                        root_entries=[valid_listings_dir, bad_root_entry])
+                self.server.seen.clear()
+                self.assert_refused(self.add(answer='yes'), 'the WizMarket snapshot could not be read')
+                self.assertFalse(any(host == 'raw.githubusercontent.com' for host, _ in self.server.seen))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(list(self.root.iterdir()), [])
+
+        bad_listing_entries = (
+            ('str_entry', 'not-a-dict'),
+            ('none_entry', None),
+            ('tree_entry', {'path': 'nested.json', 'mode': '040000', 'type': 'tree', 'sha': 'a' * 40}),
+            ('commit_entry', {'path': 'submod.json', 'mode': '160000', 'type': 'commit', 'sha': 'a' * 40}),
+            ('missing_type', {'path': 'no-type.json', 'sha': 'a' * 40}),
+            ('symlink_mode', {'path': 'link.json', 'mode': '120000', 'type': 'blob', 'sha': 'a' * 40}),
+            ('non_json_name', {'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}),
+            ('traversal_name', {'path': '../escape.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}),
+            ('uppercase_name', {'path': 'Upper.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}),
+            ('short_name', {'path': 'a.json', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}),
+            ('empty_name', {'path': '', 'mode': '100644', 'type': 'blob', 'sha': 'a' * 40}),
+            ('duplicate_name', {'path': 'synthetic-host.json', 'mode': '100644', 'type': 'blob', 'sha': 'b' * 40}),
+        )
+        for label, bad_entry in bad_listing_entries:
+            with self.subTest(case=label):
+                self.route_market_trees(MARKET, [valid_blob, bad_entry], listings_sha=listings_sha)
+                self.server.seen.clear()
+                self.assert_refused(self.add(answer='yes'), 'the WizMarket snapshot could not be read')
+                self.assertFalse(any(host == 'raw.githubusercontent.com' for host, _ in self.server.seen))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_market_tree_uses_only_existing_allowed_hosts_and_query_free_tree_urls(self):
+        # comment-ok: catches: contacting a new host, changing the host allowlist, or using a query-bearing tree URL outside Client._allow.
+        self.assertEqual(fetch.ASSET_HOSTS, frozenset({
+            'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}))
+        self.assertEqual(fetch.CDN_HOSTS, frozenset({
+            'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}))
+        self.assertEqual(fetch.READ_HOSTS, fetch.ASSET_HOSTS | {'api.github.com', 'raw.githubusercontent.com'})
+        self.publish(self.package(), FIXTURES / 'good')
+        listings_sha = self.market_listings_sha(MARKET)
+        self.server.seen.clear()
+        self.assert_ok(self.add(answer='yes'))
+        self.assertTrue({host for host, _ in self.server.seen} <= {
+            'api.github.com', 'raw.githubusercontent.com', 'github.com'})
+        tree_paths = [path for host, path in self.server.seen if host == 'api.github.com' and '/git/trees/' in path]
+        self.assertEqual(tree_paths, [
+            '/repos/openwizdev/WizMarket/git/trees/' + MARKET,
+            '/repos/openwizdev/WizMarket/git/trees/' + listings_sha])
+        self.assertTrue(all('?' not in path for path in tree_paths))
+        self.assertFalse(any('/contents/listings' in path for _, path in self.server.seen))
+        with self.assertRaises(fetch.Refused):
+            fetch.Client(self.loopback).get(
+                'https://api.github.com/repos/openwizdev/WizMarket/git/trees/%s?recursive=1' % MARKET, 'read')
 
 if __name__ == '__main__':
     unittest.main()
