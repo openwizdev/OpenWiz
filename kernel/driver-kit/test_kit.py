@@ -2083,13 +2083,16 @@ class Kit(unittest.TestCase):
         self.assertEqual(got, {'has_reg': False, 'hosts': ['examplehost'], 'var': 'EXAMPLEHOST_API_KEY'})
 
 
-    def planted_run(self, broken=''):
+    def planted_run(self, broken='', jobs='3'):
         out, path = os.path.join(self.folder, 'out'), os.path.join(self.folder, 'test_planted.py')
         os.mkdir(out)
         with open(path, 'w') as f:
             f.write(PLANTED_SUITE % os.path.abspath(__file__))
-        p = subprocess.run([sys.executable, '-I', path], env=dict(self.env, PLANTED_OUT=out, PLANTED_BREAK=broken,
-                                                                  KIT_JOBS='3'),
+        env = dict(self.env, PLANTED_OUT=out, PLANTED_BREAK=broken)
+        env.pop('KIT_JOBS', None)
+        if jobs is not None:
+            env['KIT_JOBS'] = jobs
+        p = subprocess.run([sys.executable, '-I', path], env=env,
                            capture_output=True, text=True, timeout=120)
         return p.returncode, p.stdout + p.stderr, sorted(n.split('-') for n in os.listdir(out))
 
@@ -2117,15 +2120,35 @@ class Kit(unittest.TestCase):
         p = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--plan'], env=self.env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
+        rows = list(map(json.loads, p.stdout.splitlines()))
         plan = {}
-        for name, part in map(json.loads, p.stdout.splitlines()):
+        for name, part in rows:
             plan.setdefault(name, []).append(part)
         self.assertEqual(sorted(plan), sorted([c.__name__ + '.' + n for c in (Kit, AdapterTestHelpers)
                                                for n in unittest.defaultTestLoader.getTestCaseNames(c)]))
         split = {name: parts for name, parts in plan.items() if parts != ['']}
-        self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 4, 4, 6, 8], 'the split tests')
+        self.assertEqual(sorted(map(len, split.values())), [2, 2, 2, 2, 2, 2, 3, 4, 4, 6, 8], 'the split tests')
         for name, parts in split.items():
             self.assertEqual(parts, ['%d/%d' % (k, len(parts)) for k in range(len(parts))], name)
+        unsplit = [name for name, part in rows if part == '']
+        self.assertEqual(unsplit[:len(HEAVY_UNSPLIT)], list(HEAVY_UNSPLIT),
+                         'catches: heavy unsplit tests falling back to the alphabetical tail of --plan')
+
+    def test_default_jobs_oversubscribes_with_floor_and_ceiling(self):
+        catches = 'catches: under-subscribing the default worker cap or breaking explicit KIT_JOBS overrides'
+        for cpus, want in ((0, 4), (1, 4), (2, 6), (4, 12), (8, 12)):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(default_jobs(cpus), want, catches)
+        want_default = min(12, max(4, (os.cpu_count() or 1) * 3))
+        self.assertEqual(default_jobs(), want_default, catches)
+        for override, want in ((None, want_default), ('', want_default), ('2', 2)):
+            with self.subTest(override=override):
+                self.tearDown()
+                self.setUp()
+                code, text, cases = self.planted_run(jobs=override)
+                self.assertEqual(code, 0, text)
+                self.assertEqual([c for c, _ in cases], list('0123456'), catches)
+                self.assertRegex(text, r'Ran 2 tests in [0-9.]+s as 4 workers, %d at a time\n\nOK\n$' % want, catches)
 
     def test_no_proc_python_wrapper_preserves_cwd_without_cd_subshell(self):
         wrapper = os.path.join(NO_PROC, 'python3')
