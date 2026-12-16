@@ -18,6 +18,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'kernel', 'driver-kit'))
+import adapter_tests
 from adapter_tests import tracker
 sys.path.pop(0)
 ROOT = os.path.join(HERE, '..', '..')
@@ -619,6 +620,86 @@ class FastPollFixtureTests(unittest.TestCase):
             host.close()
         self.assertEqual(len(seen), 1)
         self.assertLessEqual(seen[0], 0.02)
+
+
+class InProcessDriverTests(unittest.TestCase):
+    def test_call_driver_surfaces_hostkey_refusals_and_preserves_state(self):
+        self.assertTrue(hasattr(adapter_tests, 'call_driver'), 'adapter_tests.call_driver is missing')
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        host = fake.FakeOpenHands(KEY, tracker(folder))
+        self.addCleanup(host.close)
+        driver_mod = adapter_tests.module(DRIVER, 'openhands_inproc_probe')
+        attrs = (
+            ('STATE', lambda e: e.get('OPENWIZ_OPENHANDS_STATE') or os.path.expanduser('~/.local/state/openwiz/openhands')),
+            ('POLL', lambda e: float(e.get('OPENWIZ_OPENHANDS_POLL') or 3)),
+            ('WAIT', lambda e: float(e.get('OPENWIZ_OPENHANDS_WAIT') or 90)),
+        )
+        env = dict(os.environ, OPENWIZ_OPENHANDS_POLL='0.01', OPENWIZ_OPENHANDS_STATE=folder,
+                   OPENWIZ_HOSTKEY_TEST_ORIGIN=host.origin)
+        saved_env = os.environ.copy()
+        saved_argv = list(sys.argv)
+        saved_attrs = (driver_mod.STATE, driver_mod.POLL, driver_mod.WAIT, driver_mod.subprocess.run)
+
+        code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'version', None, env, attrs)
+        self.assertEqual((code, err, json.loads(out)['driver']), (0, '', 'openhands'))
+
+        bad_origin_env = dict(env, OPENWIZ_HOSTKEY_TEST_ORIGIN='https://example.com')
+        code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, bad_origin_env, attrs)
+        body = json.loads(out)
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(set(body), {'error', 'next'}, body)
+        self.assertTrue(body['next'].startswith('unset OPENWIZ_HOSTKEY_TEST_ORIGIN'), body)
+        self.assertEqual(host.requests, [])
+
+        wrong_key = 'synthetic-wrong-' + 'Kit0Value' * 2
+        wrong_host = fake.FakeOpenHands(KEY, tracker(folder), served_key=wrong_key)
+        self.addCleanup(wrong_host.close)
+        code, out, err = adapter_tests.call_driver(
+            driver_mod, DRIVER, 'start', START, dict(env, OPENWIZ_HOSTKEY_TEST_ORIGIN=wrong_host.origin), attrs)
+        body = json.loads(out)
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(set(body), {'error', 'next'}, body)
+        self.assertIn('401', body['error'])
+        self.assertNotIn(wrong_key, out + err)
+
+        code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'unknown-cmd', None, env, attrs)
+        self.assertEqual((code, err, set(json.loads(out))), (1, '', {'error', 'next'}))
+
+        self.assertEqual(os.environ, saved_env)
+        self.assertEqual(sys.argv, saved_argv)
+        self.assertEqual((driver_mod.STATE, driver_mod.POLL, driver_mod.WAIT, driver_mod.subprocess.run), saved_attrs)
+        hk = adapter_tests._HOSTKEY_MOD
+        self.assertIsNotNone(hk)
+        self.assertEqual(hk.NATIVE_TLS, ('_ssl', '_hashlib'))
+        self.assertEqual(hk._key, [])
+
+        code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, env, attrs)
+        self.assertEqual((code, err), (0, ''), out)
+        self.assertIn('run', json.loads(out))
+
+        fallback_calls = []
+
+        def fake_subproc(argv, *args, **kwargs):
+            fallback_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, json.dumps({'error': 'fallback', 'next': 'retry'}), '')
+
+        with patch.object(driver_mod.subprocess, 'run', fake_subproc), \
+                patch.object(adapter_tests, '_isolated_mode', lambda: False):
+            code, out, err = adapter_tests.call_driver(driver_mod, DRIVER, 'start', START, env, attrs)
+        self.assertEqual((code, err), (1, ''))
+        self.assertTrue(fallback_calls)
+
+        dt = adapter_tests.module(os.path.join(ROOT, 'ci', 'driver-tests.py'), 'ci_driver_tests_probe')
+        for rel, expected_min in (
+            ('adapters/openhands/test_driver.py', 37),
+            ('adapters/ona/test_driver.py', 31),
+            ('adapters/capy/test_driver.py', 23),
+            ('adapters/tembo/test_driver.py', 26),
+        ):
+            cases = dt.discover_unittest_cases(dt.Path(ROOT) / rel)
+            self.assertIsNotNone(cases, rel)
+            self.assertGreaterEqual(len(cases), expected_min, rel)
 
 
 if __name__ == '__main__':
