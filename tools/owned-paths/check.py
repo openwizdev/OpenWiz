@@ -13,13 +13,17 @@ REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
 GRANT = re.compile(r'F4 supporting edits? granted', re.I)
 PROTECTED_F4_LINE = re.compile(
-    r'^\s*(?:\*\*)?F4 supporting edits? granted(?:\s*\([^)]*\))?(?:\*\*)?:(?:\*\*)?\s*(.*?)\s*$', re.I)
-PROTECTED_F4_BULLET = re.compile(r'^\s*[-*]\s+(.*?)\s*$')
+    r'^[ ]{0,3}(?:\*\*F4 supporting edits? granted:\*\*|\*\*F4 supporting edits? granted\*\*:|'
+    r'F4 supporting edits? granted:)\s*(.*?)\s*$', re.I)
+PROTECTED_F4_BULLET = re.compile(r'^[ ]{0,3}[-*]\s+(.*?)\s*$')
 PROTECTED_F4_NEGATION = re.compile(
-    r'\b(?:exclud(?:e[sd]?|ing)|not|except|without|never|no|none|deny|denied|'
-    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|outside|unrelated|instead|rather|'
+    r'\b(?:exclud(?:e[sd]?|ing)|not|cannot|except|without|never|no|none|deny|denied|'
+    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|withdraw(?:n|ing)?|rescind(?:ed|ing)?|'
+    r'unapproved|disapproved|outside|unrelated|instead|rather|'
     r'omit(?:ted|ting)?|reject(?:ed|ing)?|skip(?:ped|ping)?|other\s+than)\b', re.I)
 PROTECTED_F4_RESIDUAL = re.compile(r'[\s,;:.]*(?:and[\s,;:.]*)*', re.I)
+PROTECTED_NONE_LINE = re.compile(r'^(?:-\s+)?`?none`?\.?$', re.I)
+PROTECTED_BULLET_ANY = re.compile(r'^\s*(?:[-*+]|\d+\.)\s+')
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
@@ -214,17 +218,24 @@ def protected_paths(fleet):
         return []
     if headings > 1:
         raise Unreadable(f'{FLEET} has duplicate ## Protected paths sections')
+    sec_lines = section(fleet, 'protected paths')
+    non_blank = [line for line in sec_lines if line.strip()]
+    if any(PROTECTED_NONE_LINE.fullmatch(line.strip()) for line in non_blank):
+        if len(non_blank) == 1 and not non_blank[0].startswith(('    ', '\t')):
+            return []
+        raise Unreadable(f'malformed protected path entry in {FLEET}')
     paths = []
-    for line in section(fleet, 'protected paths'):
-        if not line.startswith('- '):
-            continue
-        tokens = re.findall(r'`([^`]*)`', line[2:])
-        valid = [t for t in tokens if is_path(t)]
-        if not valid or len(valid) != len(tokens):
+    for line in sec_lines:
+        if line.startswith('- '):
+            tokens = re.findall(r'`([^`]*)`', line[2:])
+            valid = [t for t in tokens if is_path(t)]
+            if not valid or len(valid) != len(tokens):
+                raise Unreadable(f'malformed protected path entry in {FLEET}')
+            for p in valid:
+                if p not in paths:
+                    paths.append(p)
+        elif PROTECTED_BULLET_ANY.match(line):
             raise Unreadable(f'malformed protected path entry in {FLEET}')
-        for p in valid:
-            if p not in paths:
-                paths.append(p)
     if not paths:
         raise Unreadable(f'{FLEET} has an empty ## Protected paths section')
     return paths
@@ -365,6 +376,7 @@ def _f4_grant_paths(body, repo):
 
 def _parse_protected_f4_entry(text, owner, repos, paths):
     pos = 0
+    before = len(paths)
     residual_parts = []
     for t in re.finditer(r'`([^`]*)`', text):
         prefix = text[pos:t.start()]
@@ -382,7 +394,7 @@ def _parse_protected_f4_entry(text, owner, repos, paths):
         pos = t.end()
     residual_parts.append(text[pos:])
     residual = ''.join(residual_parts)
-    if '`' in residual:
+    if len(paths) == before or '`' in residual or PROTECTED_F4_NEGATION.search(residual):
         return False
     return PROTECTED_F4_RESIDUAL.fullmatch(residual) is not None
 
@@ -424,7 +436,11 @@ def _protected_f4_grant_paths(body, repo):
     if not paths or len(repos) > 1 or (repos and repo not in repos):
         return []
     for idx, line in enumerate(lines):
-        if idx in decl_lines or not PROTECTED_F4_NEGATION.search(line):
+        if idx in decl_lines:
+            if PROTECTED_F4_NEGATION.search(re.sub(r'`[^`]*`', '', line)):
+                return []
+            continue
+        if not PROTECTED_F4_NEGATION.search(line):
             continue
         mentioned = [t.group(1) for t in re.finditer(r'`([^`]*)`', line) if is_path(t.group(1))]
         if not mentioned or any(covers(m, p) or covers(p, m) for p in paths for m in mentioned):
