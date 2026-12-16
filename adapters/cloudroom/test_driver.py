@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -178,7 +179,9 @@ class Driver(unittest.TestCase):
                             ('medium', {'FAKE_ROOM_MODELS': 'Synthetic plain table'}), ('Medium', {})):
             with self.subTest(effort=effort, env=env):
                 self.fresh()
-                code, out = self.call('start', dict(START, effort=effort), **env)
+                with patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as launches:
+                    code, out = self.call('start', dict(START, effort=effort), **env)
+                self.assertEqual(launches.call_count, 0, 'a refused lookup started a subprocess')
                 self.assertEqual(code, 1, out)
                 self.assertNotIn('Synthetic', json.dumps(out))
                 self.assertNotEqual(out['next'], CANT)
@@ -562,7 +565,7 @@ class Driver(unittest.TestCase):
         stop.stdin.write(json.dumps(out).encode())
         stop.stdin.close()
         try:  # without a lock the stop finishes now; with one it waits for the wake
-            stop.wait(3)
+            stop.wait(0.3)
         except subprocess.TimeoutExpired:
             pass
         open(hold, 'w').close()
@@ -577,6 +580,11 @@ class Driver(unittest.TestCase):
         state = self.env['OPENWIZ_CLOUDROOM_STATE']
         code, out = self.call('start', START)
         self.assertEqual(code, 0, out)
+        other_code, other = self.call('start', START)
+        self.assertEqual(other_code, 0, other)
+        other_path = os.path.join(state, other['run'] + '.json')
+        with open(other_path, 'rb') as record:
+            before = record.read()
         os.chmod(state, 0o500)
         try:
             code, err = self.call('stop', out, FAKE_ROOM_REFUSE='archive')
@@ -588,6 +596,8 @@ class Driver(unittest.TestCase):
         self.assertNotIn('tell', [c[1] for c in self.calls()])
         self.assertEqual(self.call('stop', out), (0, dict(out, stopped=True)))
         self.assertEqual(self.calls()[-1], ['thread', 'archive', 'thr_syn_0001'])
+        with open(other_path, 'rb') as record:
+            self.assertEqual(record.read(), before)
 
     def test_a_stop_that_could_write_nothing_still_keeps_the_run_unwakeable(self):
         # catches: a stop whose state folder AND lock file both refuse writes, with the archive refused, leaving
