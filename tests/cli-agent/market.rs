@@ -822,6 +822,10 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
         .push(index["listings"][1].clone());
     run(&dup.to_string(), id, true, 1);
     run(&full.replace(&pin, &"4".repeat(40)), id, true, 1);
+    run(&full.replace("openwizdev/WizSkills@", "synthetic/WizSkills@"),id,true,1);
+    let mut wrong=index.clone();
+    wrong["listings"][1]["category"]=json!("tool");
+    run(&wrong.to_string(),id,true,1);
     let extra = build.join("runtime/skills/demo/extra");
     fs::write(&extra, "extra").unwrap();
     run(&full, id, true, 1);
@@ -839,6 +843,13 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
     run(&full, id, true, 1);
     assert_eq!(fs::read_to_string(dest.join("mine")).unwrap(), "keep");
     fs::rename(&dest, dest.with_file_name("other")).unwrap();
+    fs::write(&log,format!("{old}{{")).unwrap();
+    run(&full,id,true,1);
+    assert!(!dest.exists());
+    fs::write(&log,&old).unwrap();
+    std::os::unix::fs::symlink(dest.with_file_name("other"),&dest).unwrap();
+    run(&full,id,true,1);
+    fs::remove_file(&dest).unwrap();
     run(&full, id, true, 0);
     assert_eq!(
         fs::read_to_string(dest.join("SKILL.md")).unwrap(),
@@ -859,6 +870,13 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
     assert_eq!(row["version"], "0.5.1");
     let driver = "syn-review-driver";
     assert!(run(&full, driver, false, 0).contains("drivers/relay/approval.json"));
+    assert!(!root.join("calls").exists());
+    let mut collision=index.clone();
+    collision["listings"][0]["package"]=index["listings"][2]["package"].clone();
+    run(&collision.to_string(),driver,true,1);
+    fs::write(build.join(script),"raise SystemExit(0)").unwrap();
+    run(&full,driver,true,1);
+    fs::write(build.join(script),fake).unwrap();
     assert!(!root.join("calls").exists());
     for answer in ["no", "signal", "error", "yes"] {
         fs::write(root.join("answer"), answer).unwrap();
