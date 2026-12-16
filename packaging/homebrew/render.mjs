@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const REQUIRED_TARGETS = [
+  'aarch64-apple-darwin',
+  'x86_64-apple-darwin',
+  'aarch64-unknown-linux-gnu',
+  'x86_64-unknown-linux-gnu',
+];
+
+const VERSION_RE = /^0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SHA_RE = /^[0-9a-f]{64}$/;
+const LINE_RE = /^([0-9a-f]{64})  ([^\s/\\]+)$/;
+
+export function validateVersion(raw) {
+  const version = typeof raw === 'string' && raw.startsWith('v') ? raw.slice(1) : raw;
+  if (typeof version !== 'string' || !VERSION_RE.test(version)) {
+    throw new Error(`invalid release version: ${JSON.stringify(raw)}`);
+  }
+  return version;
+}
+
+export function validateRepo(repo) {
+  if (typeof repo !== 'string' || !REPO_RE.test(repo)) {
+    throw new Error(`invalid repository: ${JSON.stringify(repo)}`);
+  }
+  return repo;
+}
+
+export function parseSha256Sums(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    throw new Error('SHA256SUMS is empty');
+  }
+  const map = new Map();
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) {
+      if (i === lines.length - 1) continue;
+      throw new Error(`SHA256SUMS line ${i + 1}: unexpected blank line`);
+    }
+    const m = LINE_RE.exec(line);
+    if (!m) throw new Error(`SHA256SUMS line ${i + 1}: malformed entry`);
+    const [, digest, name] = m;
+    if (map.has(name)) throw new Error(`SHA256SUMS line ${i + 1}: duplicate entry for ${name}`);
+    map.set(name, digest);
+  }
+  return map;
+}
+
+export function verifyAssetsJson(sums, assets, expectedNames) {
+  if (!Array.isArray(assets)) throw new Error('assets JSON must be an array');
+  const seen = new Map();
+  for (const item of assets) {
+    if (!item || typeof item.name !== 'string') throw new Error('assets JSON has malformed entry');
+    if (seen.has(item.name)) throw new Error(`assets JSON has duplicate entry for ${item.name}`);
+    seen.set(item.name, item);
+  }
+  for (const name of expectedNames) {
+    const expected = sums.get(name);
+    const asset = seen.get(name);
+    if (!asset) throw new Error(`assets JSON missing ${name}`);
+    if (typeof asset.digest !== 'string' || !asset.digest.startsWith('sha256:')) {
+      throw new Error(`assets JSON missing sha256 digest for ${name}`);
+    }
+    const actual = asset.digest.slice('sha256:'.length);
+    if (!SHA_RE.test(actual) || actual !== expected) {
+      throw new Error(`checksum mismatch for ${name}: SHA256SUMS=${expected} asset=${actual}`);
+    }
+  }
+}
+
+export function verifyLocalFiles(sums, dir, expectedNames) {
+  for (const name of expectedNames) {
+    const file = path.join(dir, name);
+    const buf = fs.readFileSync(file);
+    const actual = createHash('sha256').update(buf).digest('hex');
+    const expected = sums.get(name);
+    if (actual !== expected) {
+      throw new Error(`local file checksum mismatch for ${name}: expected ${expected}, got ${actual}`);
+    }
+  }
+}
+
+export function extractTargetDigests({ version, sha256sumsText, assets = null, checkDir = null }) {
+  const cleanVersion = validateVersion(version);
+  const sums = parseSha256Sums(sha256sumsText);
+  const targets = {};
+  const expectedNames = [];
+  for (const target of REQUIRED_TARGETS) {
+    const archiveName = `openwiz-${cleanVersion}-${target}.tar.gz`;
+    const manifestName = `openwiz-${cleanVersion}-${target}.manifest.json`;
+    const archiveSha = sums.get(archiveName);
+    const manifestSha = sums.get(manifestName);
+    if (!archiveSha) throw new Error(`SHA256SUMS missing ${archiveName}`);
+    if (!manifestSha) throw new Error(`SHA256SUMS missing ${manifestName}`);
+    expectedNames.push(archiveName, manifestName);
+    targets[target] = {
+      archive: { name: archiveName, sha256: archiveSha },
+      manifest: { name: manifestName, sha256: manifestSha },
+    };
+  }
+  if (assets !== null) verifyAssetsJson(sums, assets, expectedNames);
+  if (checkDir !== null) verifyLocalFiles(sums, checkDir, expectedNames);
+  return { version: cleanVersion, targets };
+}
+
+export function renderFormula({
+  version,
+  sha256sumsText,
+  repo = 'openwizdev/OpenWiz',
+  assets = null,
+  checkDir = null,
+}) {
+  const cleanRepo = validateRepo(repo);
+  const { version: v, targets } = extractTargetDigests({ version, sha256sumsText, assets, checkDir });
+  const base = `https://github.com/${cleanRepo}/releases/download/v${v}`;
+  const macArm = targets['aarch64-apple-darwin'].archive;
+  const macIntel = targets['x86_64-apple-darwin'].archive;
+  const linuxArm = targets['aarch64-unknown-linux-gnu'].archive;
+  const linuxIntel = targets['x86_64-unknown-linux-gnu'].archive;
+
+  return `# typed: false
+# frozen_string_literal: true
+
+# Generated by packaging/homebrew/render.mjs from the v${v} release's SHA256SUMS.
+class Openwiz < Formula
+  desc "Open source agent factory: plan, build, review and run work with coding agents"
+  homepage "https://openwiz.dev"
+  license "Apache-2.0"
+
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
+
+  on_macos do
+    on_arm do
+      url "${base}/${macArm.name}"
+      sha256 "${macArm.sha256}"
+    end
+    on_intel do
+      url "${base}/${macIntel.name}"
+      sha256 "${macIntel.sha256}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "${base}/${linuxArm.name}"
+      sha256 "${linuxArm.sha256}"
+    end
+    on_intel do
+      url "${base}/${linuxIntel.name}"
+      sha256 "${linuxIntel.sha256}"
+    end
+  end
+
+  def install
+    # The program finds its runtime/ beside its own resolved path, so both stay together.
+    libexec.install "openwiz", "runtime"
+    bin.install_symlink libexec/"openwiz"
+  end
+
+  def caveats
+    <<~EOS
+      This installs the openwiz command only. To put OpenWiz's skills into your
+      coding agents, tell your agent "Install OpenWiz", or install the skill set
+      pinned by the release's wizskills.lock with \`install skills\` from the
+      installed release (step 4 of the install guide):
+        https://github.com/openwizdev/OpenWiz/blob/main/docs/install.md#what-happens-in-order
+      Browse verified drivers, harnesses and skills at:
+        https://openwiz.dev/market?ref=brew
+      OpenWiz's setup scripts use /usr/bin/python3 (Python 3.9 or later).
+    EOS
+  end
+
+  test do
+    # 0.1.x has no --version flag; the packaged build stamp carries the release identity.
+    assert_match "openwiz.package.v1\\n#{version}\\n", (libexec/"runtime/openwiz-build.txt").read
+    assert_match "Usage:", shell_output("#{bin}/openwiz --help")
+    assert_match "\\"commands\\"", shell_output("#{bin}/openwiz help --agent")
+  end
+end
+`;
+}
+
+export function writeFileAtomic(dest, content) {
+  const dir = path.dirname(path.resolve(dest));
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(dest)}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+export function parseArgs(argv, allowed) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) throw new Error(`unexpected positional argument: ${arg}`);
+    const key = arg.slice(2);
+    if (!(key in allowed)) throw new Error(`unknown flag: ${arg}`);
+    if (key in opts) throw new Error(`duplicate flag: ${arg}`);
+    if (allowed[key] === 'bool') {
+      opts[key] = true;
+    } else {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Error(`missing value for ${arg}`);
+      opts[key] = argv[++i];
+    }
+  }
+  return opts;
+}
+
+function cli(argv) {
+  const opts = parseArgs(argv, {
+    version: 'value',
+    sha256sums: 'value',
+    'assets-json': 'value',
+    'check-dir': 'value',
+    repo: 'value',
+    out: 'value',
+  });
+  if (!opts.version || !opts.sha256sums) {
+    throw new Error('required flags: --version <0.x.y> --sha256sums <file>');
+  }
+  const sha256sumsText = fs.readFileSync(opts.sha256sums, 'utf8');
+  const assets = opts['assets-json'] ? JSON.parse(fs.readFileSync(opts['assets-json'], 'utf8')) : null;
+  const rendered = renderFormula({
+    version: opts.version,
+    sha256sumsText,
+    repo: opts.repo ?? 'openwizdev/OpenWiz',
+    assets,
+    checkDir: opts['check-dir'] ?? null,
+  });
+  if (opts.out) {
+    writeFileAtomic(opts.out, rendered);
+  } else {
+    process.stdout.write(rendered);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try {
+    cli(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`homebrew-render: refused: ${err.message}\n`);
+    process.exit(1);
+  }
+}

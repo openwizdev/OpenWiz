@@ -48,6 +48,7 @@ import ladder
 from install import manifest_at
 from publish import git as remote_git, refs
 from repository import remote_url, repository
+from version import problems as cargo_problems
 
 PUBLIC = 'openwizdev/OpenWiz'
 ANCHOR = '5d069b025c6eacb4123ca8241ba21345f1eae9dd'
@@ -385,7 +386,22 @@ def check_source(repo, body, scratch):
         block('unrelated_history')
     if remote_git(work, 'rev-parse', source['commit'] + '^{tree}').decode().strip() != source['tree']:
         block('tree_mismatch')
+    check_cargo_version(work, body)
     return work
+
+
+def check_cargo_version(work, body):
+    commit, version = body['source']['commit'], body.get('release_version')
+    try:
+        if not remote_git(work, 'ls-tree', '--name-only', commit, '--', 'Cargo.toml').strip():
+            return
+        toml = remote_git(work, 'show', f'{commit}:Cargo.toml')
+        listed = remote_git(work, 'ls-tree', '--name-only', commit, '--', 'Cargo.lock').strip()
+        lock = remote_git(work, 'show', f'{commit}:Cargo.lock') if listed else None
+    except Refused:
+        block('cargo_version_mismatch')
+    if cargo_problems(toml, lock, version):
+        block('cargo_version_mismatch')
 
 
 def release_heads(work):
@@ -579,7 +595,8 @@ def stage(manifest, archive, checksum, target, keep=None):
     import install as installer
     scratch = Path(tempfile.mkdtemp(prefix='release-stage-', dir=keep))
     try:
-        result = installer.install(manifest, archive, checksum, scratch / 'root', target, stage_only=True)
+        result = installer.install(manifest, archive, checksum, scratch / 'root', target,
+                                   stage_only=True, sync_files=False)
     except Exception:
         shutil.rmtree(scratch, ignore_errors=True)
         block('artifact_archive')
@@ -1356,7 +1373,7 @@ def pin_reasons(body, work, own=None, client=None):
         return ['pins_kit_schema_missing']
     if schema_kind != 'ok':
         return ['pins_kit_schema_missing']
-    http = client if client is not None else fetcher.Client()
+    http = client if client is not None else fetcher.Client(None)
     for package, publisher, evidence in parsed:
         driver = package['driver']
         try:
