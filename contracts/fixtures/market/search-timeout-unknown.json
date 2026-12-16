@@ -1,0 +1,8 @@
+{
+  "schema": "openwiz.market.v1",
+  "need": "review",
+  "source": "https://openwiz.dev/market/registry.json",
+  "state": "unknown",
+  "reason": "market index read timed out after 60 seconds",
+  "hits": null
+}

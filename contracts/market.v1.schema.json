@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:openwiz:schema:market:v1",
+  "title": "openwiz.market.v1",
+  "description": "Search report for openwiz market search <need> [--json].",
+  "$ref": "#/$defs/search_report",
+  "$defs": {
+    "search_report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "need", "source", "state", "reason", "hits"],
+      "properties": {
+        "schema": { "const": "openwiz.market.v1" },
+        "need": { "type": "string", "minLength": 1 },
+        "source": { "const": "https://openwiz.dev/market/registry.json" },
+        "state": { "type": "string", "enum": ["complete", "unknown"] },
+        "reason": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
+        "hits": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "array", "items": { "$ref": "#/$defs/hit" } }
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": { "const": "complete" },
+            "reason": { "type": "null" },
+            "hits": { "type": "array", "items": { "$ref": "#/$defs/hit" } }
+          }
+        },
+        {
+          "properties": {
+            "state": { "const": "unknown" },
+            "reason": { "type": "string", "minLength": 1 },
+            "hits": { "type": "null" }
+          }
+        }
+      ]
+    },
+    "hit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "summary",
+        "tags",
+        "url",
+        "plugs_into",
+        "publisher",
+        "stage",
+        "status",
+        "installable",
+        "local_fit"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9][a-z0-9-]*$" },
+        "name": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "tags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "url": { "type": "string", "minLength": 1 },
+        "plugs_into": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "publisher": { "type": "string", "minLength": 1 },
+        "stage": { "type": "string", "enum": ["available", "being-built"] },
+        "status": { "type": "string", "enum": ["verified", "listed"] },
+        "installable": { "type": "boolean" },
+        "local_fit": { "$ref": "#/$defs/local_fit" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "status": { "const": "verified" },
+            "installable": { "type": "boolean" }
+          }
+        },
+        {
+          "properties": {
+            "status": { "const": "listed" },
+            "installable": { "const": false }
+          }
+        }
+      ]
+    },
+    "local_fit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "on_path", "github_backed", "github_signed_in"],
+      "properties": {
+        "command": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9._-][A-Za-z0-9._-]*$" }
+          ]
+        },
+        "on_path": { "type": "string", "enum": ["yes", "no", "not_applicable"] },
+        "github_backed": { "type": "boolean" },
+        "github_signed_in": { "type": "string", "enum": ["yes", "no", "unknown", "not_applicable"] }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "github_backed": { "const": true },
+            "github_signed_in": { "type": "string", "enum": ["yes", "no", "unknown"] }
+          }
+        },
+        {
+          "properties": {
+            "github_backed": { "const": false },
+            "github_signed_in": { "const": "not_applicable" }
+          }
+        }
+      ]
+    }
+  }
+}

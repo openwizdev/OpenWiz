@@ -35,6 +35,7 @@ mod loop_new;
 mod loop_plan;
 mod loop_t3;
 mod loop_validate;
+mod market;
 mod models;
 #[path = "../../contracts/fixtures/models/models_contract.rs"]
 mod models_contract;
@@ -194,6 +195,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         ("context.undo", "--json"),
         ("usage", "--json --record"),
         ("receipt", "--json"),
+        ("market.search", "--json --help"),
         ("version", ""),
     ];
     let commands = catalogue["commands"].as_array().unwrap();
@@ -295,6 +297,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 "context" => drop(openwiz_cli::context::parse(&args[1..]).unwrap()),
                 "usage" => drop(openwiz_cli::usage_args::parse(&args[1..]).unwrap()),
                 "receipt" => drop(openwiz_cli::receipt::parse(&os).unwrap()),
+                "market" => drop(openwiz_cli::market::parse(&os).unwrap()),
                 "--version" | "-V" => openwiz_cli::version::parse(
                     &args.iter().map(OsString::from).collect::<Vec<_>>(),
                 )
@@ -513,6 +516,7 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 }
                 continue;
             }
+            "market.search" => "market search review",
             other => panic!("unmapped form {other}"),
         };
         for flag in command["flags"].as_array().unwrap() {
@@ -537,6 +541,7 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 }
                 "fleet" => openwiz_cli::fleet::parse(&os).is_ok(),
                 "receipt" => openwiz_cli::receipt::parse(&os).is_ok(),
+                "market" => openwiz_cli::market::parse(&os).is_ok(),
                 _ => unreachable!(),
             };
             assert!(accepted, "advertised flag rejected: {args:?}");
@@ -694,6 +699,7 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "context.undo",
             "usage",
             "receipt",
+            "market.search",
             "version"
         ]
     );
