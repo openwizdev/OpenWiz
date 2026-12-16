@@ -883,6 +883,71 @@ def longest_login_env_fits(planted):
             'c' * 122, 'K' * 64, 'p' * 60)) and longer and in_env
 
 
+def test_row_failures_surface_output(planted):
+    cases = [
+        ("print('pass one')\nprint('fail goose row: wake recorded only 1 turn')\nsys.exit(1)\n",
+         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
+         and 'fail goose row: wake recorded only 1 turn' in line and '\n' not in line),
+        ("sys.stderr.write('RuntimeError: synthetic boom\\n')\nsys.exit(2)\n",
+         lambda line: line.startswith('fail example: test_row.py: it failed (exit 2): ')
+         and 'RuntimeError: synthetic boom' in line and '\n' not in line),
+        ("print('plain assertion mismatch')\nsys.exit(1)\n",
+         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
+         and 'plain assertion mismatch' in line),
+        ("sys.exit(1)\n",
+         lambda line: line == 'fail example: test_row.py: it failed (exit 1)'),
+        ("print('fail ' + 'x' * 600)\nsys.exit(1)\n",
+         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
+         and len(line) <= 500 and line.endswith('...') and '\n' not in line),
+    ]
+    for body, want in cases:
+        with tempfile.TemporaryDirectory(prefix='row-fail-') as rows:
+            folder = os.path.join(rows, 'example')
+            shutil.copytree(os.path.join(planted, 'example'), folder)
+            with open(os.path.join(folder, 'test_row.py'), 'w') as f:
+                f.write('import sys\n' + body)
+            got = check(rows, 'example')
+            if not want(got):
+                return False
+    return True
+
+
+def slow_woken_row_tests_wait_before_stop(planted):
+    specs = (
+        ('goose', "if '--resume' in sys.argv:\n    time.sleep(0.25)\n"),
+        ('oz', "if '--conversation' in sys.argv:\n    time.sleep(0.25)\n"),
+        ('sculpt', "if len(sys.argv) > 2 and sys.argv[2] == 'send':\n    time.sleep(0.25)\n"),
+    )
+    for name, delay in specs:
+        src = os.path.join(ROWS, name)
+        with tempfile.TemporaryDirectory(prefix='slow-row-') as root:
+            with open(os.path.join(root, 'test_harnesses.py'), 'w') as f:
+                f.write("import importlib.machinery, importlib.util, sys\n"
+                        "_s = importlib.util.spec_from_loader('test_harnesses', "
+                        "importlib.machinery.SourceFileLoader('test_harnesses', %r))\n"
+                        "_m = importlib.util.module_from_spec(_s)\n"
+                        "sys.modules[__name__] = _m\n"
+                        "_s.loader.exec_module(_m)\n" % os.path.join(HERE, 'test_harnesses.py'))
+            os.symlink(FIXTURES, os.path.join(root, 'fixtures'))
+            harnesses = os.path.join(root, 'harnesses')
+            os.mkdir(harnesses)
+            dst = os.path.join(harnesses, name)
+            shutil.copytree(src, dst)
+            fake = os.path.join(dst, 'fake')
+            with open(fake) as f:
+                source = f.read()
+            delayed = source.replace('import fake_cli', 'import time, fake_cli\n' + delay, 1)
+            if delayed == source:
+                return False
+            with open(fake, 'w') as f:
+                f.write(delayed)
+            p = subprocess.run([sys.executable, '-I', os.path.join(dst, 'test_row.py')], cwd=dst,
+                               capture_output=True, text=True, timeout=60)
+            if p.returncode != 0:
+                return False
+    return True
+
+
 def check_driver(rows, pool):
     checks = [("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
               "a harness that is not a string, and a 60-character harness with a missing field",
@@ -914,7 +979,11 @@ def check_driver(rows, pool):
              ("a precheck or stop is still ended when the driver's watch on it fails, as when ps fails on macOS",
               row_command_ended_when_its_watch_fails),
              ("the longest valid login_env row's not-signed-in next fits D3's 300 characters, one character more "
-              "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits)]
+              "refuses the row, and so does a row whose env sets its login_env", longest_login_env_fits),
+             ("a failing test_row.py surfaces its failing lines or stderr in the runner output and bounds long output",
+              test_row_failures_surface_output),
+             ("goose, oz and sculpt row tests wait for the woken turn to record before stopping it",
+              slow_woken_row_tests_wait_before_stop)]
     if os.path.isdir('/proc/self'):
         checks.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
                       supervisor_keeps_the_drivers_environment))
