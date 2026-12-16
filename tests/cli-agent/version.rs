@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -301,68 +300,196 @@ fn version_usage_errors_emit_cli_error_json_only_on_genuine_json_option() {
     assert!(!sandbox.0.join("home").exists());
 }
 
+fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < bytes.len() && depth > 0 {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(if depth == 0 { j } else { bytes.len() });
+    }
+    if bytes[i] == b'"' {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(bytes.len());
+    }
+    if bytes[i] == b'\'' {
+        if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'\'' {
+                j += 1;
+            }
+            return Some((j + 1).min(bytes.len()));
+        }
+        if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
+fn extract_version_module(lib_rs: &str) -> Result<&str, &'static str> {
+    const HEADER: &str = "pub mod version {";
+    let bytes = lib_rs.as_bytes();
+    let mut i = 0;
+    let mut start = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && lib_rs[i..].starts_with(HEADER) {
+            start = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let start = start.ok_or("missing `pub mod version {`")?;
+    let mut depth = 0usize;
+    let mut j = start + HEADER.len() - 1;
+    while j < bytes.len() {
+        if let Some(next) = skip_rust_non_code(bytes, j) {
+            j = next;
+            continue;
+        }
+        match bytes[j] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&lib_rs[start..=j]);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Err("unclosed `pub mod version` block")
+}
+
+fn assert_version_module_extractor(lib_rs: &str) -> &str {
+    assert!(extract_version_module("").is_err());
+    assert!(extract_version_module("pub fn other() {}").is_err());
+    assert!(extract_version_module("pub mod version { fn unclosed() {").is_err());
+    let sample = "// pub mod version { }\n/* pub mod version { } */\npub mod version { fn f() { let _ = \"}\"; let _ = '}'; /* } */ } }\nfn after() {}\n";
+    assert_eq!(
+        extract_version_module(sample),
+        Ok("pub mod version { fn f() { let _ = \"}\"; let _ = '}'; /* } */ } }")
+    );
+    let block = extract_version_module(lib_rs).expect("crates/cli/src/lib.rs version module");
+    assert!(block.starts_with("pub mod version {") && block.ends_with('}'));
+    assert!(block.contains("option_env!(\"OPENWIZ_RELEASE_BUILD\")"));
+    assert!(block.contains("cfg!(debug_assertions)"));
+    block
+}
+
 #[test]
 fn stable_release_profile_builds_distinguish_source_from_explicit_packaged_release() {
+    assert_eq!(openwiz_cli::EXIT_OK, 0);
+    assert_eq!(openwiz_cli::EXIT_READ_FAILED, 1);
+    assert_eq!(openwiz_cli::EXIT_USAGE, 2);
+
+    let root = Path::new(ROOT);
+    let cli_manifest = fs::read_to_string(root.join("crates/cli/Cargo.toml")).unwrap();
+    assert!(cli_manifest.contains("name = \"openwiz-cli\""));
+    assert!(cli_manifest.contains("edition.workspace = true"));
+    let cli_main = fs::read_to_string(root.join("crates/cli/src/main.rs")).unwrap();
+    assert!(cli_main.contains("openwiz_cli::version::run"));
+    assert!(!cli_main.contains("OPENWIZ_RELEASE_BUILD"));
+    assert!(!cli_main.contains("debug_assertions"));
+
+    let lib_rs = fs::read_to_string(root.join("crates/cli/src/lib.rs")).unwrap();
+    let version_mod = assert_version_module_extractor(&lib_rs);
+
     let sandbox = Sandbox::new();
-    let (ws, target, empty_cwd) = (
-        sandbox.0.join("ws"),
+    let (cli_dir, target, empty_cwd) = (
+        sandbox.0.join("ws/crates/cli"),
         sandbox.0.join("target"),
         sandbox.0.join("empty-cwd"),
     );
-    dirs::private_dir(&ws).unwrap();
+    dirs::private_dir_all(cli_dir.join("src")).unwrap();
     dirs::private_dir(&empty_cwd).unwrap();
-    let root = Path::new(ROOT);
-    for dir in ["crates", "tests", "contracts", "tools"] {
-        symlink(root.join(dir), ws.join(dir)).unwrap();
-    }
-    let current = env!("CARGO_PKG_VERSION");
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    let old_header = format!("[workspace.package]\nversion = \"{current}\"");
-    assert_eq!(manifest.matches(&old_header).count(), 1);
+    fs::copy(root.join("crates/cli/build.rs"), cli_dir.join("build.rs")).unwrap();
     fs::write(
-        ws.join("Cargo.toml"),
-        manifest.replace(&old_header, "[workspace.package]\nversion = \"0.1.4\""),
+        cli_dir.join("Cargo.toml"),
+        "[package]\nname = \"openwiz-cli\"\nversion = \"0.1.4\"\nedition = \"2024\"\n\n[workspace]\n",
     )
     .unwrap();
-    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let old_lock = format!("\nversion = \"{current}\"\n");
-    let mut blocks: Vec<String> = lock.split("[[package]]").map(str::to_owned).collect();
-    for block in blocks.iter_mut().skip(1) {
-        if !block.contains("\nsource = ") {
-            *block = block.replacen(&old_lock, "\nversion = \"0.1.4\"\n", 1);
-        }
-    }
-    fs::write(ws.join("Cargo.lock"), blocks.join("[[package]]")).unwrap();
+    fs::write(
+        cli_dir.join("src/main.rs"),
+        format!(
+            "use std::ffi::OsString;\nuse std::io;\nuse std::process::ExitCode;\n\n\
+             pub const EXIT_OK: i32 = 0;\npub const EXIT_READ_FAILED: i32 = 1;\npub const EXIT_USAGE: i32 = 2;\n\n\
+             {version_mod}\n\n\
+             fn main() -> ExitCode {{\n\
+                 let args: Vec<OsString> = std::env::args_os().skip(1).collect();\n\
+                 let code = version::run(&args, &mut io::stdout().lock(), &mut io::stderr().lock());\n\
+                 ExitCode::from(u8::try_from(code).unwrap_or(1))\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
 
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let bin = target
         .join("release")
-        .join(format!("openwiz{}", std::env::consts::EXE_SUFFIX));
+        .join(format!("openwiz-cli{}", std::env::consts::EXE_SUFFIX));
+
+    let bad_build = Command::new(env!("CARGO"))
+        .args(["build", "--offline", "--release", "--bin", "openwiz-cli"])
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(&cli_dir)
+        .env("OPENWIZ_SERVICE_BUILD", "not-a-sha")
+        .env_remove("OPENWIZ_RELEASE_BUILD")
+        .output()
+        .unwrap();
+    assert!(!bad_build.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_build.stderr).contains("OPENWIZ_SERVICE_BUILD"),
+        "{}",
+        String::from_utf8_lossy(&bad_build.stderr)
+    );
+    assert!(!bin.exists());
+    assert_eq!(fs::read_dir(&empty_cwd).unwrap().count(), 0);
+
     for (signal, expected_kind) in [
         (None, "source build"),
         (Some("1"), "release build"),
         (Some("0"), "source build"),
     ] {
         let mut cmd = Command::new(env!("CARGO"));
-        cmd.args([
-            "build",
-            "--locked",
-            "--release",
-            "-p",
-            "openwiz-cli",
-            "--bin",
-            "openwiz",
-        ])
-        .arg("--target-dir")
-        .arg(&target)
-        .current_dir(&ws)
-        // External: Cargo keeps debug assertions off in release at opt-level 0,
-        // avoiding three opt-level 3 builds of openwiz-cli during parallel tests.
-        // https://doc.rust-lang.org/cargo/reference/profiles.html#release
-        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
-        .env("CARGO_INCREMENTAL", "1")
-        .env("OPENWIZ_SERVICE_BUILD", sha)
-        .env_remove("OPENWIZ_RELEASE_BUILD");
+        cmd.args(["build", "--offline", "--release", "--bin", "openwiz-cli"])
+            .arg("--target-dir")
+            .arg(&target)
+            .current_dir(&cli_dir)
+            .env("OPENWIZ_SERVICE_BUILD", sha)
+            .env_remove("OPENWIZ_RELEASE_BUILD");
         if let Some(value) = signal {
             cmd.env("OPENWIZ_RELEASE_BUILD", value);
         }
@@ -383,4 +510,5 @@ fn stable_release_profile_builds_distinguish_source_from_explicit_packaged_relea
             );
         }
     }
+    assert_eq!(fs::read_dir(&empty_cwd).unwrap().count(), 0);
 }
