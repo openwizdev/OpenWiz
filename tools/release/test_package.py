@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Bundle assembly from reviewed, hash-bound synthetic build products."""
+import concurrent.futures
 import hashlib
+import io
+import itertools
 import json
+import multiprocessing
 import os
-import shutil
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -959,7 +965,6 @@ class ParallelRunner(unittest.TestCase):
                 with self.subTest('planted'): self.fail('planted subtest failure')
             def test_boom(self): raise RuntimeError('planted boom')
 
-        import io
         empty_buf = io.StringIO()
         self.assertEqual(runner(unittest.TestSuite(), workers=2, stream=empty_buf), 0)
         self.assertIn('Ran 0 tests in', empty_buf.getvalue())
@@ -978,7 +983,9 @@ class ParallelRunner(unittest.TestCase):
             probe = (
                 'import importlib.util, io, os, pathlib, sys, tempfile, unittest\n'
                 'spec = importlib.util.spec_from_file_location("mod", sys.argv[1])\n'
-                'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+                'mod = importlib.util.module_from_spec(spec)\n'
+                'sys.modules["mod"] = mod\n'
+                'spec.loader.exec_module(mod)\n'
                 'parent = os.getpid()\n'
                 'with tempfile.TemporaryDirectory() as td:\n'
                 '    out = pathlib.Path(td)\n'
@@ -994,12 +1001,136 @@ class ParallelRunner(unittest.TestCase):
                 '    def test_b(self): self.assertTrue(True)\n'
                 'buf2 = io.StringIO()\n'
                 'rc2 = mod.run_parallel(unittest.defaultTestLoader.loadTestsFromTestCase(Crash), workers=2, stream=buf2)\n'
-                'assert rc2 == 1 and "FAILED (" in buf2.getvalue(), (rc2, buf2.getvalue())\n'
+                'assert rc2 == 1 and "BrokenProcessPool" in buf2.getvalue() and "FAILED (" in buf2.getvalue(), (rc2, buf2.getvalue())\n'
             )
             p = subprocess.run([sys.executable, '-I', '-c', probe, os.path.abspath(__file__)],
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
+_PARALLEL_RUNS, _PARALLEL_SEQ = {}, itertools.count(1)
+_SLOW_FIRST = (
+    'test_installed_boat_driver_finds_the_wizskills_pin',
+    'test_installed_build_carries_the_wizskills_root_files_its_skills_read',
+    'test_a_malformed_release_json_stops_the_build_and_is_named',
+    'test_native_product_collector_checks_the_executable_architecture',
+    'test_runtime_carries_exactly_the_selected_drivers_and_kit_where_the_caller_finds_them',
+)
+_SLOW_RANK = {name: index for index, name in enumerate(_SLOW_FIRST)}
+
+
+def _iter_tests(suite):
+    for item in suite:
+        yield from (_iter_tests(item) if isinstance(item, unittest.TestSuite) else (item,))
+
+
+def _ordered_ids(suite):
+    tests = list(_iter_tests(suite))
+    tests.sort(key=lambda test: (_SLOW_RANK.get(test._testMethodName, len(_SLOW_FIRST)), test.id()))
+    return [test.id() for test in tests]
+
+
+def _should_run_parallel(argv, env):
+    return len(argv) == 1 and env.get('OPENWIZ_SERIAL_TESTS') != '1'
+
+
+def _worker_count(task_count, workers=None, *, env=None, cgroup_path=Path('/sys/fs/cgroup/cpu.max'), cpu_count=None):
+    if task_count <= 0:
+        return 1
+    detected = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    try:
+        parts = Path(cgroup_path).read_text(encoding='utf-8').split()
+        if len(parts) >= 2 and parts[0] != 'max':
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                detected = min(detected, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    raw = workers if workers is not None else (os.environ if env is None else env).get('OPENWIZ_TEST_WORKERS')
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return max(1, min(parsed, 8, task_count))
+    return max(1, min(detected, 8, task_count))
+
+
+def _run_one_test(run_id, test_id):
+    cls, method = _PARALLEL_RUNS[run_id][test_id]
+    res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.TestSuite([cls(method)]))
+    return (test_id, res.testsRun, res.wasSuccessful(), [(str(t), r) for t, r in res.skipped],
+            [(str(t), tb) for t, tb in res.failures], [(str(t), tb) for t, tb in res.errors],
+            [str(t) for t in res.unexpectedSuccesses])
+
+
+def run_parallel(target, *, verbosity=2, workers=None, stream=None):
+    out = stream if stream is not None else sys.stderr
+    suite = target if isinstance(target, unittest.TestSuite) else unittest.defaultTestLoader.loadTestsFromModule(target)
+    tests = list(_iter_tests(suite))
+    cases = {test.id(): (type(test), test._testMethodName) for test in tests}
+    ids = _ordered_ids(suite)
+    if not ids:
+        out.write('Ran 0 tests in 0.000s\n\nOK\n')
+        return 0
+    count = _worker_count(len(ids), workers)
+    if (count <= 1 or sys.platform != 'linux' or 'fork' not in multiprocessing.get_all_start_methods()
+            or threading.active_count() != 1 or multiprocessing.current_process().daemon):
+        res = unittest.TextTestRunner(stream=out, verbosity=verbosity).run(suite)
+        return 0 if res.wasSuccessful() and res.testsRun == len(ids) else 1
+    started, total_run, completed, all_ok = time.monotonic(), 0, set(), True
+    all_failures, all_errors, all_skipped, all_unexpected = [], [], [], []
+    run_id = next(_PARALLEL_SEQ)
+    _PARALLEL_RUNS[run_id] = cases
+    try:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=count, mp_context=multiprocessing.get_context('fork')) as pool:
+            futures = {}
+            for tid in ids:
+                try:
+                    futures[pool.submit(_run_one_test, run_id, tid)] = tid
+                except Exception as exc:
+                    all_ok = False
+                    all_errors.append((tid, f'{type(exc).__name__}: {exc}\n'))
+            for fut in concurrent.futures.as_completed(futures):
+                tid = futures[fut]
+                try:
+                    got_id, ran, ok, skipped, failures, errors, unexpected = fut.result()
+                except Exception as exc:
+                    all_ok = False
+                    all_errors.append((tid, f'{type(exc).__name__}: {exc}\n'))
+                    continue
+                completed.add(got_id)
+                total_run += ran
+                all_ok = all_ok and ok
+                all_failures.extend(failures)
+                all_errors.extend(errors)
+                all_skipped.extend(skipped)
+                all_unexpected.extend(unexpected)
+                out.write('.' if ok and not skipped else ('s' if ok else ('E' if errors else 'F')))
+                out.flush()
+    finally:
+        _PARALLEL_RUNS.pop(run_id, None)
+    out.write('\n')
+    for label, bucket in (('ERROR', all_errors), ('FAIL', all_failures)):
+        for name, tb in bucket:
+            out.write('=' * 70 + f'\n{label}: {name}\n' + '-' * 70 + f'\n{tb}\n')
+    for name in all_unexpected:
+        out.write(f'UNEXPECTED SUCCESS: {name}\n')
+    out.write('-' * 70 + f'\nRan {total_run} tests in {time.monotonic() - started:.3f}s\n\n')
+    if (all_ok and len(completed) == len(ids) and total_run == len(ids)
+            and not all_failures and not all_errors and not all_unexpected):
+        out.write(f'OK (skipped={len(all_skipped)})\n' if all_skipped else 'OK\n')
+        return 0
+    parts = ([f'failures={len(all_failures)}'] if all_failures else []) + \
+            ([f'errors={len(all_errors)}'] if all_errors else []) + \
+            ([f'unexpected successes={len(all_unexpected)}'] if all_unexpected else []) + \
+            ([f'completed={len(completed)}/{len(ids)}'] if len(completed) != len(ids) or total_run != len(ids) else [])
+    out.write(f"FAILED ({', '.join(parts)})\n")
+    return 1
+
+
 if __name__ == '__main__':
+    if _should_run_parallel(sys.argv, os.environ):
+        sys.exit(run_parallel(sys.modules[__name__]))
     unittest.main()
