@@ -2149,11 +2149,27 @@ class Kit(unittest.TestCase):
                          'catches: heavy unsplit tests falling back to the alphabetical tail of --plan')
 
     def test_default_jobs_oversubscribes_with_floor_and_ceiling(self):
-        catches = 'catches: under-subscribing the default worker cap or breaking explicit KIT_JOBS overrides'
-        for cpus, want in ((0, 4), (1, 4), (2, 6), (4, 12), (8, 12)):
+        from unittest.mock import patch
+
+        catches = 'catches: oversubscribing the CPU quota or breaking explicit KIT_JOBS overrides'
+        for cpus, want in ((0, 1), (1, 1), (2, 2), (4, 4), (8, 8), (16, 8)):
             with self.subTest(cpus=cpus):
                 self.assertEqual(default_jobs(cpus), want, catches)
-        want_default = min(12, max(4, (os.cpu_count() or 1) * 3))
+        limit = os.path.join(self.folder, 'cpu.max')
+        with patch.object(os, 'cpu_count', return_value=6):
+            self.assertEqual(_available_cpus(limit), 6)
+            for value, want in (('', 6), ('bad quota', 6), ('200000 0', 6), ('max 100000', 6),
+                                ('800000 100000', 6), ('50000 100000', 1), ('250000 100000', 2),
+                                ('200000 100000', 2)):
+                with self.subTest(value=value):
+                    with open(limit, 'w') as f:
+                        f.write(value)
+                    self.assertEqual(_available_cpus(limit), want, catches)
+                    with open(limit) as f:
+                        self.assertEqual(f.read(), value)
+        with patch.object(os, 'cpu_count', return_value=None):
+            self.assertEqual(_available_cpus(limit), 1)
+        want_default = min(8, _available_cpus())
         self.assertEqual(default_jobs(), want_default, catches)
         for override, want in ((None, want_default), ('', want_default), ('2', 2)):
             with self.subTest(override=override):
