@@ -1089,22 +1089,55 @@ def bind_receipt(text, package, path, listing_id):
 
 def market_listing(client, commit, name):
     verify_market_commit(client, commit)
-    try:
-        rows = load_json(client.get(
-            'https://api.github.com/repos/openwizdev/WizMarket/contents/listings?ref=' + commit, 'read'))
-    except (UnicodeError, json.JSONDecodeError, ValueError):
+
+    def read_tree(tree_ref, expected_sha=None):
+        try:
+            doc = load_json(client.get(
+                'https://api.github.com/repos/openwizdev/WizMarket/git/trees/' + tree_ref, 'read'))
+        except (UnicodeError, json.JSONDecodeError, ValueError):
+            raise Refused('the WizMarket snapshot could not be read',
+                          'use the recorded main commit; nothing was installed')
+        if (not isinstance(doc, dict) or doc.get('truncated') is not False
+                or not isinstance(doc.get('tree'), list)
+                or (expected_sha is not None and 'sha' in doc and doc['sha'] != expected_sha)):
+            raise Refused('the WizMarket snapshot could not be read',
+                          'use the recorded main commit; nothing was installed')
+        return doc['tree']
+
+    root_tree = read_tree(commit)
+    listings_shas = []
+    for row in root_tree:
+        if not isinstance(row, dict) or not isinstance(row.get('path'), str):
+            raise Refused('the WizMarket snapshot could not be read',
+                          'use the recorded main commit; nothing was installed')
+        if row['path'] == 'listings':
+            sha_value = row.get('sha')
+            if (row.get('type') != 'tree' or ('mode' in row and row['mode'] != '040000')
+                    or not isinstance(sha_value, str) or not COMMIT.fullmatch(sha_value)):
+                raise Refused('the WizMarket snapshot could not be read',
+                              'use the recorded main commit; nothing was installed')
+            listings_shas.append(sha_value)
+    if len(listings_shas) != 1:
         raise Refused('the WizMarket snapshot could not be read',
                       'use the recorded main commit; nothing was installed')
-    if not isinstance(rows, list):
-        raise Refused('the WizMarket snapshot could not be read',
-                      'use the recorded main commit; nothing was installed')
+    listings_tree = read_tree(listings_shas[0], expected_sha=listings_shas[0])
+    filenames = []
+    seen = set()
+    for row in listings_tree:
+        if not isinstance(row, dict):
+            raise Refused('the WizMarket snapshot could not be read',
+                          'use the recorded main commit; nothing was installed')
+        filename = row.get('path')
+        if (row.get('type') != 'blob' or not isinstance(filename, str)
+                or ('mode' in row and row['mode'] not in ('100644', '100755'))
+                or not re.fullmatch(r'[a-z0-9-]{2,40}\.json', filename)
+                or filename in seen):
+            raise Refused('the WizMarket snapshot could not be read',
+                          'use the recorded main commit; nothing was installed')
+        seen.add(filename)
+        filenames.append(filename)
     matches = []
-    for row in rows:
-        filename = row.get('name') if isinstance(row, dict) else None
-        if row.get('type') != 'file' or not isinstance(filename, str):
-            continue
-        if not re.fullmatch(r'[a-z0-9-]{2,40}\.json', filename):
-            continue
+    for filename in filenames:
         try:
             body = load_json(client.get(
                 'https://raw.githubusercontent.com/openwizdev/WizMarket/%s/listings/%s' % (commit, filename),
