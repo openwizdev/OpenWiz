@@ -522,6 +522,28 @@ def check_effort(env, row):
                              'starting nothing')
 
 
+def test_row_failure_detail(returncode, stdout, stderr, limit=400):
+    clean = lambda text: [re.sub(r'[\x00-\x1f\x7f]+', ' ', line).strip()
+                          for line in (text or '').replace('\r\n', '\n').split('\n') if line.strip()]
+    out_lines = [line for line in clean(stdout) if line]
+    err_lines = [line for line in clean(stderr) if line]
+    fail_lines = [line for line in out_lines if line.lower().startswith('fail')]
+    if fail_lines and err_lines:
+        picked = fail_lines[:2] + err_lines[-1:]
+    elif fail_lines:
+        picked = fail_lines[:3]
+    elif err_lines:
+        picked = err_lines[-3:]
+    else:
+        picked = out_lines[-3:]
+    if not picked:
+        return 'it failed (exit %d)' % returncode
+    excerpt = '; '.join(picked)
+    if len(excerpt) > limit:
+        excerpt = excerpt[:limit - 3] + '...'
+    return 'it failed (exit %d): %s' % (returncode, excerpt)
+
+
 def check(rows, name):
     try:
         folder, row = check_row(rows, name)
@@ -542,7 +564,7 @@ def check(rows, name):
         if os.path.exists(test):
             p = subprocess.run([sys.executable, '-I', test], cwd=folder, capture_output=True, text=True, timeout=600)
             if p.returncode:
-                raise Fail('test_row.py', 'it failed (exit %d)' % p.returncode)
+                raise Fail('test_row.py', test_row_failure_detail(p.returncode, p.stdout, p.stderr))
         return 'pass %s: %s' % (name, GOOD)
     except Fail as e:
         return 'fail %s: %s' % (name, ': '.join(x for x in e.args if x))
@@ -884,32 +906,29 @@ def longest_login_env_fits(planted):
 
 
 def test_row_failures_surface_output(planted):
-    cases = [
-        ("print('pass one')\nprint('fail goose row: wake recorded only 1 turn')\nsys.exit(1)\n",
-         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
-         and 'fail goose row: wake recorded only 1 turn' in line and '\n' not in line),
-        ("sys.stderr.write('RuntimeError: synthetic boom\\n')\nsys.exit(2)\n",
-         lambda line: line.startswith('fail example: test_row.py: it failed (exit 2): ')
-         and 'RuntimeError: synthetic boom' in line and '\n' not in line),
-        ("print('plain assertion mismatch')\nsys.exit(1)\n",
-         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
-         and 'plain assertion mismatch' in line),
-        ("sys.exit(1)\n",
-         lambda line: line == 'fail example: test_row.py: it failed (exit 1)'),
-        ("print('fail ' + 'x' * 600)\nsys.exit(1)\n",
-         lambda line: line.startswith('fail example: test_row.py: it failed (exit 1): ')
-         and len(line) <= 500 and line.endswith('...') and '\n' not in line),
+    with tempfile.TemporaryDirectory(prefix='row-fail-') as rows:
+        folder = os.path.join(rows, 'example')
+        shutil.copytree(os.path.join(planted, 'example'), folder)
+        with open(os.path.join(folder, 'test_row.py'), 'w') as f:
+            f.write("import sys\nprint('pass one')\nprint('fail goose row: wake recorded only 1 turn')\nsys.exit(1)\n")
+        got = check(rows, 'example')
+    if not (got.startswith('fail example: test_row.py: it failed (exit 1): ')
+            and 'fail goose row: wake recorded only 1 turn' in got and '\n' not in got):
+        return False
+    checks = [
+        (test_row_failure_detail(2, '', 'Traceback (most recent call last):\n  File "a.py", line 1\n    f()\n'
+                                        '  File "b.py", line 2\n    g()\nRuntimeError: synthetic boom\n'),
+         lambda s: s.startswith('it failed (exit 2): ') and 'RuntimeError: synthetic boom' in s and '\n' not in s),
+        (test_row_failure_detail(1, 'plain assertion mismatch\n', ''),
+         lambda s: s == 'it failed (exit 1): plain assertion mismatch'),
+        (test_row_failure_detail(1, '', ''),
+         lambda s: s == 'it failed (exit 1)'),
+        (test_row_failure_detail(1, 'fail ' + 'x' * 600 + '\n', ''),
+         lambda s: s.startswith('it failed (exit 1): fail ') and len(s) <= 430 and s.endswith('...') and '\n' not in s),
+        (test_row_failure_detail(1, 'fail row:\x07bad\rvalue\n', ''),
+         lambda s: s == 'it failed (exit 1): fail row: bad value'),
     ]
-    for body, want in cases:
-        with tempfile.TemporaryDirectory(prefix='row-fail-') as rows:
-            folder = os.path.join(rows, 'example')
-            shutil.copytree(os.path.join(planted, 'example'), folder)
-            with open(os.path.join(folder, 'test_row.py'), 'w') as f:
-                f.write('import sys\n' + body)
-            got = check(rows, 'example')
-            if not want(got):
-                return False
-    return True
+    return all(want(got) for got, want in checks)
 
 
 def slow_woken_row_tests_wait_before_stop(planted):
