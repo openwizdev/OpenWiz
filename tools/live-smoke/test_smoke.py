@@ -1022,7 +1022,7 @@ def plan_buckets(names, workers=None):
         try:
             quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())
         except (OSError, ValueError):
-            pass  # Missing, unlimited ('max') or malformed quota.
+            pass
         else:
             if quota > 0 and period > 0:
                 workers = min(workers, max(1, quota // period))
