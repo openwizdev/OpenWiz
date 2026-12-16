@@ -186,16 +186,21 @@ fn owned(body: &str, default_repo: &str) -> BTreeSet<Claim> {
     let mut fence = None;
     let mut comment = false;
     for line in body.lines() {
-        let trimmed = line.trim();
+        let start = line.trim_start_matches(' ');
+        let fence_line = if line.len() - start.len() <= 3 {
+            start.trim_end()
+        } else {
+            ""
+        };
         if let Some((marker, length)) = fence {
-            if trimmed.len() >= length && trimmed.trim_matches(marker).is_empty() {
+            if fence_line.len() >= length && fence_line.trim_matches(marker).is_empty() {
                 fence = None;
             }
             continue;
         }
-        if !comment && let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
-            let tail = trimmed.trim_start_matches(marker);
-            let length = trimmed.len() - tail.len();
+        if !comment && let Some(marker @ ('`' | '~')) = fence_line.chars().next() {
+            let tail = fence_line.trim_start_matches(marker);
+            let length = fence_line.len() - tail.len();
             if length >= 3 && (marker == '~' || !tail.contains('`')) {
                 fence = Some((marker, length));
                 continue;
@@ -225,9 +230,15 @@ fn owned(body: &str, default_repo: &str) -> BTreeSet<Claim> {
             continue;
         };
         let repo = bullet
-            .split_once(" in `")
-            .and_then(|(_, s)| s.split_once('`'))
-            .map_or(default_repo, |(r, _)| r);
+            .match_indices("in `")
+            .find_map(|(i, prefix)| {
+                if bullet[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                    return None;
+                }
+                let (repo, _) = bullet[i + prefix.len()..].split_once('`')?;
+                (!repo.is_empty()).then_some(repo)
+            })
+            .unwrap_or(default_repo);
         let mut parts = bullet.split('`');
         let mut depth = 0usize;
         while let (Some(text), Some(path)) = (parts.next(), parts.next()) {
@@ -261,6 +272,49 @@ fn owned(body: &str, default_repo: &str) -> BTreeSet<Claim> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn owned_distinguishes_fences_from_indented_examples() {
+        for marker in ["```", "~~~"] {
+            for indent in ["    ", "     ", "\t", "  \t"] {
+                let body =
+                    format!("Example:\n{indent}{marker}text\n    sample\n## Owned paths\n- `real`");
+                let claims = owned(&body, "syn/main");
+                assert_eq!(claims.len(), 1, "{body:?}");
+                assert_eq!(claims.first().unwrap().path, "real");
+            }
+            for indent in ["", " ", "  ", "   "] {
+                let body = format!(
+                    "{indent}{marker}text\n    {marker}\n\t{marker}\n## Owned paths\n- `fake`\n{indent}{marker}\n<!--\n## Owned paths\n- `hidden`\n-->\n## Owned paths\n- `real`"
+                );
+                let claims = owned(&body, "syn/main");
+                assert_eq!(claims.len(), 1);
+                assert_eq!(claims.first().unwrap().path, "real", "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_uses_only_word_boundary_repo_qualifiers() {
+        for body in [
+            "## Owned paths\n- in `Syn/Other`: `file`",
+            "**Owned paths:**in `Syn/Other`: `file`",
+            "## Owned paths\n- `file` in `Syn/Other`",
+            "## Owned paths\n- target:in `Syn/Other`: `file`",
+        ] {
+            let claims = owned(body, "syn/main");
+            assert_eq!(claims.len(), 1, "{body}");
+            let claim = claims.first().unwrap();
+            assert_eq!(
+                (claim.repo.as_str(), claim.path.as_str()),
+                ("syn/other", "file")
+            );
+        }
+        for prefix in ["within", "pin", "_in"] {
+            let claims = owned(&format!("## Owned paths\n- {prefix} `file`"), "syn/main");
+            assert_eq!(claims.first().unwrap().repo, "syn/main");
+        }
+    }
 
     #[test]
     fn empty_width_preview_omits_width_key() {
