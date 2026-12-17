@@ -1,15 +1,19 @@
+import concurrent.futures
 import importlib.util
-from copy import deepcopy
+import io
 import json
+import multiprocessing
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -20,8 +24,17 @@ sys.path.insert(0, str(ROOT / 'tools/install/access/fixtures'))
 from provider import Recording, credentials, jwt, selected
 
 
+def durable(test):
+    test.durable = True
+    return test
+
+
 class Access(unittest.TestCase):
     def setUp(self):
+        if not getattr(getattr(self, self._testMethodName, None), 'durable', False):
+            sync = patch('os.fsync', lambda fd: None)
+            sync.start()
+            self.addCleanup(sync.stop)
         self.temp = tempfile.TemporaryDirectory(prefix='openwiz-access-tool-')
         self.root = Path(self.temp.name)
         self.state = self.root / 'state'
@@ -32,6 +45,13 @@ class Access(unittest.TestCase):
         self.provider = Recording(self.p, self.secrets)
         self.provider.owner_report = lambda: {'schema': 'openwiz.setup.v1', 'operations': access.store.Store(str(self.state)).read()['operations']}
         self.save()
+
+    def test_default_credentials_reuse_signatures_only(self):
+        with patch("builtins.pow", wraps=pow) as sign:
+            again = credentials()
+        self.assertEqual(sign.call_count, 0)
+        self.assertEqual(again, self.secrets)
+        self.assertIsNot(again, self.secrets)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -51,6 +71,7 @@ class Access(unittest.TestCase):
     def apply(self, operation):
         return self.run_tool('--yes', '--operation', operation['operation_id'], '--secrets', str(self.secret_file))
 
+    @durable
     def test_exact_confirmation_and_private_durable_proposal_precede_provider_reads(self):
         proposed = self.preview()
         self.assertEqual(proposed['phase'], 'proposed')
@@ -206,6 +227,7 @@ class Access(unittest.TestCase):
             self.assertEqual(self.apply(operation)['observation']['code'], 'access_unavailable')
         self.assertEqual(self.apply(operation)['observation']['code'], 'access_cloudflare_verified')
 
+    @durable
     def test_lost_reply_restart_refusal_and_reconnect_reconcile_one_operation(self):
         operation = self.preview()
         self.provider.interrupt = True
@@ -555,5 +577,55 @@ class Access(unittest.TestCase):
         self.assertEqual(parsed.returncode, 0, parsed.stderr.decode(errors='replace'))
 
 
+def worker_count():
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if quota != 'max':
+            available = min(available, int(quota) // int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(available, 8, int(os.environ.get('OPENWIZ_TEST_WORKERS') or 8)))
+
+
+def _case_ids(suite):
+    for case in suite:
+        if isinstance(case, unittest.TestSuite):
+            yield from _case_ids(case)
+        else:
+            yield case.id()
+
+
+def run_case(name):
+    suite = unittest.defaultTestLoader.loadTestsFromName(name)
+    log = io.StringIO()
+    result = unittest.TextTestRunner(stream=log).run(suite)
+    return result.testsRun == 1 and result.wasSuccessful() and not result.skipped, log.getvalue()
+
+
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = list(_case_ids(suite))
+    if not names or len(names) != len(set(names)):
+        raise RuntimeError('empty or duplicate test plan')
+    names.sort(key=lambda name: '.test_packaged_tool' not in name)
+    started = time.monotonic()
+    failures = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(names), worker_count()),
+                                                mp_context=multiprocessing.get_context('fork')) as pool:
+        for name, (ok, log) in zip(names, pool.map(run_case, names)):
+            if not ok:
+                failures.append((name, log))
+            print('.' if ok else 'F', end='', file=sys.stderr, flush=True)
+    for name, log in failures:
+        print(f'\n{name}\n{log}', file=sys.stderr)
+    print(f'\nRan {len(names)} tests in {time.monotonic() - started:.3f}s\n', file=sys.stderr)
+    print(f'FAILED (failures={len(failures)})' if failures else 'OK', file=sys.stderr)
+    return int(bool(failures))
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and sys.platform == 'linux' and 'fork' in multiprocessing.get_all_start_methods():
+        credentials()
+        sys.exit(run_parallel())
     unittest.main(verbosity=2)

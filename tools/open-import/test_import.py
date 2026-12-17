@@ -200,7 +200,14 @@ class Import(unittest.TestCase):
         self.assertIn('literals: used', saved['privacy'])
 
     def test_planted_private_content_refuses_before_destination_changes(self):
-        for name in ('crates/core/src/lib.rs', *CARRIED):
+        self.check_private_content(('crates/core/src/lib.rs', *CARRIED[::2]))
+
+    def test_planted_private_content_refuses_before_destination_changes_remaining_paths(self):
+        self.check_private_content(CARRIED[1::2])
+
+    def check_private_content(self, names):
+        before = self.snapshot(self.public)
+        for name in names:
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             for content, rule in [(b'planted-machine\n', 'T3'),
@@ -208,7 +215,6 @@ class Import(unittest.TestCase):
                 with self.subTest(path=name, rule=rule):
                     path.write_bytes(content)
                     self.head = self.commit(self.source)
-                    before = self.snapshot(self.public)
                     r = self.call('tree', '--write-local')
                     self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                     self.assertIn(rule, r.stdout + r.stderr)
@@ -216,21 +222,25 @@ class Import(unittest.TestCase):
             path.write_text('synthetic clean content\n')
 
     def test_unlisted_path_refuses(self):
-        for name in ('not-reviewed.txt', 'ci/shard/sixteenth.py',
-                     'tools/live-smoke/sixteenth.py',
-                     'tools/new-tool/run.py', 'docs/new-folder/notes.md',
-                     'ci/main-batch-next/run.py', 'tools/war-room-next/run.py',
-                     'ci/main-batch/unclassified.py', 'docs/evidence/unclassified.bin',
-                     'docs/security/unclassified.md', 'docs/spikes/unclassified.md',
-                     'tools/ci-overload/unclassified.py',
-                     'tools/notifications/unclassified.py'):
+        self.check_unlisted(('not-reviewed.txt', 'ci/shard/sixteenth.py',
+                             'tools/live-smoke/sixteenth.py', 'tools/new-tool/run.py',
+                             'ci/main-batch-next/run.py', 'tools/war-room-next/run.py',
+                             'ci/main-batch/unclassified.py'))
+
+    def test_unlisted_path_refuses_docs_and_tools(self):
+        self.check_unlisted(('docs/new-folder/notes.md', 'docs/evidence/unclassified.bin',
+                             'docs/security/unclassified.md', 'docs/spikes/unclassified.md',
+                             'tools/ci-overload/unclassified.py', 'tools/notifications/unclassified.py'))
+
+    def check_unlisted(self, names):
+        before = self.snapshot(self.public)
+        for name in names:
             with self.subTest(path=name):
                 base = self.head
                 path = self.source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('public-looking but unreviewed')
                 self.head = self.commit(self.source)
-                before = self.snapshot(self.public)
                 r = self.call('tree', '--write-local')
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn('unlisted source paths: 1;', r.stderr)
@@ -241,8 +251,8 @@ class Import(unittest.TestCase):
                 self.assertIn('unlisted', r.stderr)
                 self.assertFalse(output.exists())
                 self.assertEqual(before, self.snapshot(self.public))
-                path.unlink()
-                self.head = self.commit(self.source)
+                self.git(self.source, 'reset', '--hard', base)
+                self.head = base
 
     def test_planted_private_ancestry_refuses(self):
         self.git(self.public, 'fetch', '--no-tags', str(self.source), 'main')
@@ -623,17 +633,24 @@ class Import(unittest.TestCase):
                  (b'worktree relative\0bare\0\0', 0, self.root),
                  (b'worktree /synthetic\0bare\0', 0, self.root), (b'', 7, self.root),
                  (hidden, 0, sibling)]
+        payload = binaries / 'inventory'
         for index, (answer, status, output_root) in enumerate(cases):
             with self.subTest(index=index):
-                wrapper.write_text('#!' + sys.executable + '\nimport os, sys\n'
-                                   'if "worktree" in sys.argv and "list" in sys.argv:\n'
-                                   f'    sys.stdout.buffer.write({answer!r}); sys.exit({status})\n'
-                                   f'os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n')
+                payload.write_bytes(answer)
+                wrapper.write_text('#!/bin/sh\n'
+                                   'previous=\nfor arg do\n'
+                                   '    if [ "$previous" = worktree ] && [ "$arg" = list ]; then\n'
+                                   f'        cat {shlex.quote(str(payload))} || exit 1\n'
+                                   f'        exit {status}\n    fi\n'
+                                   '    previous=$arg\ndone\n'
+                                   f'exec {shlex.quote(real_git)} "$@"\n')
                 wrapper.chmod(0o755)
                 before = [self.snapshot(repo) for repo in (self.source, self.public, sibling)]
                 output = output_root / ('malformed-' + str(index))
                 result = self.call('patch', '--source-base', base, '--output', output)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                reason = 'Git input or local operation refused' if status else 'unreadable worktree inventory'
+                self.assertIn(reason, result.stderr)
                 self.assertFalse(output.exists())
                 self.assertEqual(before, [self.snapshot(repo) for repo in (self.source, self.public, sibling)])
 
@@ -671,7 +688,8 @@ def run_parallel(target, *, verbosity=1, workers=None, stream=None):
     out = stream if stream is not None else sys.stderr
     suite = target if isinstance(target, unittest.TestSuite) else unittest.defaultTestLoader.loadTestsFromModule(target)
     cases = {t.id(): (type(t), t._testMethodName) for t in sorted(_iter_tests(suite), key=lambda x: x.id())}
-    ids = list(cases)
+    long_cases = ('test_planted_private_content', 'test_unlisted_path', 'test_patch_output_is_outside_every')
+    ids = sorted(cases, key=lambda name: not cases[name][1].startswith(long_cases))
     if not ids:
         out.write('Ran 0 tests in 0.000s\n\nOK\n')
         return 0
