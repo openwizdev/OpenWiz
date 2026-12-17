@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,13 @@ import unittest
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / 'check.py'
 FIXTURES = HERE / 'fixtures'
+
+
+def load_check():
+    spec = importlib.util.spec_from_file_location('owned_paths_check', CHECK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, re, sys
@@ -533,6 +541,138 @@ class Check(unittest.TestCase):
                 case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
                         'exit': 0, 'admitted': files, 'refused': []}
                 self.verdict(name, self._reaction_scenario(fixture, case))
+
+    def _linked_cli_scenario(self, body, closing, files, exit_code, out, absent=()):
+        return {
+            'pr': {
+                'body': body,
+                'baseRefOid': '0' * 40,
+                'closingIssuesReferences': {'nodes': closing},
+                'files': [{'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                           'nodes': [{'path': p} for p in files]}],
+                'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []},
+            },
+            'issues': {
+                '8888': {
+                    '__typename': 'Issue',
+                    'body': '## Owned paths\n\n- `tools/allowed/a.py`\n',
+                    'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []},
+                },
+                '9001': {
+                    '__typename': 'Issue',
+                    'body': '## Owned paths\n\n- `tools/other/b.py`\n',
+                    'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []},
+                },
+            },
+            'exit': exit_code,
+            'out': out,
+            'absent': list(absent),
+        }
+
+    def test_linked_refuses_negated_prose(self):
+        # catches: free-prose LINK.finditer attaching a denied ticket's owned paths/grants
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        cases = (
+            ('negated-prose', 'Closes #8888\n\nThis is not part of #9001.', closing, ([8888], [])),
+            ('negated-after-preamble', 'Part of #9001\n\n## Notes\nThis PR is not part of #9001.', [], ([], [])),
+            ('multiline-paragraph', 'This change is not\nPart of #9001', [], ([], [])),
+            ('negated-paren-note', 'Part of #9001 (unrelated).', [], ([], [])),
+            ('extra-ref-in-paren', 'Part of #8888 (not #9001).', [], ([], [])),
+            ('negated-closing-prose', 'Closes #8888\n\nThis does not close #9001.', closing, ([8888], [])),
+        )
+        for name, body, refs, expected in cases:
+            with self.subTest(case=name, catches='free-prose LINK.finditer attaching a denied ticket'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+        s = self._linked_cli_scenario(
+            'Closes #8888\n\nThis is not part of #9001.', closing,
+            ['tools/allowed/a.py', 'tools/other/b.py'], 1,
+            ['owned: tools/allowed/a.py', 'OUT: tools/other/b.py (ticket #8888)'],
+            absent=['owned: tools/other/b.py'],
+        )
+        self.verdict('linked-negated-prose-cli', s)
+
+    def test_linked_ignores_hidden_html_comments_blockquotes_and_code_blocks(self):
+        # catches: invisible template/quoted examples granting another ticket's scope
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        cases = (
+            ('html-comment-block', 'Closes #8888\n\n<!--\nExample:\nPart of #9001\n-->', closing, ([8888], [])),
+            ('inline-html-comment', '<!-- Part of #9001 -->', [], ([], [])),
+            ('mixed-comment-line', 'Part of #9001 <!-- note -->', [], ([], [])),
+            ('unclosed-html-comment', '<!-- unclosed\nPart of #9001', [], ([], [])),
+            ('nested-html-comment', '<!-- a <!-- b -->\nPart of #9001', [], ([], [])),
+            ('stray-comment-close', 'stray -->\nPart of #9001', [], ([], [])),
+            ('raw-html-block', '<div>\nPart of #9001\n</div>', [], ([], [])),
+            ('blockquote', '> Part of #9001', [], ([], [])),
+            ('backtick-fence', '```\nPart of #9001\n```', [], ([], [])),
+            ('tilde-fence', '~~~\nPart of #9001\n~~~', [], ([], [])),
+            ('unclosed-fence', 'Part of #8888\n```\nunclosed', [], ([], [])),
+            ('indented-spaces', '    Part of #9001', [], ([], [])),
+            ('indented-tab', '\tPart of #9001', [], ([], [])),
+            ('after-atx-heading', 'Closes #8888\n\n## Summary\nPart of #9001', closing, ([8888], [])),
+            ('after-setext-heading', 'Summary\n-------\nPart of #9001', [], ([], [])),
+            ('setext-heading-itself', 'Part of #9001\n=============', [], ([], [])),
+        )
+        for name, body, refs, expected in cases:
+            with self.subTest(case=name, catches='invisible template/quoted examples granting another ticket'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+
+    def test_linked_heading_with_trailing_multiline_html_comment_terminates_preamble(self):
+        # catches: early return on open multiline comment discarding a visible heading prefix
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        cases = (
+            ('heading-trailing-comment', 'Closes #8888\n\n## Example <!--\ncomment\n-->\nPart of #9001',
+             closing, ([8888], [])),
+            ('preamble-kept-before-heading-comment', 'Part of #8888\n\n## Example <!--\ncomment\n-->\nPart of #9001',
+             [], ([8888], [])),
+            ('preamble-kept-before-unclosed-heading-comment', 'Part of #8888\n\n## Example <!-- unclosed\nPart of #9001',
+             [], ([8888], [])),
+        )
+        for name, body, refs, expected in cases:
+            with self.subTest(case=name, catches='early return on open multiline comment discarding heading prefix'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+        s = self._linked_cli_scenario(
+            'Closes #8888\n\n## Example <!--\ncomment\n-->\nPart of #9001', closing,
+            ['tools/allowed/a.py', 'tools/other/b.py'], 1,
+            ['owned: tools/allowed/a.py', 'OUT: tools/other/b.py (ticket #8888)'],
+            absent=['owned: tools/other/b.py'],
+        )
+        self.verdict('linked-heading-comment-cli', s)
+
+    def test_linked_preserves_valid_standalone_preamble_part_of_and_closing_refs(self):
+        # catches: over-strict preamble parsing rejecting legitimate companion PR links
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        cases = (
+            ('standalone-part-of', 'Part of #9001\n\n## Summary\nPart of #9999', [], ([9001], [])),
+            ('cross-repo-with-comments',
+             '<!--\ntemplate comment\n-->\nPart of #9001\nPart of owner/other#9002\n\n## Summary\nDetails',
+             [], ([9001], [('owner/other', 9002)])),
+            ('bold-and-url-preamble',
+             '<!-- note -->\n**Part of:** https://github.com/example/project/issues/9001\n'
+             'Part of: https://github.com/owner/other/issues/9002.\n\n## Summary\nPart of #9999',
+             [], ([9001], [('owner/other', 9002)])),
+            ('crlf-and-dedup', 'Part of #8888\r\nPart of #9001\r\n\r\n## Summary\r\nPart of #9999\r\n',
+             closing, ([8888, 9001], [])),
+            ('empty-and-none', '', [], ([], [])),
+            ('none-body', None, [], ([], [])),
+        )
+        for name, body, refs, expected in cases:
+            with self.subTest(case=name, catches='over-strict preamble parsing rejecting legitimate companion links'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+        s = self._linked_cli_scenario(
+            '<!-- template -->\nPart of #8888\nPart of owner/other#9002\n\n## Summary\nPart of #9001', [],
+            ['tools/allowed/a.py'], 0,
+            ['owned-paths: note: owner/other#9002 is not a ticket in example/project: not checked here',
+             'owned: tools/allowed/a.py', 'owned-paths: ok'],
+        )
+        self.verdict('linked-valid-preamble-cli', s)
 
 
 if __name__ == '__main__':
