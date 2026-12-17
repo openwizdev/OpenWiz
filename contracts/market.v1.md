@@ -52,12 +52,12 @@ openwiz market search --help | -h
 For each matched hit, `market search` reports read-only local fit:
 
 - `command` and `on_path`: checks whether the hit's command basename (explicit
-  `command`, else `package.driver`, else the authoritative program name from
-  OpenWiz's harness/driver catalogue such as `gemini-cli -> gemini`,
-  `boat-dev -> boat`, `cursor-cli -> agent`, else `id` for `tool`, `harness`,
-  `driver`, `mcp-server` or `cli` listings; `null` / `not_applicable` for pure
-  skills or cloud-only drivers without a local CLI) exists as an executable
-  file on `PATH` using metadata checks only.
+  `command`, else the known program from the OpenWiz catalogue such as
+  `gemini-cli -> gemini`, `boat-dev -> boat` or `cursor-cli -> agent`, else
+  `package.driver`, else `id` for `tool`, `harness`, `driver`, `mcp-server` or
+  `cli` listings; `null` / `not_applicable` for pure skills or cloud-only drivers
+  without a local CLI) exists as an executable file on `PATH` using metadata
+  checks only.
 - `github_backed` and `github_signed_in`: for GitHub-backed hits (`github.com`
   landing URL, `proof.receipt.url`, `proof.skill.url`, `proof.skill.source`,
   `package.repository`, `key_host`, or `github` tag/plug), runs at most one
