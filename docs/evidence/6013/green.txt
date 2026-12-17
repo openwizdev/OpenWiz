@@ -1,0 +1,1 @@
+{"base": "56642bdb5711176dc5b2b01bb104e98461a5b789", "head": "fe3787f0ea6e44e21077635c29b9b800407e4821", "base_runs": ["failed", "failed"], "head_runs": ["passed", "passed"], "verdict": "pass", "broke": null, "why": "base failed 2 of 2 and head passed 2 of 2"}
