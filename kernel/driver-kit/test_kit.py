@@ -1355,7 +1355,8 @@ class Kit(unittest.TestCase):
         os.chmod(python, 0o700)
         result = self.kit(driver, os.path.join(NO_PROC, 'python3'),
                           PATH=os.pathsep.join((self.folder, NO_PROC, self.env['PATH'])),
-                          NO_PROC_PYTHON=sys.executable, **kwargs)
+                          NO_PROC_PYTHON=sys.executable, KIT_PROBE_DELAY='0.75', **kwargs)
+        self.assertTrue(os.path.isfile(observed), result)
         with open(observed) as f:
             self.assertEqual(f.read(), '0.75', 'the no-proc harness needs time for ps to sample its command line')
         return result
