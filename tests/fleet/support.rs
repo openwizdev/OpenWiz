@@ -104,6 +104,14 @@ pub fn openwiz_release() -> PathBuf {
         .clone()
 }
 
+#[test]
+fn fleet_uses_the_debug_example() {
+    let fixture = openwiz_release();
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    assert_eq!(fixture, target.join("debug/examples/openwiz"));
+    assert!(fixture.is_file(), "missing fixture: {}", fixture.display());
+}
+
 pub fn fakes_on_path(test: &str) -> (PathBuf, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("fakes-on-path")
