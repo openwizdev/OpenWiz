@@ -201,15 +201,25 @@ class ServiceFixture(unittest.TestCase):
         self.assertEqual(self.control("start").returncode, 0)
 
     def control(self, command, env=None):
-        return subprocess.run(["python3", "-I", str(SERVICE), command, "--state-dir", str(self.state)],
-                              capture_output=True, text=True, timeout=60, env=dict(os.environ, **(env or {})))
+        return SUPPORT.run_cli(
+            SERVICE, [command, "--state-dir", str(self.state)],
+            env=dict(os.environ, **(env or {})), text=True,
+            on_error=lambda mod, _exc: mod.answer(mod.refusal("unavailable"), 1),
+        )
 
     def mint(self, endpoint, request, env=None, audit=None, script=None):
         text = request if isinstance(request, str) else json.dumps(request)
         self.clock.write_text(str(NOW))
         environment = {k: v for k, v in os.environ.items() if k != "OPENWIZ_GITHUB_APP_MODE"}
         environment["OPENWIZ_SYNTHETIC_GITHUB"] = "1"
-        program = script or (AUDIT if audit else CLOCK)
+        if audit is None and script is None:
+            return SUPPORT.run_cli(
+                SERVICE, ["mint", "--state-dir", str(self.state), "--api-base", endpoint],
+                env=dict(environment, **(env or {})), stdin=text, text=True,
+                patch_time=lambda: float(self.clock.read_text()),
+                on_error=lambda mod, _exc: mod.answer(mod.refusal("unavailable"), 1),
+            )
+        program = script or AUDIT
         prefix = [str(audit)] if audit else []
         return subprocess.run(["python3", "-I", "-c", program, *prefix,
                                str(self.clock), str(SERVICE), "mint",
@@ -373,7 +383,6 @@ class SealingTests(ServiceFixture):
 
     def test_a_bad_answer_key_is_a_usage_refusal_and_mints_nothing(self):
         # comment-ok: catches: a token minted, then sealed to a key that is absent, weak or not the helper's kind.
-        rsa = lambda *options: Asker("RSA", *options).key
         keys = {"missing": None, "empty": "", "not text": 7, "malformed": "not a key", "a private key": ASKER.private.decode(),
                 "cut short": ASKER.key[:-40], "junk after": ASKER.key + "x", "a second key": ASKER.key * 2, "a blank line after": ASKER.key + "\n",
                 "CRLF": ASKER.key.replace("\n", "\r\n"),
@@ -381,9 +390,9 @@ class SealingTests(ServiceFixture):
                 "2048": openssl("pkey", "-pubout", data=SUPPORT.rsa_pem(2048)).decode(),
                 "4096": CONTRACT.public_key(4096), "3071": CONTRACT.public_key(3072).replace("/", "B", 1),
                 "exponent 1": CONTRACT.public_key(exponent=1),
-                "exponent 3": rsa("-pkeyopt", "rsa_keygen_bits:3072", "-pkeyopt", "rsa_keygen_pubexp:3"),
+                "exponent 3": CONTRACT.public_key(3072, exponent=3),
                 "EC": Asker("EC", "-pkeyopt", "ec_paramgen_curve:P-256").key, "Ed25519": Asker("ED25519").key,
-                "RSA-PSS": Asker("RSA-PSS", "-pkeyopt", "rsa_keygen_bits:3072").key}
+                "RSA-PSS": CONTRACT.public_key(3072, algorithm="06092a864886f70d01010a3000")}
         with fake_github(self.pem, REQUESTS["installed"]) as (url, calls, _fake):
             for name, key in keys.items():
                 with self.subTest(name):
@@ -541,6 +550,7 @@ class RunbookTests(unittest.TestCase):
 
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
+    SUPPORT.load_script(SERVICE)
     SUPPORT.run_main(
         sys.modules[__name__],
         heavy=(

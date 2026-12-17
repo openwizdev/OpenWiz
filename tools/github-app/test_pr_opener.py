@@ -248,11 +248,16 @@ class PrOpenerTests(unittest.TestCase):
             env.update(overrides)
         return env
 
-    def run_opener(self, api_base, overrides=None, summary_path=None):
-        return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), "--api-base", api_base],
-            env=self._base_env(overrides, summary_path),
-            capture_output=True, text=True, timeout=20,
+    def run_opener(self, api_base, overrides=None, summary_path=None, *, real_subprocess=False):
+        env = self._base_env(overrides, summary_path)
+        if real_subprocess:
+            return subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), "--api-base", api_base],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+        return SUPPORT.run_cli(
+            SCRIPT, ["--api-base", api_base], env=env, text=True, pass_argv=True,
+            on_error=lambda mod, _exc: (sys.stderr.write(mod.REFUSED + "\n"), 1)[1],
         )
 
     def test_mint_requests_single_repo_exact_permissions_and_opens_pr(self):
@@ -343,7 +348,8 @@ class PrOpenerTests(unittest.TestCase):
             state["hostile_error"] = "HOSTILE_SENTINEL_999"
             for create_status in (201, 422):
                 state["create_status"] = create_status
-                proc = self.run_opener(api, {"PATH": path_env}, summary_path=summary)
+                proc = self.run_opener(api, {"PATH": path_env}, summary_path=summary,
+                                       real_subprocess=(create_status == 201))
                 combined = proc.stdout + "\n" + proc.stderr + "\n" + (summary.read_text(encoding="utf-8") if summary.exists() else "")
                 for secret in (state["token"], self.b64, self.pem.decode("ascii"), "BEGIN RSA PRIVATE KEY", "BEGIN PRIVATE KEY", "HOSTILE_SENTINEL_999"):
                     self.assertNotIn(secret, combined)

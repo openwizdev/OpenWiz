@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import base64
-import concurrent.futures
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import http.server
@@ -193,6 +193,73 @@ def _cached_answer_key():
     return _CACHED_ANSWER_KEY
 
 
+@contextmanager
+def _key_pipe(pair):
+    priv, pub = pair
+    payload = json.dumps({"priv": priv.decode("ascii"), "pub": pub}).encode("ascii")
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, payload)
+        os.close(write_fd)
+        write_fd = -1
+        yield read_fd
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(read_fd)
+
+
+def _seal_token(token, key):
+    sealed = b""
+    for at in range(0, len(token), 318):
+        reader, writer = os.pipe()
+        try:
+            os.write(writer, key.encode())
+            os.close(writer)
+            writer = -1
+            sealed += subprocess.run(
+                ["/usr/bin/openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", f"/dev/fd/{reader}",
+                 "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                 "-pkeyopt", "rsa_mgf1_md:sha256"],
+                input=token[at:at + 318].encode(), stdout=subprocess.PIPE, check=True, pass_fds=(reader,),
+            ).stdout
+        finally:
+            if writer >= 0:
+                os.close(writer)
+            os.close(reader)
+    return base64.b64encode(sealed).decode()
+
+
+def _run_fake_shim(name, args, stdin_bytes, env, stdout_pipe):
+    stdin = "" if name == "gh" else (stdin_bytes or b"").decode("utf-8", "surrogateescape")
+    token = env.get("GH_TOKEN")
+    entry = {"name": name, "args": list(args), "stdin": stdin, "stdout_pipe": bool(stdout_pipe),
+             "gh_token": hashlib.sha256(token.encode()).hexdigest() if token else None,
+             "gh_config": env.get("GH_CONFIG_DIR"),
+             "gh_children": [env.get(k) for k in ("GH_EDITOR", "GH_BROWSER", "GH_PAGER")]}
+    log = env["FAKE_LOG"]
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    if name == "gh":
+        return subprocess.CompletedProcess([name, *args], 0, b"", b"")
+    with open(log, encoding="utf-8") as f:
+        calls = [json.loads(line) for line in f if json.loads(line)["name"] != "gh"]
+    with open(env["FAKE_ANSWERS"], encoding="utf-8") as f:
+        answers = json.load(f)
+    item = answers[min(len(calls), len(answers)) - 1]
+    if item.get("sleep", 0):
+        time.sleep(item["sleep"])
+    out = item.get("stdout", "")
+    if "seal" in item:
+        out = out.replace("<sealed token>", _seal_token(item["seal"], item.get("to") or json.loads(stdin)["answer_key"]))
+    with open(log + ".out", "a", encoding="utf-8") as f:
+        f.write(out)
+    return subprocess.CompletedProcess(
+        [name, *args], item["exit"],
+        out.encode("utf-8", "surrogateescape"), item.get("stderr", "").encode("utf-8", "surrogateescape"),
+    )
+
+
 CONTRACT, SCHEMA = SERVICE_TESTS.CONTRACT, SERVICE_TESTS.SCHEMA
 
 
@@ -205,10 +272,13 @@ class Helper(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         (self.root / "fake.py").write_text(FAKE)
+        self._shim_texts = {}
         for name in ("room-cli", "python3", "gh"):
             shim = self.bin / name
-            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{self.root}/fake.py" {name} "$@"\n')
+            text = f'#!/bin/sh\nexec "{sys.executable}" -I "{self.root}/fake.py" {name} "$@"\n'
+            shim.write_text(text)
             shim.chmod(0o755)
+            self._shim_texts[name] = text
         self.log = self.root / "calls.log"
         self.private = self.root / "private"
         self.home = self.root / "home"
@@ -227,32 +297,88 @@ class Helper(unittest.TestCase):
     def answers(self, *items):
         (self.root / "answers.json").write_text(json.dumps(list(items)))
 
-    def helper(self, *args, stdin="", **env):
-        full = dict(self.env)
-        full.update(env)
-        for key in [k for k, v in full.items() if v is None]:
-            del full[key]
-        if not self._reuse_answer_key:
+    def _matching_shim(self, cmd, call_env):
+        if not isinstance(cmd, (list, tuple)) or not cmd:
+            return None
+        first = str(cmd[0])
+        found = first if "/" in first else shutil.which(first, path=(call_env or os.environ).get("PATH"))
+        resolved = Path(found) if found else None
+        if not resolved or resolved.parent != self.bin or resolved.name not in self._shim_texts:
+            return None
+        try:
+            return resolved.name if resolved.read_text() == self._shim_texts[resolved.name] else None
+        except OSError:
+            return None
+
+    def helper(self, *args, stdin="", key_pair=None, **env):
+        full = {k: v for k, v in {**self.env, **env}.items() if v is not None}
+        if ((self._reuse_answer_key or key_pair is not None)
+                and args and args[0] in ("start", "credential", "revoke", "run")
+                and threading.current_thread() is threading.main_thread()):
+            pair, stdin_bytes = key_pair or _cached_answer_key(), stdin.encode("utf-8", "surrogateescape")
+
+            @contextmanager
+            def patch_helper(mod):
+                real_key, real_run, real_exec, real_priv = (
+                    mod.one_time_key, mod.subprocess.run, mod.execute, mod.Private.__init__)
+                opened_privs = []
+
+                def track_private(p_self, *pargs, **pkwargs):
+                    real_priv(p_self, *pargs, **pkwargs)
+                    info = os.fstat(p_self.fd)
+                    opened_privs.append((p_self.fd, info.st_dev, info.st_ino))
+
+                def dispatch_run(cmd, *rargs, **rkwargs):
+                    call_env = rkwargs.get("env")
+                    shim = self._matching_shim(cmd, call_env)
+                    if shim is not None:
+                        return _run_fake_shim(
+                            shim, [str(a) for a in cmd[1:]], rkwargs.get("input"),
+                            call_env if call_env is not None else dict(os.environ),
+                            rkwargs.get("stdout") == subprocess.PIPE,
+                        )
+                    return real_run(cmd, *rargs, **rkwargs)
+
+                def run_execute(command, child_env, wait=False, keep=None):
+                    try:
+                        done = real_run(command, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        env=child_env, pass_fds=() if keep is None else (keep,))
+                    except OSError:
+                        raise mod.Refused("cannot run the command")
+                    if done.stdout:
+                        sys.stdout.buffer.write(done.stdout)
+                    if done.stderr:
+                        sys.stderr.buffer.write(done.stderr)
+                    return 128 - done.returncode if done.returncode < 0 else done.returncode
+
+                mod.one_time_key, mod.subprocess.run, mod.execute, mod.Private.__init__ = (
+                    lambda: pair, dispatch_run, run_execute, track_private)
+                try:
+                    yield
+                finally:
+                    mod.one_time_key, mod.subprocess.run, mod.execute, mod.Private.__init__ = (
+                        real_key, real_run, real_exec, real_priv)
+                    for fd, dev, ino in opened_privs:
+                        try:
+                            info = os.fstat(fd)
+                            if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (dev, ino):
+                                os.close(fd)
+                        except OSError:
+                            pass
+
+            return SUPPORT.run_cli(HELPER, list(args), env=full, stdin=stdin, text=True,
+                                   pass_argv=True, patch=patch_helper)
+        if not self._reuse_answer_key and key_pair is None:
             return subprocess.run([sys.executable, "-I", str(HELPER), *args], input=stdin,
                                   capture_output=True, text=True, env=full, timeout=30)
-        priv, pub = _cached_answer_key()
-        payload = json.dumps({"priv": priv.decode("ascii"), "pub": pub}).encode("ascii")
-        read_fd, write_fd = os.pipe()
-        try:
-            os.write(write_fd, payload)
-            os.close(write_fd)
-            write_fd = -1
+        with _key_pipe(key_pair or _cached_answer_key()) as read_fd:
             return subprocess.run(
                 [sys.executable, "-I", "-c", _REUSE_KEY_BOOT, str(read_fd), str(HELPER), *args],
                 input=stdin, capture_output=True, text=True, env=full, pass_fds=(read_fd,), timeout=30,
             )
-        finally:
-            if write_fd >= 0:
-                os.close(write_fd)
-            os.close(read_fd)
 
-    def start(self, *extra, **env):
-        return self.helper("start", "--requester", "builder-1", "--repository", REPO, *extra, **env)
+    def start(self, *extra, key_pair=None, **env):
+        return self.helper("start", "--requester", "builder-1", "--repository", REPO, *extra, key_pair=key_pair, **env)
 
     def calls(self, name=None):
         if not self.log.exists():
@@ -311,8 +437,6 @@ class Refresh(unittest.TestCase):
 
 
 class MintedToken(Helper):
-    _reuse_answer_key = False
-
     def test_gh_and_git_use_the_minted_token(self):
         self.answers(answer())
         started = self.start()
@@ -335,6 +459,7 @@ class MintedToken(Helper):
         self.assert_never_exposed(started, ran, git)
 
     def test_the_request_names_repositories_and_permissions_only(self):
+        self._reuse_answer_key = False
         self.answers(answer(permissions=READ))
         self.start("--read")
         request = json.loads(self.one_call()["stdin"])
@@ -356,6 +481,7 @@ class MintedToken(Helper):
         self.assert_never_exposed(ran)
 
     def test_token_crosses_the_pairing_only_as_piped_stdout_of_one_call(self):
+        self._reuse_answer_key = False
         self.answers(answer())
         started = self.start()
         call = self.one_call()
@@ -468,12 +594,13 @@ class Sealed(Helper):
         # comment-ok: catches: a service and helper that seal and open differently, and a plaintext token in
         # an output, a kept pairing record or the mint log.
         fixture, fake = self.service()
+        pairs = (_cached_answer_key(), (SERVICE_TESTS.ASKER.private, SERVICE_TESTS.ASKER.key))
         for route in ("local", "pairing"):
-            for token in (TOKEN, "ghs-" + "a1_.b-" * 86):
+            for idx, token in enumerate((TOKEN, "ghs-" + "a1_.b-" * 86)):
                 with self.subTest(route=route, length=len(token)):
                     shutil.rmtree(self.private, True)
                     fake["token"] = token
-                    done = self.start(OPENWIZ_TOKEN_SERVICE_ROUTE=route)
+                    done = self.start(OPENWIZ_TOKEN_SERVICE_ROUTE=route, key_pair=pairs[idx])
                     self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
                     self.assertEqual(self.held()["token"], token)
                     self.assert_never_exposed(done, tokens=(token,))
@@ -571,8 +698,7 @@ class Fallback(Helper):
                 out_path.unlink()
             return case_log, case_private, result, out_text
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 4)) as pool:
-            outcomes = list(pool.map(lambda pair: run_case(pair[0], pair[1][1]), enumerate(items)))
+        outcomes = [run_case(index, item) for index, (_reason, item) in enumerate(items)]
 
         orig_log, orig_private = self.log, self.private
         try:
@@ -977,7 +1103,7 @@ class Review(Helper):
                 self.assertEqual(run.call_args.args[2]["GH_TOKEN"], TOKEN)
 
     def test_r13_a_reply_that_crosses_the_refresh_boundary_in_flight_is_refused(self):
-        self.answers(dict(answer(left=302), sleep=3))
+        self.answers(dict(answer(left=301), sleep=1.1))
         started = self.start()
         self.assert_fallback(started, "bad-answer")
 
@@ -1658,17 +1784,20 @@ class FinalRound(Helper):
         gated, gate = self.root / "gated", self.root / "gate"
         gated.mkdir(exist_ok=True)
         (gated / "room-cli").write_text(f'#!/bin/sh\n: > "{gate}.started"\n'
-                                        f'while [ ! -e "{gate}" ]; do sleep 0.05; done\n'
+                                        f'while [ ! -e "{gate}" ]; do sleep 0.01; done\n'
                                         f'exec "{self.bin}/room-cli" "$@"\n')
         (gated / "room-cli").chmod(0o755)
         full = dict(self.env, PATH=f"{gated}:{self.env['PATH']}")
-        minting = subprocess.Popen([sys.executable, "-I", str(HELPER), "start", *REQ], env=full,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with _key_pipe(_cached_answer_key()) as read_fd:
+            minting = subprocess.Popen(
+                [sys.executable, "-I", "-c", _REUSE_KEY_BOOT, str(read_fd), str(HELPER), "start", *REQ],
+                env=full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(read_fd,),
+            )
         self.addCleanup(minting.kill)
         deadline = time.monotonic() + 20
         while not Path(f"{gate}.started").exists():
             self.assertLess(time.monotonic(), deadline, "the mint reached the service")
-            time.sleep(0.05)
+            time.sleep(0.01)
         return minting, gate
 
     def test_r8_a_mint_in_flight_stores_or_revokes_its_answer(self):
@@ -1837,6 +1966,7 @@ class SnapshotByName(Helper):
 
     def loaded(self):
         helper = load_helper()
+        helper.one_time_key = _cached_answer_key
         private = helper.Private(self.env, create=True)
         self.addCleanup(os.close, private.fd)
         cache = helper.cache_name(self.WANTED)
@@ -1874,6 +2004,7 @@ class SnapshotByName(Helper):
         # fallback retired it, so the first run's saved path serves the later run's token.
         self.minted()
         helper = load_helper()
+        helper.one_time_key = _cached_answer_key
         refusing = self.api(status=401)
         env = dict(self.env, OPENWIZ_GITHUB_API_BASE=refusing.base())
         real, forced, seen = helper.secrets.token_hex, ["ab" * 8], {}
@@ -2461,20 +2592,7 @@ class ActionsRoute(unittest.TestCase):
                  "artifacts": [], "logs": [], "rate_hits": 0, "poll_count": 0, "run_pages": []}
         owner_repo = "synthetic-owner/private-ops"
         other_pub = SERVICE_TESTS.ASKER.key if mode == "unopenable" else None
-
-        def seal_to(token, key):
-            sealed = b""
-            for at in range(0, len(token), 318):
-                r, w = os.pipe()
-                os.write(w, key.encode())
-                os.close(w)
-                sealed += subprocess.run(
-                    ["/usr/bin/openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", f"/dev/fd/{r}",
-                     "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
-                     "-pkeyopt", "rsa_mgf1_md:sha256"],
-                    input=token[at:at + 318].encode(), stdout=subprocess.PIPE, check=True, pass_fds=(r,)).stdout
-                os.close(r)
-            return base64.b64encode(sealed).decode()
+        seal_to = _seal_token
 
         def make_zip(payload, filename="answer.json"):
             buf = io.BytesIO()
@@ -2717,10 +2835,17 @@ class ActionsRoute(unittest.TestCase):
         env, state = self.start_fake("backoff")
         private = self.helper.Private(env, create=True)
         self.addCleanup(os.close, private.fd)
-        with mock.patch.object(self.helper, "ACTIONS_POLL_S", 0.01):
+        sleeps = []
+        fake_time = types.SimpleNamespace(
+            monotonic=time.monotonic, time=time.time, gmtime=time.gmtime,
+            strftime=time.strftime, sleep=sleeps.append,
+        )
+        with mock.patch.object(self.helper, "ACTIONS_POLL_S", 0.01), \
+                mock.patch.object(self.helper, "time", fake_time):
             token, _ = self.helper.token_for(private, self.wanted, env)
         self.assertEqual(token, TOKEN)
         self.assertEqual(state["rate_hits"], 2)
+        self.assertEqual(sleeps, [0.0, 0.0])
         self.assertEqual(state["deleted"], [701])
 
     def test_actions_never_exposes_plaintext_token(self):
@@ -2740,6 +2865,7 @@ if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
     _cached_answer_key()
     SUPPORT.self_signed_tls("github.com")
+    SUPPORT.load_script(HELPER)
     SUPPORT.run_main(
         sys.modules[__name__],
         heavy=(

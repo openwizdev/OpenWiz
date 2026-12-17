@@ -40,6 +40,35 @@ HOOK = ("import json, runpy, sys\n"
         "sys.argv = sys.argv[2:]\n"
         "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 
+_AUDIT_LOG = [None]
+_AUDIT_HOOK_INSTALLED = False
+
+
+def _audit_hook(event, args):
+    log = _AUDIT_LOG[0]
+    if log is None:
+        return
+    row = ([str(a) for a in args[1]] if event in ("subprocess.Popen", "os.exec", "os.posix_spawn") else
+           ["SELECTOR", event] if event == "urllib.Request" or (
+               event == "open" and str(args[0]).endswith("private-key.pem")) else None)
+    if row is not None:
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(json.dumps(row) + "\n")
+
+
+@contextmanager
+def selector_audit(log):
+    global _AUDIT_HOOK_INSTALLED
+    if not _AUDIT_HOOK_INSTALLED:
+        sys.addaudithook(_audit_hook)
+        _AUDIT_HOOK_INSTALLED = True
+    prev = _AUDIT_LOG[0]
+    _AUDIT_LOG[0] = log
+    try:
+        yield
+    finally:
+        _AUDIT_LOG[0] = prev
+
 
 def request(*repositories):
     return {"schema": "openwiz.token-service.v1", "kind": "request", "requester": "builder-2661",
@@ -117,8 +146,11 @@ class SelectorTests(unittest.TestCase):
             key.chmod(0o600)
             (state / "service/app/app.json").write_text(json.dumps({"app_id": app_id}))
             (state / "service/app/app.json").chmod(0o600)
-            subprocess.run(["python3", "-I", str(SERVICE), "start", "--state-dir", str(state)],
-                           check=True, capture_output=True)
+            started = SUPPORT.run_cli(
+                SERVICE, ["start", "--state-dir", str(state)], text=True,
+                on_error=lambda mod, _exc: mod.answer(mod.refusal("unavailable"), 1),
+            )
+            self.assertEqual(started.returncode, 0, started.stderr)
             self.states[name] = state
             self.keys.append(key)
         self.default = self.root / "default-state"
@@ -131,13 +163,45 @@ class SelectorTests(unittest.TestCase):
         self.config.write_text(value if isinstance(value, str) else json.dumps(value))
         self.config.chmod(mode)
 
-    def select(self, url, message):
+    def select(self, url, message, *, real_subprocess=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith("OPENWIZ_")}
         env.update(OPENWIZ_APP_SELECT_CONFIG=str(self.config), OPENWIZ_STATE_DIR=str(self.default),
                    OPENWIZ_SYNTHETIC_GITHUB="1")
-        done = subprocess.run(["python3", "-I", "-c", HOOK, str(self.argv_log), str(SELECTOR), "mint",
-                               "--api-base", url], input=json.dumps(message), capture_output=True, text=True,
-                              timeout=60, env=env)
+        if real_subprocess:
+            done = subprocess.run(["python3", "-I", "-c", HOOK, str(self.argv_log), str(SELECTOR), "mint",
+                                   "--api-base", url], input=json.dumps(message), capture_output=True, text=True,
+                                  timeout=60, env=env)
+        else:
+            @contextmanager
+            def patch_selector(mod):
+                real_run = mod.subprocess.run
+
+                def run_service(cmd, *args, **kwargs):
+                    if len(cmd) >= 3 and str(cmd[2]) == str(SERVICE):
+                        with open(self.argv_log, "a", encoding="utf-8") as out:
+                            out.write(json.dumps([str(a) for a in cmd]) + "\n")
+                        with selector_audit(None):
+                            res = SUPPORT.run_cli(
+                                SERVICE, [str(a) for a in cmd[3:]], stdin=kwargs.get("input"), text=False,
+                                on_error=lambda m, _e: m.answer(m.refusal("unavailable"), 1),
+                            )
+                        if res.stderr:
+                            sys.stderr.buffer.write(res.stderr)
+                        return res
+                    return real_run(cmd, *args, **kwargs)
+
+                mod.subprocess.run = run_service
+                try:
+                    with selector_audit(self.argv_log):
+                        yield
+                finally:
+                    mod.subprocess.run = real_run
+
+            done = SUPPORT.run_cli(
+                SELECTOR, ["mint", "--api-base", url], env=env, stdin=json.dumps(message), text=True,
+                on_error=lambda mod, _exc: mod.service.answer(mod.service.refusal("unavailable"), 1),
+                patch=patch_selector,
+            )
         self.outputs += [done.stdout, done.stderr]
         return done
 
@@ -198,7 +262,7 @@ class SelectorTests(unittest.TestCase):
     def test_named_uses_exactly_the_named_app(self):
         self.configure({"state_dir": str(self.states["b"])})
         with fake_github() as (url, calls):
-            self.assert_minted_by(self.select(url, request("synthetic-owner/shared")), url, "b")
+            self.assert_minted_by(self.select(url, request("synthetic-owner/shared"), real_subprocess=True), url, "b")
             self.assertEqual({c[2] for c in calls}, {1002}, "the other App is never asked")
         self.assertEqual((len(self.logged("a")), len(self.logged("b"))), (0, 1))
 
@@ -262,8 +326,31 @@ class SelectorTests(unittest.TestCase):
             self.assert_refused(self.select(url, request("synthetic-owner/alpha")), calls, 1, "unavailable")
 
 
+class AuditHookTests(unittest.TestCase):
+    def test_in_process_selector_audit_catches_planted_key_open_and_urllib(self):
+        import urllib.request
+
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, "selector_audit"), "test_app_select must expose selector_audit")
+        with tempfile.TemporaryDirectory(prefix="openwiz-audit-unit-") as tmp:
+            root = Path(tmp)
+            log, key = root / "argv.jsonl", root / "private-key.pem"
+            key.write_text("synthetic\n", encoding="utf-8")
+            with mod.selector_audit(log):
+                key.read_text(encoding="utf-8")
+                with urllib.request.urlopen("data:text/plain,synthetic") as resp:
+                    resp.read()
+                with mod.selector_audit(None):
+                    key.read_text(encoding="utf-8")
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows, [["SELECTOR", "open"], ["SELECTOR", "urllib.Request"]])
+
+
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
+    if hasattr(SUPPORT, "load_script"):
+        SUPPORT.load_script(SERVICE)
+        SUPPORT.load_script(SELECTOR)
     SUPPORT.run_main(
         sys.modules[__name__],
         heavy=(
