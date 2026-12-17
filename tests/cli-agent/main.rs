@@ -23,6 +23,7 @@ mod place;
 
 mod context;
 mod context_loads;
+mod doctor;
 mod fake_loops;
 mod github_token;
 mod init;
@@ -52,7 +53,9 @@ mod roster_contract;
 mod settings;
 mod settings_set;
 mod settings_undo;
+mod status;
 mod ui;
+mod update;
 mod usage;
 mod version;
 
