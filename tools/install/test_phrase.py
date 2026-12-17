@@ -548,6 +548,15 @@ class InstallPhrase(unittest.TestCase):
         guide = (ROOT / 'docs/install.md').read_text(encoding='utf-8')
         self.assertGreaterEqual(tuple(map(int, version.split('.'))), (0, 7, 0))
         self.assertEqual(arm64_doc_failures(guide, version), [])
+        for target in ('32-bit ARM', '32-bit ARM Linux', 'armv7'):
+            with self.subTest(valid=target):
+                valid = guide + f'The install skill refuses {target}.\n'
+                self.assertEqual(arm64_doc_failures(valid, '0.7.0'), [])
+        for target in ('ARM64', 'aarch64', 'ARM Linux'):
+            with self.subTest(stale=target):
+                refusal = guide + f'The install skill refuses {target}.\n'
+                failures = arm64_doc_failures(refusal, '0.7.0')
+                self.assertTrue(any('turns ARM Linux away' in item for item in failures), failures)
         stale = (guide + '\nOn ARM64 Linux, install by following [What happens, in order](#what-happens-in-order) '
                  'below for now, because the install skill your agent follows still turns ARM Linux away.\n')
         for newer in ('0.7.0', '0.10.0', '1.0.0'):
