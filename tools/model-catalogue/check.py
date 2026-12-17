@@ -148,13 +148,60 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def commit_local(repo, added):
-    for args in (
-        ["checkout", "-B", BRANCH],
-        ["add", str(TARGET_REL)],
-        ["commit", "-m", f"chore(models): add {', '.join(added)} to model catalogue"],
-    ):
-        subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+def git_run(repo, *args, check=True):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def ref_exists(repo, ref):
+    return git_run(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0
+
+
+def is_ancestor(repo, ancestor, descendant):
+    return git_run(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
+
+
+def existing_branch_ref(repo):
+    remote_ref = f"refs/remotes/origin/{BRANCH}"
+    local_ref = f"refs/heads/{BRANCH}"
+    has_remote = ref_exists(repo, remote_ref)
+    has_local = ref_exists(repo, local_ref)
+    if has_remote and has_local:
+        candidate = local_ref if is_ancestor(repo, remote_ref, local_ref) else remote_ref
+    elif has_remote:
+        candidate = remote_ref
+    elif has_local:
+        candidate = local_ref
+    else:
+        return None
+    if ref_exists(repo, "HEAD") and is_ancestor(repo, candidate, "HEAD"):
+        return None
+    return candidate
+
+
+def read_catalogue(repo, target, base_ref):
+    if base_ref is None:
+        if not target.is_file():
+            raise Refused(f"missing {TARGET_REL}")
+        return target.read_text(encoding="utf-8")
+    res = git_run(repo, "show", f"{base_ref}:{TARGET_REL.as_posix()}", check=False)
+    if res.returncode != 0:
+        raise Refused(f"missing {TARGET_REL} on {base_ref}")
+    return res.stdout
+
+
+def commit_local(repo, target, after, added, base_ref=None):
+    checkout = ["checkout", "-B", BRANCH]
+    if base_ref is not None:
+        checkout.append(base_ref)
+    git_run(repo, *checkout)
+    write_atomic(target, after)
+    git_run(repo, "add", str(TARGET_REL))
+    git_run(repo, "commit", "-m", f"chore(models): add {', '.join(added)} to model catalogue")
 
 
 def main():
@@ -166,19 +213,19 @@ def main():
 
     repo = Path(args.repo).resolve()
     target = repo / TARGET_REL
-    if not target.is_file():
-        raise Refused(f"missing {TARGET_REL}")
-    before = target.read_text(encoding="utf-8")
-    match, existing = parse_existing(before)
     incoming = load_input(args.input_path)
+    base_ref = existing_branch_ref(repo) if args.commit else None
+    before = read_catalogue(repo, target, base_ref)
+    match, existing = parse_existing(before)
     merged, added = merge_catalogue(existing, incoming)
     after = before[: match.start(2)] + render_entries(merged) + before[match.end(2) :]
     if not added or after == before:
         print(json.dumps({"changed": False, "added": [], "branch": BRANCH, "title": "", "body": ""}))
         return
-    write_atomic(target, after)
     if args.commit:
-        commit_local(repo, added)
+        commit_local(repo, target, after, added, base_ref=base_ref)
+    else:
+        write_atomic(target, after)
     title = f"chore(models): update model catalogue ({len(added)} added)"
     body = "Adds newly published models to OpenWiz's built-in catalogue:\n\n" + "\n".join(
         f"- `{m}`" for m in added
