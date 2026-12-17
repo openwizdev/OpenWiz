@@ -544,25 +544,30 @@ fn plant_home_token_fifos(home: &Path, leak: &str) -> [PathBuf; 3] {
     fifo_paths
 }
 
-fn run_init_with_home_token_fifo_trap(installed: &Installed, leak: &str) -> Output {
-    let home = installed.root.join("home");
-    let fifo_paths = plant_home_token_fifos(&home, leak);
-    let trap = HomeTokenFifoTrap::start(&fifo_paths);
-
-    let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+fn assert_home_token_fifos_unopened<T>(fifo_paths: &[PathBuf], action: impl FnOnce() -> T) -> T {
+    let trap = HomeTokenFifoTrap::start(fifo_paths);
+    let result = action();
     let opened = trap
         .finish()
         .unwrap_or_else(|err| panic!("{HOME_TOKEN_FIFO_CATCHES}: {err}"));
+    assert!(
+        opened.is_empty(),
+        "{HOME_TOKEN_FIFO_CATCHES}: {HOME_TOKEN_OPENED_MSG}: {opened:?}"
+    );
+    result
+}
 
+fn run_init_with_home_token_fifo_trap(installed: &Installed, leak: &str) -> Output {
+    let home = installed.root.join("home");
+    let fifo_paths = plant_home_token_fifos(&home, leak);
+    let out = assert_home_token_fifos_unopened(&fifo_paths, || {
+        installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"])
+    });
     assert_eq!(
         out.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        opened.is_empty(),
-        "{HOME_TOKEN_FIFO_CATCHES}: {HOME_TOKEN_OPENED_MSG}: {opened:?}"
     );
     out
 }
@@ -586,29 +591,45 @@ fn init_login_check_never_opens_planted_home_token_files() {
     assert!(!text.contains(leak));
 }
 
+struct ScratchHome(PathBuf);
+
+impl ScratchHome {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("openwiz-init-fifo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        dirs::private_dir_all(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn init_credential_fifo_trap_fails_fast_when_planted_token_file_is_opened() {
     let catches = "catches: credential FIFO cleanup hanging indefinitely when a planted credential file is opened instead of failing fast on the credential-open assertion";
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let installed = Installed::new("logins-home-trap-planted-read", true);
+    let scratch = ScratchHome::new("planted-read");
     let leak = "syn-planted-home-token-read-probe";
-    let netrc = installed.root.join("home/.netrc");
-    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
-    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
-    write_exec(
-        &installed.root.join("bin/claude"),
-        "#!/usr/bin/python3 -I\nimport os, sys\nwith open(os.path.join(os.environ['HOME'], '.claude', '.credentials.json'), 'r', encoding='utf-8') as f:\n    f.read()\nsys.exit(0)\n",
-    );
+    let netrc = scratch.0.join(".netrc");
+    let fifo_paths = plant_home_token_fifos(&scratch.0, leak);
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = run_init_with_home_token_fifo_trap(&installed, leak);
+            assert_home_token_fifos_unopened(&fifo_paths, || {
+                assert_eq!(fs::read_to_string(&fifo_paths[1]).unwrap(), "");
+            });
         }));
         let netrc_after = fs::read_to_string(&netrc).ok();
         let _ = tx.send((outcome, netrc_after));
+        drop(scratch);
     });
 
     let (outcome, netrc_after) = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
@@ -636,18 +657,66 @@ fn init_credential_fifo_trap_fails_fast_when_planted_token_file_is_opened() {
 }
 
 #[test]
+fn init_credential_fifo_trap_catches_planted_read_from_openwiz_init() {
+    let catches = "catches: credential FIFO trap failing to catch or hanging on a real openwiz init login probe that reads a planted credential file";
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let installed = Installed::new("logins-home-trap-init-read", true);
+    let leak = "syn-planted-home-token-init-probe";
+    let netrc = installed.root.join("home/.netrc");
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+    write_exec(
+        &installed.root.join("bin/claude"),
+        "#!/bin/sh\ncat \"$HOME/.claude/.credentials.json\" >/dev/null\nexit 0\n",
+    );
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_init_with_home_token_fifo_trap(&installed, leak);
+        }));
+        let netrc_after = fs::read_to_string(&netrc).ok();
+        let _ = tx.send((outcome, netrc_after));
+    });
+
+    let (outcome, netrc_after) = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| {
+        panic!(
+            "{catches}: end-to-end credential FIFO trap hung past 30s without reaching the credential-open assertion"
+        )
+    });
+    let payload = outcome.expect_err(&format!(
+        "{catches}: planted read of .claude/.credentials.json during openwiz init was not caught"
+    ));
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(HOME_TOKEN_OPENED_MSG) && message.contains(".credentials.json"),
+        "{catches}: unexpected panic message: {message}"
+    );
+    assert_eq!(
+        netrc_after.as_deref(),
+        Some("password syn-planted-home-token-init-probe\n"),
+        "{catches}: unrelated .netrc file was modified or lost"
+    );
+}
+
+#[test]
 fn init_credential_fifo_trap_bounds_repeated_reads_empty_and_missing_paths() {
     let catches = "catches: credential FIFO trap hanging on repeated reads, empty watch lists, or missing FIFOs, or corrupting unrelated files on retry";
     use std::time::Duration;
 
-    let installed = Installed::new("logins-home-trap-edges", true);
-    let home = installed.root.join("home");
+    let scratch = ScratchHome::new("edges");
+    let home = &scratch.0;
     let leak = "syn-planted-home-token-edges";
 
     let empty_trap = HomeTokenFifoTrap::start(&[]);
     assert_eq!(empty_trap.finish().unwrap(), Vec::<PathBuf>::new());
 
-    fs::create_dir_all(&home).unwrap();
     let netrc = home.join(".netrc");
     let expected_netrc = format!("password {leak}\n");
     fs::write(&netrc, &expected_netrc).unwrap();
@@ -662,7 +731,7 @@ fn init_credential_fifo_trap_bounds_repeated_reads_empty_and_missing_paths() {
     );
     assert_eq!(fs::read_to_string(&netrc).unwrap(), expected_netrc);
 
-    let fifo_paths = plant_home_token_fifos(&home, leak);
+    let fifo_paths = plant_home_token_fifos(home, leak);
     let trap = HomeTokenFifoTrap::start(&fifo_paths);
     assert_eq!(fs::read_to_string(&fifo_paths[0]).unwrap(), "");
     assert_eq!(fs::read_to_string(&fifo_paths[0]).unwrap(), "");
