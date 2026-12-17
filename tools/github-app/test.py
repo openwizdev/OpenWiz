@@ -37,6 +37,11 @@ def _load_support():
 
 
 SUPPORT = _load_support()
+_TOKEN_ERR = lambda _m, _e: (print(
+    "App token refused: check PC state permissions, App installation and GitHub availability.", file=sys.stderr), 1)[1]
+_SETUP_ERR = lambda _m, _e: (print(
+    "App setup refused: check state permissions and GitHub availability. Existing keys are never overwritten.",
+    file=sys.stderr), 1)[1]
 PERMISSIONS = {name: "read" for name in (
     "metadata", "contents", "issues", "pull_requests", "checks", "actions")}
 SERVICE = dict(PERMISSIONS, contents="write", issues="write", pull_requests="write")
@@ -221,31 +226,14 @@ class KeyFixture(unittest.TestCase):
 
     def token(self, endpoint, device_now=None, env=None):
         self.assertTrue((HERE / "mint-token.py").is_file())
-        command = ["python3", str(HERE / "mint-token.py")]
-        if device_now is not None:
-            bootstrap = """
-import datetime
-from pathlib import Path
-import runpy
-import sys
-from unittest.mock import patch
-script, instant, *args = sys.argv[1:]
-fixed = datetime.datetime.fromisoformat(instant)
-class DeviceClock(datetime.datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
-sys.path.insert(0, str(Path(script).parent))
-sys.argv = [script, *args]
-with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fixed.timestamp()):
-    runpy.run_path(script, run_name="__main__")
-"""
-            command = ["python3", "-c", bootstrap, str(HERE / "mint-token.py"), device_now]
-        return subprocess.run(command + [
-            "--state-dir", str(self.state), "--installation-id", "2002", "--api-base", endpoint,
-            "--repository", "synthetic-owner/work"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
-            env=env or {k: v for k, v in os.environ.items() if not k.startswith("OPENWIZ_GITHUB_APP_")})
+        clock = datetime.fromisoformat(device_now.replace("Z", "+00:00")).timestamp() if device_now is not None else None
+        return SUPPORT.run_cli(
+            HERE / "mint-token.py",
+            ["--state-dir", str(self.state), "--installation-id", "2002", "--api-base", endpoint,
+             "--repository", "synthetic-owner/work"],
+            env=env or {k: v for k, v in os.environ.items() if not k.startswith("OPENWIZ_GITHUB_APP_")},
+            text=False, clock=clock, on_error=_TOKEN_ERR,
+        )
 
 
 class TokenTests(KeyFixture):
@@ -361,10 +349,12 @@ class ReadProfileTests(KeyFixture):
         env = {k: v for k, v in os.environ.items() if not k.startswith("OPENWIZ_GITHUB_APP_")}
         if mode is not None:
             env["OPENWIZ_GITHUB_APP_MODE"] = mode
-        return subprocess.run(["python3", str(HERE / "mint-token.py"), "--state-dir", str(self.state),
-                               "--installation-id", "2002", "--api-base", endpoint,
-                               *[a for r in repositories for a in ("--repository", r)]],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, env=env)
+        return SUPPORT.run_cli(
+            HERE / "mint-token.py",
+            ["--state-dir", str(self.state), "--installation-id", "2002", "--api-base", endpoint,
+             *[a for r in repositories for a in ("--repository", r)]],
+            env=env, text=False, on_error=_TOKEN_ERR,
+        )
 
     def test_no_repository_refuses_without_any_request(self):
         with fake_github(self.pem) as (endpoint, calls, _behavior):
@@ -636,11 +626,16 @@ class Form(HTMLParser):
 
 
 class SetupTests(KeyFixture):
+    def run_setup(self, *args, tool=HERE, env=None):
+        if tool != HERE:
+            return subprocess.run(["python3", str(tool / "setup.py"), *args],
+                                  capture_output=True, timeout=10, env=env)
+        return SUPPORT.run_cli(HERE / "setup.py", list(args), env=env, text=False, on_error=_SETUP_ERR)
+
     def preview(self, endpoint, repo=("--repo", "synthetic-owner/synthetic-repo"), tool=HERE, extra=(),
                 phase="proposed"):
-        result = subprocess.run([
-            "python3", str(tool / "setup.py"), "--state-dir", str(self.state),
-            "--api-base", endpoint, "--port", "0", *repo, *extra], capture_output=True, timeout=10)
+        result = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                *repo, *extra, tool=tool)
         self.assertEqual(result.returncode, 0, result.stderr)
         operation = json.loads(result.stdout)
         self.assertEqual((operation["kind"], operation["phase"]), ("connect_app", phase))
@@ -742,10 +737,9 @@ class SetupTests(KeyFixture):
         for flag, value in cases:
             with self.subTest(flag=flag, value=value), fake_github(self.pem) as (endpoint, calls, _behavior):
                 tool = HERE if flag else self.clone(value)
-                result = subprocess.run(
-                    ["python3", str(tool / "setup.py"), "--state-dir", str(self.state),
-                     "--api-base", endpoint, "--port", "0", *([flag, value] if flag else [])],
-                    capture_output=True, timeout=10)
+                result = self.run_setup(
+                    "--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                    *([flag, value] if flag else []), tool=tool)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
                 self.assertEqual(calls, [])
@@ -879,17 +873,13 @@ class SetupTests(KeyFixture):
             self.assert_no_key(line, stdout, stderr)
 
     def test_existing_key_is_never_overwritten(self):
-        result = subprocess.run(["python3", str(HERE / "setup.py"),
-                                 "--state-dir", str(self.state),
-                                 "--repo", "synthetic-owner/synthetic-repo"],
-                                capture_output=True, timeout=10)
+        result = self.run_setup("--state-dir", str(self.state), "--repo", "synthetic-owner/synthetic-repo")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing new is registered", " ".join(json.loads(result.stdout)["effects"]))
         self.assertEqual(self.key.read_bytes(), self.pem)
         self.assert_no_key(result.stdout, result.stderr)
         self.config.unlink()
-        result = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                 "--repo", "synthetic-owner/synthetic-repo"], capture_output=True, timeout=10)
+        result = self.run_setup("--state-dir", str(self.state), "--repo", "synthetic-owner/synthetic-repo")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.key.read_bytes(), self.pem)
 
@@ -921,10 +911,8 @@ class SetupTests(KeyFixture):
             self.assertEqual([(o["phase"]) for o in self.setup_state()["operations"]], ["uncertain"])
             self.assertFalse(self.key.exists())
             for extra in ((), ("--yes", "--operation", self.operation)):
-                result = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                         "--api-base", endpoint, "--port", "0",
-                                         "--repo", "synthetic-owner/synthetic-repo", *extra],
-                                        capture_output=True, timeout=10)
+                result = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                        "--repo", "synthetic-owner/synthetic-repo", *extra)
                 self.assertEqual(result.returncode, 6, result.stderr)
                 self.assertIn(self.operation.encode(), result.stderr)
                 self.assertEqual(result.stdout, b"")
@@ -1030,10 +1018,8 @@ class SetupTests(KeyFixture):
             for extra in (("--after-uncertain", first),
                           ("--after-uncertain", first, "--yes", "--operation", second),
                           ("--after-uncertain", second, "--yes", "--operation", second)):
-                result = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                         "--api-base", endpoint, "--port", "0",
-                                         "--repo", "synthetic-owner/synthetic-repo", *extra],
-                                        capture_output=True, timeout=10)
+                result = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                        "--repo", "synthetic-owner/synthetic-repo", *extra)
                 self.assertNotEqual(result.returncode, 0, extra)
                 self.assertEqual(result.stdout, b"", extra)
             self.assertEqual(len(calls), converted, "no further conversion request")
@@ -1088,9 +1074,8 @@ class SetupTests(KeyFixture):
             _, stderr = process.communicate(timeout=10)
             self.assertEqual(process.returncode, 0, stderr)
             done = len(calls)
-            retry = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                    "--api-base", endpoint, "--port", "0", "--repo", "synthetic-owner/synthetic-repo",
-                                    *after, "--yes", "--operation", recovery], capture_output=True, timeout=10)
+            retry = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                   "--repo", "synthetic-owner/synthetic-repo", *after, "--yes", "--operation", recovery)
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual(json.loads(retry.stdout)["operation_id"], recovery)
             self.assertEqual(json.loads(retry.stdout)["phase"], "applied")
@@ -1110,9 +1095,8 @@ class SetupTests(KeyFixture):
             operations = self.setup_state()["operations"]
             self.assertEqual(len(operations), 64)
             self.assertIn((lost, "uncertain"), [(o["operation_id"], o["phase"]) for o in operations])
-            result = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                     "--api-base", endpoint, "--port", "0",
-                                     "--repo", "synthetic-owner/synthetic-repo"], capture_output=True, timeout=10)
+            result = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                    "--repo", "synthetic-owner/synthetic-repo")
             self.assertEqual(result.returncode, 6, result.stderr)
             def fill(value):
                 value["operations"] = [dict(o, phase="uncertain", operation_id=f"{n:032x}")
@@ -1150,9 +1134,8 @@ class SetupTests(KeyFixture):
                 {"installation_id": "2002", "setup_action": "install", "state": state})).read()
             process.communicate(timeout=10)
             done = len(calls)
-            retry = subprocess.run(["python3", str(HERE / "setup.py"), "--state-dir", str(self.state),
-                                    "--api-base", endpoint, "--port", "0", "--repo", "synthetic-owner/synthetic-repo",
-                                    "--yes", "--operation", self.operation], capture_output=True, timeout=10)
+            retry = self.run_setup("--state-dir", str(self.state), "--api-base", endpoint, "--port", "0",
+                                   "--repo", "synthetic-owner/synthetic-repo", "--yes", "--operation", self.operation)
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual(json.loads(retry.stdout)["phase"], "applied")
             self.assertEqual(self.preview(endpoint, phase="applied")["operation_id"], self.operation)
@@ -1257,8 +1240,10 @@ class AgentSetupTests(KeyFixture):
         return env if app_id is None else dict(env, OPENWIZ_GITHUB_APP_ID=app_id)
 
     def agent_run(self, endpoint, extra=(), account=("--agent-for", "synthetic-owner"), env=None, store=True):
-        return subprocess.run(self.command(endpoint, extra, account, store), capture_output=True, timeout=10,
-                              env=env or self.env)
+        cmd = self.command(endpoint, extra, account, store)
+        if getattr(self, "tool", HERE) != HERE:
+            return subprocess.run(cmd, capture_output=True, timeout=10, env=env or self.env)
+        return SUPPORT.run_cli(HERE / "setup.py", cmd[2:], env=env or self.env, text=False, on_error=_SETUP_ERR)
 
     def agent_preview(self, endpoint, account=("--agent-for", "synthetic-owner"), env=None, store=True):
         result = self.agent_run(endpoint, (), account, env, store)
@@ -1864,25 +1849,10 @@ class AgentTokenTests(KeyFixture):
                 **{k: os.environ[k] for k in ("HOME", "LANG") if k in os.environ}, **(env or {})}
         args = ["--state-dir", str(self.state), "--installation-id", "2002", "--api-base", endpoint,
                 *[a for r in repositories for a in ("--repository", r)], *extra]
-        if now is None:
-            command = ["python3", "-I", str(HERE / script), *args]
-        else:
-            command = ["python3", "-c", """
-import datetime, runpy, sys
-from pathlib import Path
-from unittest.mock import patch
-script, instant, *args = sys.argv[1:]
-fixed = datetime.datetime.fromtimestamp(float(instant), datetime.timezone.utc)
-class DeviceClock(datetime.datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
-sys.path.insert(0, str(Path(script).parent))
-sys.argv = [script, *args]
-with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fixed.timestamp()):
-    runpy.run_path(script, run_name="__main__")
-""", str(HERE / script), str(now), *args]
-        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, env=base)
+        return SUPPORT.run_cli(
+            HERE / script, args, env=base, text=False,
+            clock=float(now) if now is not None else None, on_error=_TOKEN_ERR,
+        )
 
     def assert_hidden(self, token, *outputs):
         log = self.openssl_log.read_bytes() if self.openssl_log.exists() else b""
@@ -2208,6 +2178,9 @@ class SuiteSpeedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
+    if hasattr(SUPPORT, "load_script"):
+        for _script in ("setup.py", "mint-token.py", "refresh-token.py", "pr-opener.py"):
+            SUPPORT.load_script(HERE / _script)
     sys.path.insert(0, str(HERE))
     from test_pr_opener import PrOpenerTests  # noqa: F401 -- discovered by unittest.main()
     SUPPORT.run_main(sys.modules[__name__], verbosity=2)
