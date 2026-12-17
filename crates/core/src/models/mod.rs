@@ -74,6 +74,54 @@ impl Family {
     }
 }
 
+pub struct CatalogueEntry {
+    pub provider: &'static str,
+    pub model: &'static str,
+    pub display_name: &'static str,
+    pub efforts: &'static [&'static str],
+}
+
+pub const MODEL_CATALOGUE: &[CatalogueEntry] = &[
+    CatalogueEntry {
+        provider: "claude-code",
+        model: "claude-opus-5-5",
+        display_name: "Opus 5.5",
+        efforts: &["low", "medium", "high", "max"],
+    },
+    CatalogueEntry {
+        provider: "claude-code",
+        model: "claude-sonnet-5-5",
+        display_name: "Sonnet 5.5",
+        efforts: &["low", "medium", "high", "max"],
+    },
+    CatalogueEntry {
+        provider: "claude-code",
+        model: "claude-fable-1",
+        display_name: "Fable 1",
+        efforts: &["low", "medium", "high", "max"],
+    },
+    CatalogueEntry {
+        provider: "claude-code",
+        model: "claude-haiku-4-5",
+        display_name: "Haiku 4.5",
+        efforts: &["low", "medium", "high"],
+    },
+    CatalogueEntry {
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        display_name: "Sol 6.2",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+];
+
+pub fn model_display_name(model: &str) -> &str {
+    MODEL_CATALOGUE
+        .iter()
+        .find(|entry| entry.model == model)
+        .map(|entry| entry.display_name)
+        .unwrap_or(model)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Names {
     pub harness: String,
@@ -114,12 +162,7 @@ impl Choice {
             "codex" => "Codex",
             other => other,
         };
-        let name = match model {
-            "claude-opus-5-5" => "Opus 5.5",
-            "claude-sonnet-5-5" => "Sonnet 5.5",
-            "gpt-6.2-sol" => "Sol 6.2",
-            other => other,
-        };
+        let name = model_display_name(model);
         let mut level = effort.to_owned();
         level[..1].make_ascii_uppercase();
         Some(Choice::new(

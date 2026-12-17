@@ -8,12 +8,12 @@ use openwiz_core::limits::READ_TIMEOUT;
 use openwiz_core::models::write::{Asked, RowOutcome, set};
 use openwiz_core::models::{
     Choice, FLEET_FILE, Family, Form, From, Pick, Role, RoleRead, SETTINGS_FILE, SNAPSHOT_FILE,
-    Show, SpawnFlags, read, read_settings,
+    Show, SpawnFlags, is_id, is_model_id, read, read_settings,
 };
 use openwiz_core::new_thread::operation::NewThreadClient;
 use openwiz_core::new_thread::options::{
-    CloudOptions, J255_CLAUDE_MODEL, J255_CODEX_MODEL, J255_EFFORT, OptionsSource, OptionsState,
-    cloud_options, local_options,
+    CloudOptions, J255_CLAUDE_MODEL, J255_CODEX_MODEL, J255_EFFORT, LocalHarnessModels,
+    ModelOption, OptionsSource, OptionsState, cloud_options, local_options_from_harnesses,
 };
 use openwiz_core::ops::Clock;
 use rustix::fd::{AsFd, OwnedFd};
@@ -155,6 +155,14 @@ fn saved_host() -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn find_program(path: Option<&std::ffi::OsStr>, program: &str) -> Option<PathBuf> {
+    std::env::split_paths(path?).find_map(|dir| {
+        let candidate = dir.join(program);
+        (candidate.is_file() && rustix::fs::access(&candidate, Access::EXEC_OK).is_ok())
+            .then_some(candidate)
+    })
+}
+
 fn read_options(
     client: &dyn NewThreadClient,
     clock: &dyn Clock,
@@ -166,15 +174,17 @@ fn read_options(
         .is_some_and(|name| name != "cloud")
     {
         let path = std::env::var_os("PATH");
-        let installed = |program: &str| {
-            path.as_ref().is_some_and(|path| {
-                std::env::split_paths(path).any(|dir| {
-                    let candidate = dir.join(program);
-                    candidate.is_file() && rustix::fs::access(&candidate, Access::EXEC_OK).is_ok()
-                })
-            })
+        let claude_installed = find_program(path.as_deref(), "claude").is_some();
+        let codex = match find_program(path.as_deref(), "codex") {
+            None => LocalHarnessModels::NotInstalled,
+            Some(program) => {
+                match read_codex_catalogue(&program).and_then(|b| parse_codex_model_list(&b)) {
+                    Some(models) => LocalHarnessModels::Reported(models),
+                    None => LocalHarnessModels::ReadFailed,
+                }
+            }
         };
-        return local_options(installed("claude"), installed("codex"), clock.now());
+        return local_options_from_harnesses(claude_installed, codex, clock.now());
     }
     read_cloud_options(client, clock)
 }
@@ -328,7 +338,9 @@ fn run_form(
             let current = text.and_then(|text| read_fleet(&text).ok());
             let snapshot = snapshot(&options, current.as_ref());
             let offered = matches!(options.state, OptionsState::Offered);
-            let saved = save && offered;
+            let incomplete_local =
+                options.source == Some(OptionsSource::Local) && !options.unavailable.is_empty();
+            let saved = save && offered && !incomplete_local;
             let written = match agents {
                 Some(agents) if saved => {
                     let text = document(&snapshot);
@@ -924,6 +936,142 @@ pub type AclLister<'a> = &'a dyn Fn(&Path) -> std::io::Result<std::process::Outp
 struct AclCheck<'a> {
     lister: AclLister<'a>,
     dir: PathBuf,
+}
+
+const CODEX_CATALOGUE_REQUEST: &[u8] = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"openwiz","version":"0.2.0"}}}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","method":"initialized"}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}"#,
+    "\n",
+)
+.as_bytes();
+const CODEX_CATALOGUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const MAX_CODEX_CATALOGUE_STDOUT: usize = 524_288;
+
+fn spawn_codex_catalogue(codex: &Path) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(codex)
+        .arg("app-server")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+
+fn read_codex_catalogue(codex: &Path) -> Option<Vec<u8>> {
+    let mut child = spawn_codex_catalogue(codex).ok()?;
+    let stdout = child.stdout.take()?;
+    let mut stdin = child.stdin.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take((MAX_CODEX_CATALOGUE_STDOUT + 1) as u64);
+        let mut chunk = [0u8; 4096];
+        let mut line_start = 0;
+        let mut found = None;
+        while let Ok(n) = limited.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MAX_CODEX_CATALOGUE_STDOUT {
+                found = None;
+                break;
+            }
+            while let Some(rel) = buf[line_start..].iter().position(|&b| b == b'\n') {
+                let line = &buf[line_start..line_start + rel];
+                line_start += rel + 1;
+                if is_codex_model_list_reply(line) {
+                    found = Some(line.to_vec());
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_none()
+            && buf.len() <= MAX_CODEX_CATALOGUE_STDOUT
+            && line_start < buf.len()
+            && is_codex_model_list_reply(&buf[line_start..])
+        {
+            found = Some(buf[line_start..].to_vec());
+        }
+        let _ = tx.send(found);
+    });
+    let _ = stdin.write_all(CODEX_CATALOGUE_REQUEST);
+    let _ = stdin.flush();
+    let result = rx.recv_timeout(CODEX_CATALOGUE_TIMEOUT).ok().flatten();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    if result.is_some() {
+        let _ = reader.join();
+    }
+    result
+}
+
+fn is_codex_model_list_reply(line: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(line)
+        .ok()
+        .is_some_and(|v| v.get("id") == Some(&json!(2)))
+}
+
+fn parse_codex_model_list(bytes: &[u8]) -> Option<Vec<ModelOption>> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if value.get("id") != Some(&json!(2)) || value.get("error").is_some() {
+        return None;
+    }
+    let result = value.get("result")?.as_object()?;
+    let rows = result
+        .get("data")
+        .or_else(|| result.get("models"))?
+        .as_array()?;
+    let mut out = Vec::new();
+    for row in rows {
+        let obj = row.as_object()?;
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| obj.get("id").and_then(Value::as_str))?;
+        if model.len() > 128 || !is_model_id(model) {
+            continue;
+        }
+        let mut efforts = Vec::new();
+        if let Some(list) = obj
+            .get("supportedReasoningEfforts")
+            .or_else(|| obj.get("efforts"))
+            .and_then(Value::as_array)
+        {
+            for item in list {
+                let level = item
+                    .as_str()
+                    .or_else(|| item.get("reasoningEffort").and_then(Value::as_str))
+                    .or_else(|| item.get("effort").and_then(Value::as_str));
+                if let Some(level) = level
+                    && is_id(level)
+                    && !efforts.iter().any(|e| e == level)
+                {
+                    efforts.push(level.to_owned());
+                }
+            }
+        }
+        if efforts.is_empty() {
+            let fallback = obj
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|level| is_id(level))
+                .unwrap_or(J255_EFFORT);
+            efforts.push(fallback.to_owned());
+        }
+        out.push(ModelOption {
+            model: model.to_owned(),
+            efforts,
+        });
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn macos_ls(path: &Path) -> std::io::Result<std::process::Output> {

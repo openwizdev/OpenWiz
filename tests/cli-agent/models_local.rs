@@ -18,10 +18,22 @@ fn project() -> Sandbox {
 }
 
 fn install(sandbox: &Sandbox, program: &str) {
-    place::place_script(
-        &sandbox.0.join("bin").join(program),
-        "#!/bin/sh\nprintf 'unexpected harness execution\\n' >> \"$CP1_CALLS\"\nexit 99\n",
-    );
+    let script = if program == "codex" {
+        "#!/bin/sh\n\
+         if [ \"$1\" != \"app-server\" ] || [ \"$#\" -ne 1 ]; then\n\
+           printf 'unexpected harness execution\\n' >> \"$CP1_CALLS\"\n\
+           exit 99\n\
+         fi\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n' ;;\n\
+             *'\"method\":\"model/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"id\":\"gpt-6.2-sol\",\"model\":\"gpt-6.2-sol\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"medium\"}]}]}}\\n'; exit 0 ;;\n\
+           esac\n\
+         done\n"
+    } else {
+        "#!/bin/sh\nprintf 'unexpected harness execution\\n' >> \"$CP1_CALLS\"\nexit 99\n"
+    };
+    place::place_script(&sandbox.0.join("bin").join(program), script);
 }
 
 fn save_host(sandbox: &Sandbox, fixture: &str) {
@@ -93,7 +105,12 @@ fn local_inventory_uses_the_host_and_only_installed_programs() {
             options["harnesses"],
             json!([
                 {"harness": "claude-code", "provider": "claude-code",
-                 "models": [{"model": "claude-opus-5-5", "efforts": ["medium"]}],
+                 "models": [
+                     {"model": "claude-opus-5-5", "efforts": ["low", "medium", "high", "max"]},
+                     {"model": "claude-sonnet-5-5", "efforts": ["low", "medium", "high", "max"]},
+                     {"model": "claude-fable-1", "efforts": ["low", "medium", "high", "max"]},
+                     {"model": "claude-haiku-4-5", "efforts": ["low", "medium", "high"]}
+                 ],
                  "attachments": null, "steer": null},
                 {"harness": "codex", "provider": "codex",
                  "models": [{"model": "gpt-6.2-sol", "efforts": ["medium"]}],
