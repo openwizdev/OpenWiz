@@ -19,6 +19,7 @@ Fixtures prove the composition, its gates and its refusals; never a real
 release, account, machine, elapsed time or live behaviour.
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -387,6 +388,56 @@ class InstallJourney(unittest.TestCase):
         result = c.entry('install', '--assets', str(c.downloads), '--target', TARGET, '--root', str(c.root))
         return json.loads(result.stdout), transport
 
+    def clone_published(self, c, folder=None):
+        dest = folder or (c.dir / 'published')
+        tpl = os.environ.get('JOURNEY_PUBLISHED_TEMPLATE')
+        if tpl and Path(tpl, NAME + '.manifest.json').is_file():
+            shutil.copytree(tpl, dest)
+            dest.chmod(0o700)
+            files = {p.name: p.read_bytes() for p in dest.iterdir() if p.is_file()}
+            manifest = json.loads(files[NAME + '.manifest.json'])
+            return {'archive': manifest['archive'], 'files': files}
+        return release(dest)
+
+    def clone_installed(self, c, state_root=None):
+        tpl = os.environ.get('JOURNEY_INSTALLED_TEMPLATE')
+        if tpl and Path(tpl, 'meta.json').is_file() and Path(tpl, 'root').is_dir() and Path(tpl, 'downloads').is_dir():
+            meta = json.loads(Path(tpl, 'meta.json').read_text())
+            for parent in (c.home / '.local', c.home / '.local/lib', c.home / '.local/bin'):
+                parent.mkdir(mode=0o700, exist_ok=True)
+                parent.chmod(0o700)
+            shutil.copytree(Path(tpl, 'root'), c.root, symlinks=True)
+            c.root.chmod(0o700)
+            shutil.copytree(Path(tpl, 'downloads'), c.downloads)
+            c.downloads.chmod(0o700)
+            if state_root is not None:
+                target_state = Path(state_root)
+                target_state.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                shutil.move(str(c.root / 'state'), str(target_state))
+            else:
+                target_state = c.root / 'state'
+            target_state.chmod(0o700)
+            build = target_state / 'service/builds' / meta['source']
+            (c.root / 'current').unlink()
+            os.symlink(str(build), c.root / 'current')
+            bin_link = c.home / '.local/bin/openwiz'
+            if bin_link.is_symlink() or bin_link.exists():
+                bin_link.unlink()
+            os.symlink(str(c.root / 'current/openwiz'), bin_link)
+            return {'schema': 'openwiz.install-result.v1', 'version': meta['version'], 'source': meta['source'],
+                    'target': meta['target'], 'build': str(build), 'state_root': str(target_state),
+                    'activated': True, 'repaired': False}
+        published = self.clone_published(c)
+        if state_root is None:
+            return self.install(c, published)[0]
+        out = io.StringIO()
+        code = entry().main(['download', '--target', TARGET, '--dir', str(c.downloads)],
+                            fetch=Transport(published), stdout=out)
+        self.assertEqual(code, 0, out.getvalue())
+        result = c.entry('install', '--assets', str(c.downloads), '--target', TARGET, '--root', str(c.root),
+                         '--state-root', str(state_root))
+        return json.loads(result.stdout)
+
     def test_the_line_resolves_to_the_packaged_skill_and_its_confirmed_order(self):
         # #555: the plugin manifest is the installed WizSkills release's.
         plugin = json.loads((ROOT / '.wizskills/.claude-plugin/plugin.json').read_text())
@@ -551,8 +602,7 @@ class InstallJourney(unittest.TestCase):
 
     def test_a_tampered_release_is_refused_and_the_last_good_build_stays(self):
         c = Consumer(self)
-        good = release(c.dir / 'good')
-        first, _ = self.install(c, good)
+        first = self.clone_installed(c)
         bad = release(c.dir / 'bad', source='2' * 40, tamper=True)
         shutil.rmtree(c.downloads)
         out = io.StringIO()
@@ -566,7 +616,7 @@ class InstallJourney(unittest.TestCase):
     def test_a_repair_refused_for_zero_free_bytes_keeps_the_builds_mode(self):
         c = Consumer(self)
         installer = entry().installer
-        build = Path(self.install(c, release(c.dir / 'published'))[0]['build'])
+        build = Path(self.clone_installed(c)['build'])
         build.chmod(0o000)
         self.addCleanup(build.chmod, 0o700)
         name = c.downloads / (NAME + '.manifest.json')
@@ -580,7 +630,7 @@ class InstallJourney(unittest.TestCase):
     def test_a_repair_interrupted_just_after_the_swap_keeps_the_replacements_mode(self):
         c = Consumer(self)
         installer = entry().installer
-        build = Path(self.install(c, release(c.dir / 'published'))[0]['build'])
+        build = Path(self.clone_installed(c)['build'])
         build.chmod(0o000)
         self.addCleanup(lambda: [p.chmod(0o700) for p in build.parent.iterdir()])
         name = c.downloads / (NAME + '.manifest.json')
@@ -610,8 +660,7 @@ class InstallJourney(unittest.TestCase):
 
     def test_a_repeated_install_reuses_the_verified_build(self):
         c = Consumer(self)
-        published = release(c.dir / 'published')
-        first, _ = self.install(c, published)
+        first = self.clone_installed(c)
         again = json.loads(c.entry('install', '--assets', str(c.downloads), '--target', TARGET,
                                    '--root', str(c.root)).stdout)
         self.assertEqual(again['build'], first['build'])
@@ -633,7 +682,7 @@ class InstallJourney(unittest.TestCase):
 
     def test_a_published_checksum_that_does_not_match_downloads_nothing(self):
         c = Consumer(self)
-        published = release(c.dir / 'published')
+        published = self.clone_published(c)
         files = dict(published['files'])
         files[NAME + '.sha256'] = ('0' * 64 + f'  {NAME}.manifest.json\n').encode()
         out = io.StringIO()
@@ -643,7 +692,7 @@ class InstallJourney(unittest.TestCase):
 
     def test_a_manifest_naming_any_other_archive_path_downloads_nothing(self):
         c = Consumer(self)
-        published = release(c.dir / 'published')
+        published = self.clone_published(c)
         for name in ('../escape.tar.gz', 'nested/openwiz-0.0.99-x86_64-unknown-linux-gnu.tar.gz', 'archive.zip'):
             manifest = json.loads(published['files'][NAME + '.manifest.json'])
             manifest['archive'] = name
@@ -681,7 +730,7 @@ class InstallJourney(unittest.TestCase):
         self.assertEqual(list((c.dir / 'target').iterdir()), [], 'nothing is made through a link')
 
     def installed(self, c):
-        result, _ = self.install(c, release(c.dir / 'published'))
+        result = self.clone_installed(c)
         return Path(result['build']), Path(result['state_root'])
 
     # The onboarding's Connect step (#636), on the installed tools, for one repository.
@@ -843,16 +892,13 @@ class InstallJourney(unittest.TestCase):
             with self.subTest(case=case):
                 c = Consumer(self)
                 custom = case.startswith('custom')
+                custom_state = None
                 state_arg = []
                 if custom:
                     (c.home / 'custom').mkdir(mode=0o700)
-                    state_arg = ['--state-root', str(c.home / 'custom/state')]
-                published = release(c.dir / 'published')
-                out = io.StringIO()
-                self.assertEqual(entry().main(['download', '--target', TARGET, '--dir', str(c.downloads)],
-                                              fetch=Transport(published), stdout=out), 0, out.getvalue())
-                result = json.loads(c.entry('install', '--assets', str(c.downloads), '--target', TARGET,
-                                            '--root', str(c.root), *state_arg).stdout)
+                    custom_state = c.home / 'custom/state'
+                    state_arg = ['--state-root', str(custom_state)]
+                result = self.clone_installed(c, state_root=custom_state)
                 state = Path(result['state_root'])
                 if case == 'root-ancestor':
                     redirect(c.home / '.local/lib')
@@ -1030,32 +1076,94 @@ def journey_plan(module=None):
     return ids
 
 
+def prioritize_journey_plan(ids):
+    heaviest = (
+        'InstallJourney.test_from_the_line_to_a_first_fleet_on_a_cold_consumer',
+        'InstallJourney.test_both_identities_continue_through_the_installed_tools',
+        'InstallJourney.test_a_resumed_connect_repeats_no_effect',
+    )
+    rank = {tid: i for i, tid in enumerate(heaviest)}
+    return sorted(ids, key=lambda tid: (0 if tid in rank else 1, rank.get(tid, 0)))
+
+
+@contextlib.contextmanager
+def build_journey_templates():
+    class _TemplateCase:
+        def __init__(self):
+            self.cleanups = []
+
+        def addCleanup(self, fn, *args):
+            self.cleanups.append((fn, args))
+
+        def assertEqual(self, a, b, msg=None):
+            if a != b:
+                raise AssertionError(msg or f'{a!r} != {b!r}')
+
+        def cleanup(self):
+            for fn, args in reversed(self.cleanups):
+                fn(*args)
+
+    with tempfile.TemporaryDirectory(prefix='journey-template-') as raw:
+        root = Path(raw)
+        published_dir = root / 'published'
+        installed_dir = root / 'installed'
+        installed_dir.mkdir(mode=0o700)
+        holder = _TemplateCase()
+        saved = {k: os.environ.pop(k, None) for k in ('JOURNEY_PUBLISHED_TEMPLATE', 'JOURNEY_INSTALLED_TEMPLATE')}
+        try:
+            published = release(published_dir)
+            c = Consumer(holder)
+            out = io.StringIO()
+            code = entry().main(['download', '--target', TARGET, '--dir', str(c.downloads)],
+                                fetch=Transport(published), stdout=out)
+            if code != 0:
+                raise AssertionError(out.getvalue())
+            res = json.loads(c.entry('install', '--assets', str(c.downloads), '--target', TARGET,
+                                     '--root', str(c.root)).stdout)
+            shutil.copytree(c.root, installed_dir / 'root', symlinks=True)
+            shutil.copytree(c.downloads, installed_dir / 'downloads')
+            meta = {'version': res['version'], 'source': res['source'], 'target': res['target']}
+            (installed_dir / 'meta.json').write_text(json.dumps(meta))
+        finally:
+            holder.cleanup()
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+        yield {
+            'JOURNEY_PUBLISHED_TEMPLATE': str(published_dir),
+            'JOURNEY_INSTALLED_TEMPLATE': str(installed_dir),
+        }
+
+
 def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=None):
     ids = list(journey_plan() if plan is None else plan)
     if not ids or len(set(ids)) != len(ids):
         return 1
+    ordered = prioritize_journey_plan(ids)
     out = sys.stderr if stream is None else stream
     workers = max(1, min(len(ids), journey_jobs() if jobs is None else jobs))
-    env = {**os.environ, 'JOURNEY_SERIAL': '1'}
-    run_one = runner or (lambda tid: subprocess.run(
-        [sys.executable, '-I', str(Path(__file__).resolve()), tid],
-        env=env, capture_output=True, text=True, timeout=timeout,
-    ))
-    completed, failures = {}, []
-    def execute(tid):
-        try:
-            res = run_one(tid)
-        except subprocess.TimeoutExpired as err:
-            return tid, False, f'TIMEOUT {tid}: {err}\n'
-        output = (res.stdout or '') + (res.stderr or '')
-        ok = (res.returncode == 0 and bool(re.search(r'^Ran 1 test in ', output, re.M))
-              and bool(re.search(r'^OK$', output, re.M)))
-        return tid, ok, output
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for tid, ok, output in pool.map(execute, ids):
-            completed[tid] = ok
-            if not ok:
-                failures.append((tid, output))
+    template_ctx = build_journey_templates() if runner is None else contextlib.nullcontext({})
+    with template_ctx as template_env:
+        env = {**os.environ, **template_env, 'JOURNEY_SERIAL': '1'}
+        run_one = runner or (lambda tid: subprocess.run(
+            [sys.executable, '-I', str(Path(__file__).resolve()), tid],
+            env=env, capture_output=True, text=True, timeout=timeout,
+        ))
+        completed, failures = {}, []
+        def execute(tid):
+            try:
+                res = run_one(tid)
+            except subprocess.TimeoutExpired as err:
+                return tid, False, f'TIMEOUT {tid}: {err}\n'
+            output = (res.stdout or '') + (res.stderr or '')
+            ok = (res.returncode == 0 and bool(re.search(r'^Ran 1 test in ', output, re.M))
+                  and bool(re.search(r'^OK$', output, re.M)))
+            return tid, ok, output
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for tid, ok, output in pool.map(execute, ordered):
+                completed[tid] = ok
+                if not ok:
+                    failures.append((tid, output))
     if len(completed) != len(ids) or failures:
         for tid, output in failures:
             out.write(f'FAIL: {tid}\n{output}\n')
@@ -1095,6 +1203,60 @@ class ParallelRunner(unittest.TestCase):
                 out = io.StringIO()
                 self.assertEqual(run_journey_parallel(['A.test_a', 'B.test_b'], runner=bad, jobs=2, stream=out), 1)
                 self.assertIn(needle, out.getvalue())
+
+    def test_prioritize_journey_plan_front_loads_slow_tests(self):
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'prioritize_journey_plan'))
+        heaviest = [
+            'InstallJourney.test_from_the_line_to_a_first_fleet_on_a_cold_consumer',
+            'InstallJourney.test_both_identities_continue_through_the_installed_tools',
+            'InstallJourney.test_a_resumed_connect_repeats_no_effect',
+        ]
+        sample = ['OwnSettings.test_a', heaviest[2], 'InstallJourney.test_z', heaviest[0], heaviest[1]]
+        ordered = mod.prioritize_journey_plan(sample)
+        self.assertEqual(ordered[:3], heaviest)
+        self.assertEqual(ordered[3:], ['OwnSettings.test_a', 'InstallJourney.test_z'])
+
+    def test_templates_clone_published_and_installed_default_and_custom_state_root(self):
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'build_journey_templates'))
+        inst = InstallJourney()
+        with mod.build_journey_templates() as tpl_env:
+            self.assertIn('JOURNEY_PUBLISHED_TEMPLATE', tpl_env)
+            self.assertIn('JOURNEY_INSTALLED_TEMPLATE', tpl_env)
+            with mock.patch.dict(os.environ, tpl_env, clear=False), \
+                    mock.patch.object(mod, 'release', side_effect=AssertionError('must use published template')), \
+                    mock.patch.object(InstallJourney, 'install', side_effect=AssertionError('must use installed template')):
+                c_pub = Consumer(self)
+                pub = inst.clone_published(c_pub)
+                self.assertIn(NAME + '.manifest.json', pub['files'])
+                self.assertIn(pub['archive'], pub['files'])
+                self.assertEqual((c_pub.dir / 'published').stat().st_mode & 0o777, 0o700)
+
+                c_def = Consumer(self)
+                res_def = inst.clone_installed(c_def)
+                self.assertEqual(Path(os.readlink(c_def.root / 'current')), Path(res_def['build']))
+                self.assertEqual(c_def.root.stat().st_mode & 0o777, 0o700)
+                out_def = io.StringIO()
+                self.assertEqual(entry().main(['status', '--root', str(c_def.root)], stdout=out_def), 0, out_def.getvalue())
+
+                c_custom = Consumer(self)
+                custom_state = c_custom.home / 'custom/state'
+                custom_state.parent.mkdir(mode=0o700)
+                res_custom = inst.clone_installed(c_custom, state_root=custom_state)
+                self.assertEqual(Path(res_custom['state_root']), custom_state)
+                self.assertEqual(Path(os.readlink(c_custom.root / 'current')), Path(res_custom['build']))
+                self.assertEqual(Path(res_custom['build']).parent, custom_state / 'service/builds')
+                self.assertEqual(custom_state.stat().st_mode & 0o777, 0o700)
+                out_custom = io.StringIO()
+                self.assertEqual(entry().main(['status', '--root', str(c_custom.root), '--state-root', str(custom_state)],
+                                              stdout=out_custom), 0, out_custom.getvalue())
+        c_fb = Consumer(self)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('JOURNEY_PUBLISHED_TEMPLATE', None)
+            os.environ.pop('JOURNEY_INSTALLED_TEMPLATE', None)
+            pub_fb = inst.clone_published(c_fb)
+            self.assertIn(NAME + '.manifest.json', pub_fb['files'])
 
 
 if __name__ == '__main__':

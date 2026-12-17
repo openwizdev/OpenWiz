@@ -31,6 +31,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -381,12 +382,22 @@ class Journey:
     def replay(self, until=None):
         """Every turn of the recorded journey, in order, up to step `until` (exclusive)."""
         launch_tpl = os.environ.get('ONBOARD_LAUNCH_TEMPLATE')
-        if (until == 'launch' and launch_tpl and Path(launch_tpl, 'meta.json').is_file()
-                and not self.calls and not self.extra_env and not self.state.exists()
-                and self.world['files'] == FILES and not self.world['issues'] and not self.world['pulls']):
+        can_reuse = (
+            launch_tpl and Path(launch_tpl, 'meta.json').is_file()
+            and 'write_setup' not in self.__dict__
+            and not self.calls and not self.extra_env and not self.state.exists()
+            and self.world['files'] == FILES and not self.world['issues'] and not self.world['pulls']
+        )
+        if until == 'launch' and can_reuse:
             return self._restore_prelaunch(Path(launch_tpl))
         results = []
-        for turn in JOURNEY['turns']:
+        turns = JOURNEY['turns']
+        if until is None and can_reuse:
+            results = self._restore_prelaunch(Path(launch_tpl))
+            start = next((idx for idx, t in enumerate(turns) if t['step'] == 'launch'), len(turns))
+            turns = turns[start:]
+        export_dir = os.environ.get('ONBOARD_EXPORT_STAGES') if until is None else None
+        for turn in turns:
             if until is not None and turn['step'] == until:
                 break
             if 'plan' in turn:
@@ -399,43 +410,101 @@ class Journey:
                 self.write_setup(setup_state(turn['setup'], repository=JOURNEY['repo'],
                                              settings=tuple(self.settings[k] for k in ('harness', 'model', 'effort'))))
             elif 'tool' in turn:
-                results.append((turn, self.tool(turn)))
+                res = self.tool(turn)
+                results.append((turn, res))
+                if export_dir and turn['step'] == 'launch':
+                    if turn['tool'] == ['launch', '--spec', '900'] and res.returncode == 12:
+                        self._snapshot_stage(Path(export_dir) / 'previewed')
+                    elif '--yes' in turn['tool'] and res.returncode == 0:
+                        self._snapshot_stage(Path(export_dir) / 'authorized')
+        if export_dir and results and all(res.returncode == turn['exit'] for turn, res in results):
+            self._snapshot_stage(Path(export_dir) / 'started')
         return results
 
-    def _restore_prelaunch(self, template):
-        meta = json.loads((template / 'meta.json').read_text())
+    def _snapshot_stage(self, dest):
+        dest.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dest.chmod(0o700)
+        if self.state.is_file():
+            shutil.copy2(self.state, dest / 'onboard.json')
+            (dest / 'onboard.json').chmod(0o600)
+        for name in ('world.json', 'repos.json', 'gh.log', 'gh-create.log', 'openwiz.log', 'room.log'):
+            src = self.dir / name
+            if src.is_file():
+                shutil.copy2(src, dest / name)
+        cache = self.dir / 'cache'
+        if cache.is_dir():
+            shutil.rmtree(dest / 'cache', ignore_errors=True)
+            shutil.copytree(cache, dest / 'cache')
+        setup_state_path = self.setup_dir / 'setup/state.json'
+        if setup_state_path.is_file():
+            shutil.copy2(setup_state_path, dest / 'setup_state.json')
+            (dest / 'setup_state.json').chmod(0o600)
+        meta = {
+            'setup_dir': str(self.setup_dir),
+            'spec': self.spec,
+            'tickets': self.tickets,
+            'approval': self.approval,
+            'calls': [
+                {'args': args, 'returncode': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr}
+                for args, proc in self.calls
+            ],
+        }
+        tmp = dest / 'meta.json.tmp'
+        tmp.write_text(json.dumps(meta))
+        tmp.chmod(0o600)
+        os.replace(tmp, dest / 'meta.json')
+
+    def _restore_from(self, folder):
+        meta = json.loads((folder / 'meta.json').read_text())
         old_setup = meta['setup_dir']
-        state_text = (template / 'onboard.json').read_text().replace(old_setup, str(self.setup_dir))
-        self.state.write_text(state_text)
-        self.state.chmod(0o600)
-        for name in ('world.json', 'repos.json', 'gh.log', 'gh-create.log'):
-            src = template / name
+        if (folder / 'onboard.json').is_file():
+            state_text = (folder / 'onboard.json').read_text().replace(old_setup, str(self.setup_dir))
+            self.state.write_text(state_text)
+            self.state.chmod(0o600)
+        for name in ('world.json', 'repos.json', 'gh.log', 'gh-create.log', 'openwiz.log', 'room.log'):
+            src = folder / name
             if src.is_file():
                 shutil.copy2(src, self.dir / name)
-        setup_folder = self.setup_dir / 'setup'
-        setup_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.setup_dir.chmod(0o700)
-        setup_state_path = setup_folder / 'state.json'
-        shutil.copy2(template / 'setup_state.json', setup_state_path)
-        setup_state_path.chmod(0o600)
+        if (folder / 'cache').is_dir():
+            shutil.rmtree(self.dir / 'cache', ignore_errors=True)
+            shutil.copytree(folder / 'cache', self.dir / 'cache')
+        if (folder / 'setup_state.json').is_file():
+            setup_folder = self.setup_dir / 'setup'
+            setup_folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+            self.setup_dir.chmod(0o700)
+            setup_state_path = setup_folder / 'state.json'
+            shutil.copy2(folder / 'setup_state.json', setup_state_path)
+            setup_state_path.chmod(0o600)
         self.world = json.loads(self.world_path.read_text())
         self.spec = meta['spec']
         self.tickets = json.loads(json.dumps(meta['tickets']))
-        self.approval = dict(meta['approval'])
-        results = []
+        self.approval = dict(meta['approval']) if meta['approval'] is not None else None
+        self.calls = [
+            (list(entry['args']), subprocess.CompletedProcess(
+                entry['args'], entry['returncode'], entry['stdout'], entry['stderr'],
+            ))
+            for entry in meta['calls']
+        ]
+
+    def _restore_prelaunch(self, template):
+        self._restore_from(template)
         tool_turns = []
         for turn in JOURNEY['turns']:
             if turn['step'] == 'launch':
                 break
             if 'tool' in turn:
                 tool_turns.append(turn)
-        for turn, entry in zip(tool_turns, meta['calls']):
-            proc = subprocess.CompletedProcess(
-                entry['args'], entry['returncode'], entry['stdout'], entry['stderr']
-            )
-            self.calls.append((list(entry['args']), proc))
-            results.append((turn, proc))
-        return results
+        return [(turn, proc) for turn, (_, proc) in zip(tool_turns, self.calls)]
+
+    def _restore_stage(self, name):
+        stage_root = os.environ.get('ONBOARD_STAGE_DIR')
+        if not stage_root:
+            return False
+        stage_dir = Path(stage_root) / name
+        if not (stage_dir / 'meta.json').is_file():
+            return False
+        self._restore_from(stage_dir)
+        return True
 
 
 PREVIEW = {'tool': ['launch', '--spec', '900']}
@@ -710,7 +779,8 @@ class Launch(unittest.TestCase):
 
     def test_repeat_and_reload_never_start_again(self):
         j = Journey(self)
-        j.replay()
+        if not j._restore_stage('started'):
+            j.replay()
         again = j.tool(YES)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn('already started', again.stdout)
@@ -718,9 +788,12 @@ class Launch(unittest.TestCase):
 
     def test_a_start_settles_only_on_launch_fleets_activation_record(self):
         j = Journey(self)
-        j.replay(until='launch')
-        self.assertEqual(j.tool(PREVIEW).returncode, 12)
-        first = j.tool(YES)
+        if j._restore_stage('authorized'):
+            first = j.calls[-1][1]
+        else:
+            j.replay(until='launch')
+            self.assertEqual(j.tool(PREVIEW).returncode, 12)
+            first = j.tool(YES)
         self.assertEqual(first.returncode, 0, first.stdout)
         self.assertNotIn('so the helpers started', first.stdout)
         second = j.tool(YES)
@@ -742,9 +815,10 @@ class Launch(unittest.TestCase):
         # unread author policy/comment read being treated as a started fleet.
         # Earlier recovery tests supplied only the factory's own comment.
         j = Journey(self)
-        j.replay(until='launch')
-        self.assertEqual(j.tool(PREVIEW).returncode, 12)
-        self.assertEqual(j.tool(YES).returncode, 0)
+        if not j._restore_stage('authorized'):
+            j.replay(until='launch')
+            self.assertEqual(j.tool(PREVIEW).returncode, 12)
+            self.assertEqual(j.tool(YES).returncode, 0)
         j.fleet_record()
         record = j.world['issues'][0]['comments'][-1]
         unresolved = j.state.read_text()
@@ -1229,13 +1303,33 @@ def journey_plan(module=None):
     return ids
 
 
+STAGE_PRODUCER = 'Launch.test_the_whole_journey_starts_its_fleet_through_launch_fleets_own_path'
+STAGE_CONSUMERS = (
+    'Launch.test_repeat_and_reload_never_start_again',
+    'Launch.test_uncertain_launch_accepts_only_configured_record_authors',
+    'Launch.test_a_start_settles_only_on_launch_fleets_activation_record',
+)
+
+
 def prioritize_journey_plan(ids):
     heaviest = (
+        STAGE_PRODUCER,
         'Launch.test_every_builder_profile_the_fleet_can_use_is_the_users_choice',
         'Launch.test_the_yes_binds_the_preview_the_user_saw',
     )
     rank = {tid: i for i, tid in enumerate(heaviest)}
-    return sorted(ids, key=lambda tid: (0 if tid in rank else 1 if tid.startswith('Launch.') else 2, rank.get(tid, 0)))
+    consumers = {tid: i for i, tid in enumerate(STAGE_CONSUMERS)}
+
+    def key(tid):
+        if tid in rank:
+            return (0, rank[tid])
+        if tid in consumers:
+            return (2, consumers[tid])
+        if tid.startswith('Launch.'):
+            return (1, 0)
+        return (3, 0)
+
+    return sorted(ids, key=key)
 
 
 @contextlib.contextmanager
@@ -1258,30 +1352,15 @@ def build_journey_templates():
         base_dir.mkdir()
         launch_dir.mkdir()
         holder = _TemplateCase()
-        saved = {k: os.environ.pop(k, None) for k in ('ONBOARD_BASE_TEMPLATE', 'ONBOARD_LAUNCH_TEMPLATE')}
+        saved = {k: os.environ.pop(k, None) for k in ('ONBOARD_BASE_TEMPLATE', 'ONBOARD_LAUNCH_TEMPLATE',
+                                                    'ONBOARD_EXPORT_STAGES', 'ONBOARD_STAGE_DIR')}
         try:
             j = Journey(holder)
             shutil.copytree(j.origin, base_dir / 'origin.git')
             shutil.copytree(j.dir / '.git', base_dir / '.git')
             (base_dir / 'origin_url.txt').write_text(str(j.origin))
             j.replay(until='launch')
-            shutil.copy2(j.state, launch_dir / 'onboard.json')
-            for name in ('world.json', 'repos.json', 'gh.log', 'gh-create.log'):
-                src = j.dir / name
-                if src.is_file():
-                    shutil.copy2(src, launch_dir / name)
-            shutil.copy2(j.setup_dir / 'setup/state.json', launch_dir / 'setup_state.json')
-            meta = {
-                'setup_dir': str(j.setup_dir),
-                'spec': j.spec,
-                'tickets': j.tickets,
-                'approval': j.approval,
-                'calls': [
-                    {'args': args, 'returncode': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr}
-                    for args, proc in j.calls
-                ],
-            }
-            (launch_dir / 'meta.json').write_text(json.dumps(meta))
+            j._snapshot_stage(launch_dir)
         finally:
             holder.cleanup()
             for k, v in saved.items():
@@ -1298,22 +1377,45 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
     out = sys.stderr if stream is None else stream
     workers = max(1, min(len(ids), journey_jobs() if jobs is None else jobs))
     template_ctx = build_journey_templates() if runner is None else contextlib.nullcontext({})
-    with template_ctx as template_env:
-        env = {**os.environ, **template_env, 'JOURNEY_SERIAL': '1'}
-        run_one = runner or (lambda tid: subprocess.run(
-            [sys.executable, '-I', str(Path(__file__).resolve()), tid],
-            env=env, capture_output=True, text=True, timeout=timeout,
-        ))
+    stage_ctx = tempfile.TemporaryDirectory(prefix='onboard-stages-') if runner is None else contextlib.nullcontext(None)
+    producer_in_plan = runner is None and STAGE_PRODUCER in ordered
+    stage_ready = threading.Event()
+    if not producer_in_plan:
+        stage_ready.set()
+    with template_ctx as template_env, stage_ctx as stage_dir:
+        base_env = {**os.environ, **template_env, 'JOURNEY_SERIAL': '1'}
+        base_env.pop('ONBOARD_EXPORT_STAGES', None)
+        base_env.pop('ONBOARD_STAGE_DIR', None)
+
+        def default_run(tid):
+            env = dict(base_env)
+            if tid == STAGE_PRODUCER and stage_dir is not None:
+                env['ONBOARD_EXPORT_STAGES'] = stage_dir
+            elif tid in STAGE_CONSUMERS and stage_dir is not None and producer_in_plan:
+                env['ONBOARD_STAGE_DIR'] = stage_dir
+            return subprocess.run(
+                [sys.executable, '-I', str(Path(__file__).resolve()), tid],
+                env=env, capture_output=True, text=True, timeout=timeout,
+            )
+
+        run_one = runner or default_run
         completed, failures = {}, []
+
         def execute(tid):
+            if tid in STAGE_CONSUMERS and producer_in_plan:
+                stage_ready.wait()
             try:
                 res = run_one(tid)
             except subprocess.TimeoutExpired as err:
                 return tid, False, f'TIMEOUT {tid}: {err}\n'
+            finally:
+                if tid == STAGE_PRODUCER:
+                    stage_ready.set()
             output = (res.stdout or '') + (res.stderr or '')
             ok = (res.returncode == 0 and bool(re.search(r'^Ran 1 test in ', output, re.M))
                   and bool(re.search(r'^OK$', output, re.M)))
             return tid, ok, output
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for tid, ok, output in pool.map(execute, ordered):
                 completed[tid] = ok
@@ -1416,6 +1518,120 @@ class ParallelRunner(unittest.TestCase):
                 with mock.patch.object(Journey, 'git', spy_git):
                     Journey(self)
                 self.assertGreater(len(calls), 0)
+
+    def test_fake_gh_issue_view_fast_path_matches_fleet_gh_without_subprocesses(self):
+        j = Journey(self)
+        j.plan(next(t['plan'] for t in JOURNEY['turns'] if 'plan' in t))
+        j.world['issues'] += [
+            {'number': 900, 'title': 'Foreign spec', 'state': 'OPEN', 'repo': 'synthetic-owner/other',
+             'parent': None, 'labels': [], 'body': 'Foreign body.\n', 'comments': []},
+            {'number': 999, 'title': 'Foreign child', 'state': 'OPEN', 'repo': 'synthetic-owner/other',
+             'parent': 900, 'parentRepo': 'synthetic-owner/other', 'labels': [], 'blockedBy': [],
+             'body': 'Foreign child.\n', 'comments': []},
+        ]
+        j.save_world()
+        fake_gh = module('onboard_fake_gh_fast_path', FAKE_GH)
+        jq_meta = ('"#\\(.number)\\t\\([.blockedBy.nodes[].number] | sort | map("#" + tostring) '
+                   '| join(" ") | if . == "" then "none" else . end)\\t\\(.title)"')
+        cases = (
+            ('subIssues', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues.totalCount, (.subIssues.nodes[].number)'], {}),
+            ('spec-body', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {}),
+            ('ticket-meta-none', ['issue', 'view', '901', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
+            ('ticket-meta-multi', ['issue', 'view', '905', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
+            ('ticket-body', ['issue', 'view', '905', '--json', 'body', '--jq', '.body'], {}),
+            ('foreign-repo', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues.totalCount, (.subIssues.nodes[].number)'], {'GH_REPO': 'synthetic-owner/other'}),
+        )
+        for label, argv, extra in cases:
+            with self.subTest(case=label):
+                ref_log, fast_log = j.dir / ('ref-%s.log' % label), j.dir / ('fast-%s.log' % label)
+                ref_proc = subprocess.run([sys.executable, '-I', str(fake_gh.FLEET_GH), *argv],
+                                          env=dict(j.env(), FAKE_GH_LOG=str(ref_log), **extra),
+                                          capture_output=True, text=True, timeout=30)
+                self.assertEqual(ref_proc.returncode, 0, ref_proc.stderr)
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, dict(j.env(), FAKE_GH_LOG=str(fast_log), **extra), clear=False), \
+                        mock.patch('os.execv', side_effect=AssertionError('must not execv')), \
+                        mock.patch('subprocess.run', side_effect=AssertionError('must not spawn jq/subprocess')), \
+                        mock.patch('sys.stdout', buf):
+                    rc = fake_gh.main(argv)
+                self.assertEqual((rc, buf.getvalue(), fast_log.read_text()),
+                                 (0, ref_proc.stdout, ref_log.read_text()))
+        for label, argv, extra, want_rc in (
+            ('missing', ['issue', 'view', '9999', '--json', 'body', '--jq', '.body'], {}, 1),
+            ('other-jq', ['issue', 'view', '900', '--json', 'body', '--jq', '.body | length'], {}, 0),
+            ('fail-env', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {'FAKE_GH_FAIL': 'issue_view'}, 1),
+            ('rev-world', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {'FAKE_GH_REVISION_WORLD': str(j.world_path)}, 0),
+        ):
+            with self.subTest(fallback=label):
+                fb_log, seen = j.dir / ('fb-%s.log' % label), []
+                stub = type('M', (), {'run': staticmethod(lambda a, _s=seen, _r=want_rc: (_s.append(list(a)), _r)[1])})()
+                with mock.patch.dict(os.environ, dict(j.env(), FAKE_GH_LOG=str(fb_log), **extra), clear=False), \
+                        mock.patch.object(fake_gh, '_load', return_value=stub):
+                    rc = fake_gh.main(argv)
+                self.assertEqual((rc, seen, fb_log.exists()), (want_rc, [argv], False))
+
+    def test_stage_snapshot_export_restore_and_standalone_fallback(self):
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, 'STAGE_PRODUCER') and hasattr(mod, 'STAGE_CONSUMERS'))
+        sample_plan = ['DemoToInit.test_a', *mod.STAGE_CONSUMERS,
+                       'Launch.test_the_yes_binds_the_preview_the_user_saw',
+                       'Launch.test_every_builder_profile_the_fleet_can_use_is_the_users_choice',
+                       mod.STAGE_PRODUCER, 'RecordedJourney.test_x']
+        ordered = prioritize_journey_plan(sample_plan)
+        self.assertEqual(ordered[0], mod.STAGE_PRODUCER)
+        for consumer in mod.STAGE_CONSUMERS:
+            self.assertGreater(ordered.index(consumer), ordered.index(mod.STAGE_PRODUCER))
+        self.assertLess(ordered.index('Launch.test_every_builder_profile_the_fleet_can_use_is_the_users_choice'),
+                        ordered.index('DemoToInit.test_a'))
+        tpl_ctx = (contextlib.nullcontext({k: os.environ[k] for k in ('ONBOARD_BASE_TEMPLATE', 'ONBOARD_LAUNCH_TEMPLATE')})
+                   if os.environ.get('ONBOARD_LAUNCH_TEMPLATE') else build_journey_templates())
+        with tempfile.TemporaryDirectory(prefix='onboard-stage-test-') as stage_raw, tpl_ctx as tpl_env:
+            stage_dir = Path(stage_raw)
+            def fake_tool(inst, turn):
+                args = [inst.confirmation() if a == '@preview' else a for a in turn['tool']]
+                state = json.loads(inst.state.read_text()) if inst.state.exists() else {}
+                if turn['step'] == 'launch' and turn['exit'] == 12:
+                    stdout = 'Confirmation: %s\n' % ('a' * 64)
+                elif turn['step'] == 'launch' and '--yes' in args:
+                    state['launch'] = {'spec': 900, 'state': 'authorized', 'confirmation': 'a' * 64}
+                    inst.state.write_text(json.dumps(state))
+                    stdout = 'authorized\n'
+                elif turn['step'] == 'launch':
+                    state['launch'] = {'spec': 900, 'state': 'started', 'confirmation': 'a' * 64}
+                    inst.state.write_text(json.dumps(state))
+                    stdout = 'started\n'
+                else:
+                    stdout = 'watch\n'
+                proc = subprocess.CompletedProcess(args, turn['exit'], stdout, '')
+                inst.calls.append((args, proc))
+                return proc
+            with mock.patch.dict(os.environ, {**tpl_env, 'ONBOARD_EXPORT_STAGES': str(stage_dir)}, clear=False), \
+                    mock.patch.object(Journey, 'write_setup', side_effect=AssertionError('replay(until=None) must reuse template')), \
+                    mock.patch.object(Journey, 'tool', fake_tool):
+                producer = Journey(self)
+                results = producer.replay()
+            self.assertEqual(results[-1][1].returncode, 0)
+            self.assertNotIn('launch', json.loads((stage_dir / 'previewed/onboard.json').read_text()))
+            self.assertEqual(json.loads((stage_dir / 'previewed/meta.json').read_text())['calls'][-1]['returncode'], 12)
+            self.assertEqual(json.loads((stage_dir / 'authorized/onboard.json').read_text())['launch']['state'], 'authorized')
+            self.assertEqual(json.loads((stage_dir / 'started/onboard.json').read_text())['launch']['state'], 'started')
+            custom, called = Journey(self), []
+            orig_write_setup = Journey.write_setup
+            custom.write_setup = lambda val: (called.append(True), orig_write_setup(custom, val))
+            with mock.patch.dict(os.environ, tpl_env, clear=False), mock.patch.object(Journey, 'tool', fake_tool):
+                custom.replay(until='launch')
+            self.assertEqual(called, [True])
+            with mock.patch.dict(os.environ, {'ONBOARD_STAGE_DIR': str(stage_dir)}, clear=False):
+                restored = Journey(self)
+                self.assertTrue(restored._restore_stage('started'))
+                self.assertEqual(stat.S_IMODE(restored.state.stat().st_mode), 0o600)
+                self.assertEqual(json.loads(restored.state.read_text())['setup']['setup_state'], str(restored.setup_dir))
+                again = restored.tool(YES)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertIn('already started', again.stdout)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('ONBOARD_STAGE_DIR', None)
+                self.assertFalse(Journey(self)._restore_stage('started'))
 
 
 if __name__ == '__main__':
