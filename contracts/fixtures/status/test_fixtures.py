@@ -20,7 +20,7 @@ def load(name):
 
 class Contract(unittest.TestCase):
     def test_report(self):
-        """catches: a missing contract or one admitting the broken report alongside real rows."""
+        # comment-ok: catches: a missing contract or one admitting the broken report alongside real rows.
         report = load("report.json")
         broken = load("broken.json")
         schema = HERE.parents[1] / f"{HERE.name}.v1.schema.json"
@@ -37,14 +37,24 @@ class Contract(unittest.TestCase):
         self.assertEqual(counts["merged"], 0)
         for obj in (report, report["read"], report["page"], row, counts):
             self.reject_extra(validator, report, obj)
-        for obj, key in [(counts, k) for k in counts] + [(row, "agents_running"), (report["page"], "total")]:
+        fields = [(counts, k) for k in counts] + [(row, "agents_running"), (report["page"], "total")]
+        complete = dict(report, read={"state": "complete"})
+        for obj, key in fields:
+            obj[key] = 0
+        self.assertTrue(validator.is_valid(complete))
+        for obj, key in fields:
+            obj[key] = "unknown"
+            self.assertFalse(validator.is_valid(complete))
             for value in ("unknown", 0, False, -1, "0", None):
                 obj[key] = value
                 self.assertEqual(validator.is_valid(report), type(value) is int and value == 0 or value == "unknown")
-            obj[key] = "unknown"
+            obj[key] = 0
         for limit in (0, 101):
             self.assertFalse(validator.is_valid(dict(report, page=dict(report["page"], limit=limit))))
-        self.assertFalse(validator.is_valid(dict(report, read={"state": "complete"})))
+        row["title_len_capped"] = "x" * 120
+        self.assertTrue(validator.is_valid(report))
+        row["title_len_capped"] += "x"
+        self.assertFalse(validator.is_valid(report))
 
     def reject_extra(self, validator, report, obj):
         obj["extra"] = True
@@ -52,7 +62,7 @@ class Contract(unittest.TestCase):
         del obj["extra"]
 
     def test_duplicate(self):
-        """catches: last-key-wins parsing before schema validation can see a duplicate."""
+        # comment-ok: catches: last-key-wins parsing before schema validation can see a duplicate.
         with self.assertRaisesRegex(ValueError, "duplicate key"):
             load("duplicate.json")
 

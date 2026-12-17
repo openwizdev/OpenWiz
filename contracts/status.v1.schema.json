@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:openwiz:schema:status:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "read", "page", "specs"],
+  "properties": {
+    "schema": {"const": "openwiz.status.v1"},
+    "read": {
+      "oneOf": [
+        {"const": {"state": "complete"}},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": {"const": "incomplete"},
+            "reason": {"type": "string", "pattern": "\\S"}
+          }
+        }
+      ]
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offset", "limit", "total"],
+      "properties": {
+        "offset": {"$ref": "#/$defs/count"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "total": {"$ref": "#/$defs/result"}
+      }
+    },
+    "specs": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "spec", "title_len_capped", "tickets", "agents_running", "last_activity"],
+        "properties": {
+          "repo": {"type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$"},
+          "spec": {"type": "integer", "minimum": 1},
+          "title_len_capped": {"type": "string", "maxLength": 120},
+          "tickets": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["merged", "total", "review", "building", "waiting", "needs_owner"],
+            "properties": {
+              "merged": {"$ref": "#/$defs/result"},
+              "total": {"$ref": "#/$defs/result"},
+              "review": {"$ref": "#/$defs/result"},
+              "building": {"$ref": "#/$defs/result"},
+              "waiting": {"$ref": "#/$defs/result"},
+              "needs_owner": {"$ref": "#/$defs/result"}
+            }
+          },
+          "agents_running": {"$ref": "#/$defs/result"},
+          "last_activity": {"anyOf": [{"const": "unknown"}, {"type": "string", "format": "date-time"}]}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "result": {"anyOf": [{"$ref": "#/$defs/count"}, {"const": "unknown"}]}
+  },
+  "if": {"properties": {"read": {"const": {"state": "complete"}}}},
+  "then": {
+    "properties": {
+      "page": {"properties": {"total": {"$ref": "#/$defs/count"}}},
+      "specs": {"items": {"properties": {
+        "tickets": {"additionalProperties": {"$ref": "#/$defs/count"}},
+        "agents_running": {"$ref": "#/$defs/count"}
+      }}}
+    }
+  }
+}
