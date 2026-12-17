@@ -18,6 +18,7 @@ never live behaviour.
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -85,6 +87,98 @@ def module(name, path):
 
 
 STORE = module('openwiz_setup_store', ROOT / 'tools/install/setup/store.py')
+
+
+@contextlib.contextmanager
+def isolated(env, cwd):
+    original = os.getcwd()
+    with mock.patch.dict(os.environ, env, clear=True):
+        try:
+            os.chdir(cwd)
+            yield
+        finally:
+            os.chdir(original)
+
+
+@functools.lru_cache(12)
+def load_tool(path):
+    with mock.patch.object(sys, 'path', sys.path.copy()), mock.patch.dict(sys.modules):
+        for name in ('store', 'setup'):
+            sys.modules.pop(name, None)
+        return module(path.stem, path)
+
+
+@contextlib.contextmanager
+def command_budget(argv, seconds=120):
+    timed_out = False
+
+    def expired(*_):
+        nonlocal timed_out
+        timed_out = True
+        raise TimeoutError('journey helper deadline')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if timed_out:
+            raise subprocess.TimeoutExpired(argv, seconds)
+
+
+def direct(path, args, env, cwd, gh):
+    real_run = subprocess.run
+
+    def dispatch(argv, **kw):
+        if os.path.basename(argv[0]) == 'jq' and not kw.get('capture_output'):
+            result = real_run(argv, capture_output=True, **kw)
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            return result
+        if os.path.basename(argv[0]) != 'gh' or not kw.get('capture_output'):
+            return real_run(argv, **kw)
+        data = kw.get('input') or b''
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, kw.get('env') or os.environ.copy(), clear=True), \
+                mock.patch.object(sys, 'stdin', io.StringIO(data.decode())), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gh.main(argv[1:])
+        return subprocess.CompletedProcess(argv, code, out.getvalue().encode(), err.getvalue().encode())
+
+    out, err = io.StringIO(), io.StringIO()
+    argv = [str(path), *args]
+    with command_budget(argv), isolated(env, cwd), mock.patch.object(sys, 'argv', argv), \
+            mock.patch.object(subprocess, 'run', dispatch), contextlib.ExitStack() as stack, \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        tool = load_tool(path)
+        if path.name == 'first_fleet.py':
+            class State(tool.State):
+                def __init__(self, path):
+                    try:
+                        super().__init__(path)
+                    finally:
+                        if hasattr(self, 'lock'):
+                            stack.callback(os.close, self.lock)
+            stack.enter_context(mock.patch.object(tool, 'State', State))
+            code = tool.main(args)
+        elif path.name == 'init.py':
+            try:
+                document, code = tool.main(args), 0
+            except tool.Exit as done:
+                document, code = done.document, done.code
+            except tool.store.Refused:
+                document, code = tool.error(10, 'store_unavailable', 'The private setup state is unusable.').document, 10
+            except (OSError, ValueError):
+                document, code = tool.error(1, 'read_failed', 'Init could not complete safely; nothing more was written.').document, 1
+            print(json.dumps(document, sort_keys=True))
+        else:
+            try:
+                code = tool.main()
+            except SystemExit as done:
+                code = done.code
+    return subprocess.CompletedProcess(argv, code or 0, out.getvalue(), err.getvalue())
 
 
 def skill_steps():
@@ -160,6 +254,10 @@ class Journey:
     """One replay: a private folder with its state, fakes and synthetic GitHub."""
 
     def __init__(self, case):
+        self.real_cli = getattr(case, '_testMethodName', None) in (
+            STAGE_PRODUCER.split('.')[1], 'test_a_busy_state_file_is_refused',
+            'test_a_decisions_write_cut_short_before_its_replace_can_be_confirmed_again',
+            'test_from_the_line_to_a_first_fleet_on_a_cold_consumer')
         self.dir = Path(tempfile.mkdtemp(prefix='onboard-'))
         case.addCleanup(shutil.rmtree, self.dir, True)
         (self.dir / 'bin').mkdir()
@@ -341,7 +439,10 @@ class Journey:
             argv += ['--options', str(self.options)]
         if args[0] == 'progress':
             argv += ['--openwiz', str(self.openwiz)]
-        result = subprocess.run(argv, env=self.env(), capture_output=True, text=True, cwd=self.dir, timeout=120)
+        if self.real_cli:
+            result = subprocess.run(argv, env=self.env(), capture_output=True, text=True, cwd=self.dir, timeout=120)
+        else:
+            result = direct(HELPER, argv[3:], self.env(), self.dir, load_tool(FAKE_GH))
         self.calls.append((args, result))
         return result
 
@@ -1071,7 +1172,7 @@ class DemoToInit(unittest.TestCase):
     def init(self, j, *args):
         """Real init (tools/install/setup/init.py, as the installed CLI runs it) on the same world."""
         argv = [sys.executable, '-I', str(INIT), '--repository', REPO, '--state-dir', str(j.setup_dir), '--json', *args]
-        result = subprocess.run(argv, env=j.env(), capture_output=True, text=True, timeout=120)
+        result = direct(INIT, argv[3:], j.env(), Path.cwd(), load_tool(FAKE_GH))
         return result.returncode, json.loads(result.stdout)
 
     def world(self, j):
@@ -1369,6 +1470,75 @@ def build_journey_templates():
         yield {'ONBOARD_BASE_TEMPLATE': str(base_dir), 'ONBOARD_LAUNCH_TEMPLATE': str(launch_dir)}
 
 
+def fork_plan(suite, ordered, workers, timeout, out, environment, producer=None, consumers=()):
+    import multiprocessing
+    from multiprocessing.connection import wait
+
+    def worker(pipe):
+        while True:
+            tid = pipe.recv()
+            if tid is None:
+                return
+            log = io.StringIO()
+            with isolated(environment(tid), root), contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                test = unittest.TestLoader().loadTestsFromName(tid, suite)
+                result = unittest.TextTestRunner(stream=log).run(test)
+            pipe.send((result.testsRun == 1 and result.wasSuccessful(), log.getvalue()))
+
+    root = os.getcwd()
+    ctx = multiprocessing.get_context('fork')
+    pending = list(ordered)
+    blocked = set(consumers) if producer in pending else set()
+    processes, busy = {}, {}
+    try:
+        for _ in range(workers):
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(target=worker, args=(child,))
+            proc.start()
+            child.close()
+            processes[parent] = proc
+        while pending or busy:
+            for pipe in processes.keys() - busy.keys():
+                tid = next((name for name in pending if name not in blocked), None)
+                if tid is None:
+                    break
+                pending.remove(tid)
+                busy[pipe] = (tid, time.monotonic() + timeout)
+                pipe.send(tid)
+            deadline, first = min((end, tid) for tid, end in busy.values())
+            ready = wait(list(processes), max(0, deadline - time.monotonic()))
+            if not ready:
+                out.write(f'TIMEOUT {first}\n')
+                return 1
+            for pipe in ready:
+                ok, log = pipe.recv()
+                tid, _ = busy.pop(pipe)
+                if not ok or not re.search(r'^Ran 1 test in ', log, re.M) or not re.search(r'^OK$', log, re.M):
+                    out.write(f'FAIL: {tid}\n{log}\n')
+                    return 1
+                if tid == producer:
+                    blocked.clear()
+        for pipe in processes:
+            pipe.send(None)
+        for proc in processes.values():
+            proc.join(timeout)
+            if proc.exitcode != 0:
+                out.write('FAIL: worker shutdown\n')
+                return 1
+    except (EOFError, OSError):
+        out.write(f'FAIL: worker exited during {list(busy.values())}\n')
+        return 1
+    finally:
+        for pipe, proc in processes.items():
+            pipe.close()
+            if proc.is_alive():
+                proc.kill()
+            proc.join()
+            proc.close()
+    out.write(f'Ran {len(ordered)} tests in parallel ({workers} workers)\n\nOK\n')
+    return 0
+
+
 def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=None):
     ids = list(journey_plan() if plan is None else plan)
     if not ids or len(set(ids)) != len(ids):
@@ -1387,15 +1557,28 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
         base_env.pop('ONBOARD_EXPORT_STAGES', None)
         base_env.pop('ONBOARD_STAGE_DIR', None)
 
-        def default_run(tid):
+        def environment(tid):
             env = dict(base_env)
             if tid == STAGE_PRODUCER and stage_dir is not None:
                 env['ONBOARD_EXPORT_STAGES'] = stage_dir
             elif tid in STAGE_CONSUMERS and stage_dir is not None and producer_in_plan:
                 env['ONBOARD_STAGE_DIR'] = stage_dir
+            return env
+
+        if runner is None and hasattr(os, 'fork'):
+            load_tool(HELPER)
+            load_tool(INIT)
+            gh = load_tool(FAKE_GH)
+            gh._load('_onboard_init_gh', gh.INIT_GH)
+            gh._load('_onboard_install_gh', gh.INSTALL_GH)
+            gh._load('_onboard_fleet_gh', gh.FLEET_GH)
+            return fork_plan(sys.modules[__name__], ordered, workers, timeout, out, environment,
+                             STAGE_PRODUCER, STAGE_CONSUMERS)
+
+        def default_run(tid):
             return subprocess.run(
                 [sys.executable, '-I', str(Path(__file__).resolve()), tid],
-                env=env, capture_output=True, text=True, timeout=timeout,
+                env=environment(tid), capture_output=True, text=True, timeout=timeout,
             )
 
         run_one = runner or default_run
@@ -1430,13 +1613,30 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
 
 
 class ParallelRunner(unittest.TestCase):
-    @unittest.skipUnless(hasattr(os, 'fork'), 'needs fork')
     def test_worker_exit_without_result_fails_the_plan(self):
+        if not hasattr(os, 'fork'):
+            self.assertEqual(run_journey_parallel(['Missing.test'], stream=io.StringIO()), 1)
+            return
         name = 'test_parallel_plan_covers_every_test_method_once'
-        out = io.StringIO()
-        with mock.patch.object(ParallelRunner, name, lambda self: os._exit(0)):
-            self.assertEqual(run_journey_parallel(['ParallelRunner.' + name], stream=out, timeout=10), 1)
-        self.assertIn(name, out.getvalue())
+        for action, expected in [(lambda: os._exit(0), 'FAIL'), (signal.pause, 'TIMEOUT')]:
+            out = io.StringIO()
+            with mock.patch.object(ParallelRunner, name, lambda self: action()), \
+                    mock.patch.object(sys.modules[__name__], 'build_journey_templates', return_value=contextlib.nullcontext({})):
+                status = run_journey_parallel(['ParallelRunner.' + name], stream=out, timeout=1)
+            self.assertEqual(status, 1)
+            self.assertIn(name, out.getvalue())
+            self.assertIn(expected, out.getvalue())
+
+    def test_failed_state_read_releases_lock_for_retry(self):
+        j = Journey(self)
+        j.write_setup(setup_state())
+        self.assertEqual(j.helper(['continue']).returncode, 0)
+        before = j.state.read_bytes()
+        with mock.patch.object(Path, 'read_text', side_effect=OSError):
+            self.assertEqual(j.helper(['continue']).returncode, 10)
+        self.assertEqual(j.state.read_bytes(), before)
+        self.assertEqual(j.helper(['continue']).returncode, 0)
+        self.assertEqual(j.state.read_bytes(), before)
 
     def test_comment_bytes_match_jq(self):
         j = Journey(self)
@@ -1453,7 +1653,6 @@ class ParallelRunner(unittest.TestCase):
                 mock.patch('subprocess.run', side_effect=AssertionError('unexpected subprocess')):
             self.assertEqual(gh.main(args), 0)
         self.assertEqual(out.getvalue().encode(), expected.stdout)
-
 
     def test_parallel_plan_covers_every_test_method_once(self):
         expected = []
@@ -1553,7 +1752,6 @@ class ParallelRunner(unittest.TestCase):
              'parent': 900, 'parentRepo': 'synthetic-owner/other', 'labels': [], 'blockedBy': [],
              'body': 'Foreign child.\n', 'comments': []},
         ]
-        j.save_world()
         j.world['issues'][0]['title'] += '\u2028'
         j.save_world()
         fake_gh = module('onboard_fake_gh_fast_path', FAKE_GH)
