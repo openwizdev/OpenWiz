@@ -1020,4 +1020,26 @@ fn init_distinguishes_unavailable_github_from_confirmed_401_login_refusal() {
     );
     assert!(!unauth_text.contains(leak) && !unauth_stderr.contains(leak));
     assert_eq!(unauth.writes(), 0);
+
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(unauth.root.join("world.json")).unwrap()).unwrap();
+    world["faults"] =
+        serde_json::json!([{"method": "GET", "path": "repos/", "mode": "drop", "times": 1}]);
+    fs::write(unauth.root.join("world.json"), world.to_string()).unwrap();
+    let json_drop = unauth.run(&[
+        "init",
+        "--repository",
+        "synthetic-owner/synthetic-app",
+        "--json",
+    ]);
+    assert_eq!(json_drop.status.code(), Some(5));
+    let report: Value = serde_json::from_slice(&json_drop.stdout).unwrap();
+    assert_eq!(report["schema"], "openwiz.setup-onboard.v1");
+    assert_eq!(report["outcome"], "refused");
+    assert_eq!(report["reason_code"], "visibility_unknown");
+    assert_eq!(
+        report["repository"]["visibility"]["unknown"],
+        "GitHub did not answer the visibility read."
+    );
+    assert!(report.get("logins").is_none());
 }
