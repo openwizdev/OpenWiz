@@ -115,7 +115,7 @@ esac
 echo "rust-tests: the fixture release openwiz, built once before the tests"
 prebuild_began="$(date +%s)"
 rc=0
-cargo build --release --locked -p openwiz-tests --example openwiz || rc=$?
+CARGO_PROFILE_RELEASE_OPT_LEVEL=0 cargo build --release --locked -p openwiz-tests --example openwiz || rc=$?
 if [ "$rc" != 0 ]; then
   echo "rust-tests: the fixture release build exited $rc; no test was started" >&2
   exit "$rc"

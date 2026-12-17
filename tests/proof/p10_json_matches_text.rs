@@ -351,6 +351,8 @@ fn the_release_build_prints_schema_valid_json() {
         .to_path_buf();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let build = Command::new(cargo)
+        // External: opt-level is independent of release debug assertions. https://doc.rust-lang.org/cargo/reference/profiles.html#release
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
         .args(["build", "--release", "--locked", "-p", "openwiz-tests"])
         .args(["--example", "openwiz", "--target-dir"])
         .arg(&target)
