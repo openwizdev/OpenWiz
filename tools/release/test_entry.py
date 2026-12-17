@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -54,9 +59,224 @@ FILTERS = [
     '{number, state, state_reason, pull: (.pull_request != null), html_url}',
 ]
 
+_GH_RENDER_SRC = '''
+def _render_entry_gh(expr, data):
+    if expr not in FILTERS:
+        return None
+    issue, milestones, issues, refs, ticket = FILTERS
+    rows = [data] if expr in (issue, ticket) else data
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return None
+    if expr == refs:
+        return [r["ref"] for r in rows] if all(isinstance(r.get("ref"), str) for r in rows) else None
+    pick = lambda r, *ks: {k: r.get(k) for k in ks}
+    out = []
+    try:
+        for r in rows:
+            pull = r.get("pull_request") is not None
+            if expr == milestones:
+                item = pick(r, "number", "title", "description", "html_url")
+            elif expr == ticket:
+                item = dict(pick(r, "number", "state", "state_reason"), pull=pull, html_url=r.get("html_url"))
+            else:
+                s = r.get("sub_issues_summary")
+                total = None if s is None else s.get("total")
+                if expr == issues:
+                    if pull:
+                        continue
+                    item = dict(pick(r, "number", "state", "state_reason"), sub_issues=total, html_url=r.get("html_url"))
+                else:
+                    m = r.get("milestone")
+                    item = dict(pick(r, "number", "body"), milestone=pick({} if m is None else m, "number", "title"),
+                                pull=pull, sub_issues=total)
+            out.append(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+    except AttributeError:
+        return None
+    return out
+'''
+_GH_NS = {"json": json, "FILTERS": FILTERS}
+exec(_GH_RENDER_SRC, _GH_NS)
+_render_entry_gh = _GH_NS["_render_entry_gh"]
+
+_ENTRY_GH_SCRIPT = (
+    f'#!{sys.executable} -I\nFILTERS = {FILTERS!r}\nimport json, os, sys\n' + _GH_RENDER_SRC + '''
+args = sys.argv[1:]
+if os.environ.get("RELEASE_CALLS"):
+    with open(os.environ["RELEASE_CALLS"], "a") as f:
+        f.write(json.dumps({"tool":"gh","args":args,"cwd":os.getcwd()})+"\\n")
+if os.environ.get("FAIL_GH"): sys.exit(94)
+assert args[0] == "api" and not any(x in args for x in ("--method", "-X", "-f", "-F")), args
+path = next(x for x in args if x.startswith("repos/"))
+world = json.loads(open(os.environ["ENTRY_WORLD"]).read())
+if path not in world:
+    print("unexpected fixture read: "+path, file=sys.stderr); sys.exit(95)
+expr = args[args.index("--jq")+1]
+lines = _render_entry_gh(expr, world[path])
+if lines is None:
+    import subprocess
+    sys.exit(subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(world[path]), text=True).returncode)
+for line in lines: print(line)
+''')
+_ENTRY_GH_SHA = hashlib.sha256(_ENTRY_GH_SCRIPT.encode()).digest()
+_ROADMAP_SHA = hashlib.sha256((base.ROOT / "tools/roadmap/roadmap.py").read_bytes()).digest()
+_ENTRY_LOCK, _ENTRY_TEMPLATE = threading.Lock(), None
+_SOURCE_LOCK, _SOURCE_TEMPLATE = threading.Lock(), None
+_GIT_ENV = dict(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
+                GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
+                GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
+
+
+def _inproc_entry_gh(cmd, kwargs):
+    env, args = kwargs.get("env", os.environ), cmd[1:]
+    cwd = str(Path(kwargs.get("cwd") or ".").resolve())
+    as_text = bool(kwargs.get("text") or kwargs.get("encoding"))
+    done = lambda rc, out="", err="": subprocess.CompletedProcess(
+        cmd, rc, out if as_text else out.encode(), err if as_text else err.encode())
+    if env.get("RELEASE_CALLS"):
+        with open(env["RELEASE_CALLS"], "a") as f:
+            f.write(json.dumps({"tool": "gh", "args": args, "cwd": cwd}) + "\n")
+    if env.get("FAIL_GH"):
+        return done(94)
+    assert args[0] == "api" and not any(x in args for x in ("--method", "-X", "-f", "-F")), args
+    path = next(x for x in args if x.startswith("repos/"))
+    world = json.loads(Path(env["ENTRY_WORLD"]).read_text())
+    if path not in world:
+        return done(95, err="unexpected fixture read: " + path + "\n")
+    expr = args[args.index("--jq") + 1]
+    lines = _render_entry_gh(expr, world[path])
+    if lines is None:
+        raw = json.dumps(world[path])
+        return base._REAL_RUN(["/usr/bin/jq", "-cr", expr], input=raw if as_text else raw.encode(),
+                              capture_output=True, text=as_text, timeout=kwargs.get("timeout"))
+    return done(0, "\n".join(lines) + ("\n" if lines else ""))
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _inproc_roadmap(roadmap_mod, cmd, kwargs):
+    env, cwd, as_text = os.environ.copy(), os.getcwd(), bool(kwargs.get("text") or kwargs.get("encoding"))
+    try:
+        if "env" in kwargs:
+            os.environ.clear(); os.environ.update(kwargs["env"])
+        if kwargs.get("cwd"):
+            os.chdir(kwargs["cwd"])
+        rc, out, err = base._capture(lambda: roadmap_mod.main(cmd[2:]))
+        return subprocess.CompletedProcess(cmd, rc, out if as_text else out.encode(), err if as_text else err.encode())
+    finally:
+        os.chdir(cwd); os.environ.clear(); os.environ.update(env)
+
+
+def _worker_entry_check():
+    import check, entry
+    sys.argv = sys.argv[1:]
+    here = Path(sys.argv[0]).parent
+    check.__file__, entry.__file__ = str(here / "check.py"), str(here / "entry.py")
+    policy, roadmap_path = here.parent / "privacy-check/check.py", here.parent / "roadmap/roadmap.py"
+    privacy, roadmap_mod = _load_module("entry_privacy", policy), _load_module("entry_roadmap", roadmap_path)
+    policy_prefix, roadmap_prefix = [sys.executable, str(policy)], [sys.executable, str(roadmap_path)]
+
+    def dispatch(args, *pos, **kwargs):
+        if not pos and isinstance(args, list):
+            if args[:1] == ["gh"]:
+                return _inproc_entry_gh(args, kwargs)
+            if args[:2] == roadmap_prefix:
+                return _inproc_roadmap(roadmap_mod, args, kwargs)
+            if args[:2] == policy_prefix and privacy.SOURCE_VERSION and privacy.source_version() == privacy.SOURCE_VERSION:
+                return base._privacy_run(privacy, args, kwargs)
+            if args[:1] == ["git"]:
+                return base._fast_git(args, kwargs)
+        return base._REAL_RUN(args, *pos, **kwargs)
+
+    subprocess.run = dispatch
+    sys.exit(check.main())
+
+
+def _can_use_entry_worker(cmd, env, root, cli):
+    if not base._stock_check(cmd, None, env) or not env.get("ENTRY_WORLD"):
+        return False
+    gh, roadmap_path = root / "bin/gh", cli.parent.parent / "roadmap/roadmap.py"
+    try:
+        return (os.access(gh, os.X_OK) and hashlib.sha256(gh.read_bytes()).digest() == _ENTRY_GH_SHA
+                and hashlib.sha256(roadmap_path.read_bytes()).digest() == _ROADMAP_SHA)
+    except OSError:
+        return False
+
+
+def _run_entry_check(cmd, env, root, cli):
+    args = [str(a) for a in cmd]
+    if _can_use_entry_worker(args, env, root, cli):
+        result = base.worker_run([sys.executable, "-c", "import test_entry; test_entry._worker_entry_check()", *args[1:]], env)
+        result.args = args
+        return result
+    return subprocess.run(args, env=env, capture_output=True, text=True)
+
+
+def _worker_entry_cli():
+    import entry
+    sys.argv = ["entry.py", *sys.argv[1:]]
+    subprocess.run = lambda args, *pos, **kw: (
+        _inproc_entry_gh(args, kw) if not pos and isinstance(args, list) and args[:1] == ["gh"]
+        else base._REAL_RUN(args, *pos, **kw))
+    try:
+        sys.exit(entry.main())
+    except entry.Refused as error:
+        print(error, file=sys.stderr); sys.exit(1)
+
+
+def _run_entry_cli(args, env, bin_dir):
+    cli_args, gh = [str(a) for a in args], bin_dir / "gh"
+    full = [sys.executable, "-I", str(Path(__file__).resolve().parent / "entry.py"), *cli_args]
+    if (sys.platform.startswith("linux") and env.get("PYTHONPATH") == os.environ.get("PYTHONPATH")
+            and env["PATH"].split(os.pathsep)[0] == str(bin_dir) and env.get("ENTRY_WORLD")
+            and os.access(gh, os.X_OK) and hashlib.sha256(gh.read_bytes()).digest() == _ENTRY_GH_SHA):
+        result = base.worker_run([sys.executable, "-c", "import test_entry; test_entry._worker_entry_cli()", *cli_args], env)
+        result.args = full
+        return result
+    return subprocess.run(full, env=env, capture_output=True, text=True)
+
+
+def _entry_template():
+    global _ENTRY_TEMPLATE
+    if _ENTRY_TEMPLATE is None:
+        with _ENTRY_LOCK:
+            if _ENTRY_TEMPLATE is None:
+                case = EntryCheck("test_exact_entry_and_public_roadmap")
+                try:
+                    case._seed_entry()
+                    for repo in (case.public, case.repo): case.git(repo, "gc", "--quiet")
+                    tpl = {"tmp": case.tmp, "root": case.root, "base": case.base,
+                           "world_json": json.dumps(case.world), "plan_json": json.dumps(case.data)}
+                except BaseException:
+                    case.doCleanups(); raise
+                atexit.register(tpl["tmp"].cleanup)
+                _ENTRY_TEMPLATE = tpl
+    return _ENTRY_TEMPLATE
+
+
+def _source_template():
+    global _SOURCE_TEMPLATE
+    if _SOURCE_TEMPLATE is None:
+        with _SOURCE_LOCK:
+            if _SOURCE_TEMPLATE is None:
+                case = SourceCheck("test_versioned_line_passes")
+                try:
+                    case._seed_source(); case.git("gc", "--quiet")
+                    tpl = {"tmp": case.tmp, "root": case.root, "base": case.base}
+                except BaseException:
+                    case.doCleanups(); raise
+                atexit.register(tpl["tmp"].cleanup)
+                _SOURCE_TEMPLATE = tpl
+    return _SOURCE_TEMPLATE
+
 
 class EntryCheck(base.ReleaseCheck):
-    def setUp(self):
+    def _seed_entry(self):
         super().setUp()
         (self.public / "CHANGELOG.md").write_text(OLD)
         self.commit(self.public)
@@ -89,64 +309,30 @@ class EntryCheck(base.ReleaseCheck):
         self.world_path = self.root / "world.json"
         self.save_world()
         self.env["ENTRY_WORLD"] = str(self.world_path)
-        (self.bin / "gh").write_text(f'#!{sys.executable} -I\nFILTERS = {FILTERS!r}\n' + '''
-import json, os, sys
-args = sys.argv[1:]
-with open(os.environ["RELEASE_CALLS"], "a") as f:
-    f.write(json.dumps({"tool":"gh","args":args,"cwd":os.getcwd()})+"\\n")
-if os.environ.get("FAIL_GH"):
-    sys.exit(94)
-assert args[0] == "api" and not any(x in args for x in ("--method", "-X", "-f", "-F")), args
-path = next(x for x in args if x.startswith("repos/"))
-world = json.loads(open(os.environ["ENTRY_WORLD"]).read())
-if path not in world:
-    print("unexpected fixture read: "+path, file=sys.stderr)
-    sys.exit(95)
-expr = args[args.index("--jq")+1]
-data = world[path]
-issue, milestones, issues, refs, ticket = FILTERS
-
-def pick(row, *keys):
-    return {key: row.get(key) for key in keys}
-
-def project(row):
-    if expr == milestones:
-        return pick(row, "number", "title", "description", "html_url")
-    pull = row.get("pull_request") is not None
-    if expr == ticket:
-        return dict(pick(row, "number", "state", "state_reason"), pull=pull, html_url=row.get("html_url"))
-    summary = row.get("sub_issues_summary")
-    total = None if summary is None else summary.get("total")
-    if expr == issues:
-        return dict(pick(row, "number", "state", "state_reason"), sub_issues=total, html_url=row.get("html_url"))
-    milestone = row.get("milestone")
-    return dict(pick(row, "number", "body"),
-                milestone=pick({} if milestone is None else milestone, "number", "title"),
-                pull=pull, sub_issues=total)
-
-def render():
-    if expr not in FILTERS:
-        return None
-    rows = [data] if expr in (issue, ticket) else data
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        return None
-    if expr == refs:
-        return [r["ref"] for r in rows] if all(isinstance(r.get("ref"), str) for r in rows) else None
-    try:
-        return [json.dumps(project(r), ensure_ascii=False, separators=(",", ":"))
-                for r in rows if expr != issues or r.get("pull_request") is None]
-    except AttributeError:
-        return None
-
-lines = render()
-if lines is None:
-    import subprocess
-    sys.exit(subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(data), text=True).returncode)
-for line in lines:
-    print(line)
-''')
+        (self.bin / "gh").write_text(_ENTRY_GH_SCRIPT)
         self.replan()
         self.approve()
+
+    def setUp(self):
+        if base._active_cli() != base._DEFAULT_CLI:
+            return self._seed_entry()
+        tpl = _entry_template()
+        self.tmp = tempfile.TemporaryDirectory(prefix="release-entry-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copytree(tpl["root"], self.root, symlinks=True, dirs_exist_ok=True)
+        (self.repo, self.public, self.stage, self.evidence, self.bin, self.literals, self.plan, self.cli,
+         self.world_path) = [self.root / p for p in ("source", "public", "staging", "evidence", "bin",
+                             "named-terms.txt", "plan.json", "fixture-tools/release/release", "world.json")]
+        self.base, self.data, self.world = tpl["base"], json.loads(tpl["plan_json"]), json.loads(tpl["world_json"])
+        self.env = dict(os.environ, **_GIT_ENV, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                        RELEASE_CALLS=str(self.root / "calls.jsonl"), ENTRY_WORLD=str(self.world_path))
+
+    def check(self, version=base.VERSION, literals="fixture", **env):
+        inputs = [] if literals is None else ["--literals", self.literals if literals == "fixture" else literals]
+        cmd = [sys.executable, self.cli, "check", version, "--repo", self.repo,
+               "--plan", self.plan, "--staging", self.stage, "--evidence", self.evidence, *inputs]
+        return _run_entry_check(cmd, dict(self.env, **env), self.root, self.cli)
 
     def test_gh_filters_match_jq(self):
         self.assertEqual((self.bin / "gh").read_text().splitlines()[0], f"#!{sys.executable} -I")
@@ -599,6 +785,56 @@ for line in lines:
         self.assertEqual(actual, ONE_VERSION_CHANGELOG.encode())
         self.assertTrue(actual.endswith(COMBINED_CHANGELOG.removeprefix("# Changelog\n\n").encode()))
 
+    def test_entry_worker_fallback_and_template_isolation(self):
+        self.assertIsNotNone(globals().get("_run_entry_check"), "_run_entry_check helper missing")
+        self.assertIsNotNone(globals().get("_ENTRY_TEMPLATE"), "_ENTRY_TEMPLATE missing")
+        plan_before, world_before = self.plan.read_bytes(), self.world_path.read_bytes()
+        ok = self.check()
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        worker = getattr(base._WORKERS, "proc", None)
+        if sys.platform.startswith("linux"): self.assertIsNotNone(worker)
+        roadmap = self.cli.parent.parent / "roadmap/roadmap.py"
+        for path, replacement, marker in (
+            (self.bin / "gh", b"#!/bin/sh\necho custom-gh-fallback >&2\nexit 42\n", None),
+            (self.bin / "git", b"#!/bin/sh\nexit 42\n", None),
+            (roadmap, b"import sys\nprint('custom-roadmap-fallback', file=sys.stderr)\nsys.exit(42)\n", "custom-roadmap-fallback"),
+        ):
+            with self.subTest(tool=path.name):
+                self.outputs_clear(); original = path.read_bytes()
+                try:
+                    path.write_bytes(replacement); res = self.check()
+                    self.assertEqual((res.returncode, res.stdout, self.plan.read_bytes(), self.world_path.read_bytes()),
+                                     (1, "", plan_before, world_before))
+                    if marker: self.assertIn(marker, (self.evidence / "roadmap.log").read_text())
+                finally:
+                    path.write_bytes(original)
+        self.outputs_clear(); retry = self.check()
+        self.assertEqual((retry.returncode, self.plan.read_bytes()), (0, plan_before), retry.stdout + retry.stderr)
+        if worker: self.assertIs(base._WORKERS.proc, worker); self.assertIsNone(worker.poll())
+        tpl_root = _ENTRY_TEMPLATE["root"]; tpl_before = (tpl_root / "plan.json").read_bytes()
+
+        def mutate_or_check(mutate):
+            case = EntryCheck("test_exact_entry_and_public_roadmap"); case.setUp()
+            try:
+                if mutate:
+                    (case.repo / "changes/4101.md").write_text("kind: fixed\n\nMutated.\n")
+                    case.plan.write_text("{}"); case.world_path.write_text("{}"); return 0
+                return case.check().returncode
+            finally:
+                case.doCleanups()
+
+        with ThreadPoolExecutor(2) as pool:
+            f1, f2 = pool.submit(mutate_or_check, True), pool.submit(mutate_or_check, False)
+            self.assertEqual((f1.result(), f2.result()), (0, 0))
+        self.assertEqual((tpl_root / "plan.json").read_bytes(), tpl_before)
+        src = SourceCheck("test_versioned_line_passes"); src.setUp()
+        try:
+            src.issue(4101, {"number": 23, "title": "0.1.1"}); src.plant(4101); src.commit("v")
+            (src.bin / "gh").write_bytes(b"#!/bin/sh\necho custom-source-gh >&2\nexit 42\n")
+            self.assertEqual(src.run_check("changes/").returncode, 1)
+        finally:
+            src.doCleanups()
+
 
 COMBINED_BASE = "# Changelog\n\n## 0.0.5 · 2026-01-05\n\nContext: Earlier public entry.  \n"
 COMBINED_CHANGELOG = """# Changelog
@@ -728,47 +964,35 @@ What is being built now, and what comes next.
 - None right now.
 """
 
-FAKE_GH = '''#!/usr/bin/env python3
-import json, os, subprocess, sys
-args = sys.argv[1:]
-assert args[0] == "api" and not any(x in args for x in ("--method", "-X", "-f", "-F")), args
-path = next(x for x in args if x.startswith("repos/"))
-world = json.loads(open(os.environ["ENTRY_WORLD"]).read())
-if path not in world:
-    print("unexpected fixture read: "+path, file=sys.stderr)
-    sys.exit(95)
-sys.exit(subprocess.run(["/usr/bin/jq", "-cr", args[args.index("--jq")+1]],
-                        input=json.dumps(world[path]), text=True).returncode)
-'''
-
-
 class SourceCheck(unittest.TestCase):
-    def setUp(self):
+    def _seed_source(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="entry-source-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.repo = self.root / "source"
-        self.repo.mkdir()
+        self.repo, self.bin, self.world_path = self.root / "source", self.root / "bin", self.root / "world.json"
+        self.repo.mkdir(); self.bin.mkdir()
         self.world = {}
-        self.world_path = self.root / "world.json"
-        self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                        GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
-                        GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
-                        GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
+        self.env = dict(os.environ, **_GIT_ENV, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                        ENTRY_WORLD=str(self.world_path))
         self.git("init", "-q", "-b", "main")
         self.git("remote", "add", "origin", "https://github.com/example-owner/example-repo.git")
         (self.repo / "changes").mkdir()
         (self.repo / "changes/README.md").write_text("Synthetic contract.\n")
         self.commit("base")
         self.base = self.git("rev-parse", "HEAD").stdout.strip()
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        fake = bindir / "gh"
-        fake.write_text(FAKE_GH)
-        fake.chmod(0o755)
-        self.env["PATH"] = f"{bindir}{os.pathsep}{self.env['PATH']}"
-        self.env["ENTRY_WORLD"] = str(self.world_path)
+        fake = self.bin / "gh"; fake.write_text(_ENTRY_GH_SCRIPT); fake.chmod(0o755)
         self.save()
+
+    def setUp(self):
+        tpl = _source_template()
+        self.tmp = tempfile.TemporaryDirectory(prefix="entry-source-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copytree(tpl["root"], self.root, symlinks=True, dirs_exist_ok=True)
+        self.repo, self.bin, self.world_path = self.root / "source", self.root / "bin", self.root / "world.json"
+        self.world, self.base = {}, tpl["base"]
+        self.env = dict(os.environ, **_GIT_ENV, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                        ENTRY_WORLD=str(self.world_path))
 
     def git(self, *args):
         result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", self.repo, *args],
@@ -794,10 +1018,11 @@ class SourceCheck(unittest.TestCase):
         path.write_text(f"kind: added\n\n{sentence}\n")
         return path
 
+    def run_entry(self, *args):
+        return _run_entry_cli(["--repo", str(self.repo), *args], self.env, self.bin)
+
     def run_check(self, *extra):
-        return subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent / "entry.py"),
-                               "--repo", str(self.repo), "--base", self.base, *extra],
-                              env=self.env, capture_output=True, text=True)
+        return self.run_entry("--base", self.base, *extra)
 
     def test_changed_line_without_a_version_milestone_fails(self):
         self.issue(7001, None)
@@ -830,9 +1055,7 @@ class SourceCheck(unittest.TestCase):
         self.issue(4101, {"number": 23, "title": "0.1.1"})
         self.plant(4101, "You can check a changelog line before it merges.")
         self.commit("both")
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent / "entry.py"),
-                                 "--repo", str(self.repo), "changes/4101.md"],
-                                env=self.env, capture_output=True, text=True)
+        result = self.run_entry("changes/4101.md")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip(), "entry: pass (1 changelog line)")
         self.assertNotIn("7001", result.stdout + result.stderr)
@@ -857,9 +1080,7 @@ class SourceCheck(unittest.TestCase):
         self.assertIn("entry: pass (no changed changelog line)", result.stdout)
 
     def test_directory_check_needs_a_base(self):
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent / "entry.py"),
-                                 "--repo", str(self.repo), "changes/"],
-                                env=self.env, capture_output=True, text=True)
+        result = self.run_entry("changes/")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("entry: checking a changes directory needs --base", result.stderr)
 
@@ -905,9 +1126,7 @@ class SourceCheck(unittest.TestCase):
         result = self.run_check("changes/")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip(), "entry: pass (3 changelog lines)")
-        named = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent / "entry.py"),
-                                "--repo", str(self.repo), "--", "changes/121.md", "changes/closedwiz-121.md"],
-                               env=self.env, capture_output=True, text=True)
+        named = self.run_entry("--", "changes/121.md", "changes/closedwiz-121.md")
         self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
         (self.repo / "changes/closedwiz-121.md").write_text("kind: added\n\nTampered moved line.\n")
         self.commit("tampered")
