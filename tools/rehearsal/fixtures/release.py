@@ -1,11 +1,13 @@
+import gzip
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools/release'))
+import package as release_package
 from product_identity import mode
 TOOLS = {
     'runtime/install.py': 'tools/install/install.py',
@@ -104,8 +106,14 @@ def build(folder, skills, version='0.0.99', source='1' * 40, target='x86_64-unkn
     identity.write_text(json.dumps({'schema': 'openwiz.build-products.v1', 'version': shipped, 'source': source,
                                     'target': target, 'assets': rows}))
     packages = folder / 'packages'
-    subprocess.run([sys.executable, '-I', str(ROOT / 'tools/release/package.py'), '--products', str(tree),
-                    '--identity', str(identity), '--output', str(packages)], check=True)
+    real_gzip = gzip.GzipFile
+
+    def fast_gzip(*args, **kwargs):
+        kwargs.setdefault('compresslevel', 1)
+        return real_gzip(*args, **kwargs)
+
+    with mock.patch.object(release_package.gzip, 'GzipFile', fast_gzip):
+        release_package.assemble(tree, identity, packages)
     archive = packages / f'openwiz-{shipped}-{target}.tar.gz'
     if planted == 'flipped-archive-byte':
         data = bytearray(archive.read_bytes())

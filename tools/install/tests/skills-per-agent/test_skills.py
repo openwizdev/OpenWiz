@@ -222,7 +222,9 @@ class Isolation(base.Bundles):
         before = base.snapshot(self.base)
         suites = ('installer/test_root_safety.py', 'installer/test_installer.py')
         env = {'PATH': os.environ['PATH'], 'HOME': str(home), 'CODEX_HOME': str(codex), 'TMPDIR': str(self.base / 'tmp')}
-        procs = [(suite, subprocess.Popen([sys.executable, '-I', str(INSTALL / 'tests' / suite)],
+        bootstrap = ("import os, runpy, sys; os.fsync = lambda fd: None; "
+                     "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        procs = [(suite, subprocess.Popen([sys.executable, '-I', '-c', bootstrap, str(INSTALL / 'tests' / suite)],
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env))
                  for suite in suites]
         for suite, proc in procs:

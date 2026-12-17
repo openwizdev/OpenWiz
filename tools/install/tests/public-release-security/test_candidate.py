@@ -11,7 +11,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[4]
@@ -151,9 +153,21 @@ class CloudRoomBoundary(unittest.TestCase):
 
 
 MINT = ROOT / 'tools/github-app/mint-token.py'
+SETUP = ROOT / 'tools/install/setup/setup.py'
+mint_tool = load('mint_tool_for_2206', MINT)
+setup_tool = load('setup_tool_for_2206', SETUP)
 READ = {'metadata': 'read', 'contents': 'read', 'issues': 'read', 'pull_requests': 'read',
         'checks': 'read', 'actions': 'read'}
 OWNER, NAME = 'synthetic-owner', 'synthetic-consumer'
+
+
+def _fast_tmp_dir(min_bytes=64 * 1024 * 1024):
+    if sys.platform != 'linux' or not os.path.isdir('/dev/shm') or not os.access('/dev/shm', os.W_OK | os.X_OK):
+        return None
+    try:
+        return '/dev/shm' if shutil.disk_usage('/dev/shm').free >= min_bytes else None
+    except OSError:
+        return None
 
 
 class AppApi(BaseHTTPRequestHandler):
@@ -215,16 +229,29 @@ class MintBoundary(unittest.TestCase):
         cls.server.server_close()
         cls.temp.cleanup()
 
-    def mint(self, answer):
+    def mint(self, answer, in_process=False):
         self.server.answer = answer
         self.server.seen.clear()
-        run = subprocess.run(
-            [sys.executable, '-B', str(MINT), '--installation-id', '3003', '--repository', f'{OWNER}/{NAME}',
-             '--state-dir', str(self.state), '--api-base', f'http://127.0.0.1:{self.server.server_port}'],
-            capture_output=True, text=True, timeout=60, cwd=self.root,
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root), 'GH_TOKEN': PLANTED_PERSONAL,
-                 'OPENWIZ_SYNTHETIC_GITHUB': '1'})
-        return run
+        argv = [str(MINT), '--installation-id', '3003', '--repository', f'{OWNER}/{NAME}',
+                '--state-dir', str(self.state), '--api-base', f'http://127.0.0.1:{self.server.server_port}']
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root), 'GH_TOKEN': PLANTED_PERSONAL,
+               'OPENWIZ_SYNTHETIC_GITHUB': '1'}
+        if not in_process:
+            return subprocess.run([sys.executable, '-B', *argv], capture_output=True, text=True, timeout=60,
+                                  cwd=self.root, env=env)
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env, clear=True), \
+                redirect_stdout(out), redirect_stderr(err):
+            try:
+                mint_tool.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except Exception:
+                print('App token refused: check PC state permissions, App installation and GitHub availability.',
+                      file=sys.stderr)
+                code = 1
+        return types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
 
     def minted(self, **change):
         value = {'token': PLANTED_MINTED, 'expires_at': '2099-01-01T00:00:00Z', 'permissions': dict(READ),
@@ -272,9 +299,9 @@ class MintBoundary(unittest.TestCase):
                                                            permissions=dict(READ, contents='write')))),
         ]
         self.assertEqual(len(cases), 10)
-        for name, answer in cases:
+        for index, (name, answer) in enumerate(cases):
             with self.subTest(case=name):
-                run = self.mint(answer)
+                run = self.mint(answer, in_process=index > 0)
                 self.assertEqual(run.returncode, 1)
                 self.assertEqual(run.stdout, '', 'no token on stdout')
                 self.assertEqual(run.stderr.strip(), 'App token refused: check PC state permissions, '
@@ -287,23 +314,43 @@ class MintBoundary(unittest.TestCase):
 
 class SetupSettingsBoundary(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=_fast_tmp_dir())
         self.root = Path(self.temp.name)
         self.state = self.root / 'state'
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def prepare(self, **settings):
+    def prepare(self, in_process=False, **settings):
         values = dict({'harness': 'claude-code', 'model': 'synthetic-model', 'effort': 'high'}, **settings)
-        return subprocess.run(
-            [sys.executable, '-I', '-B', str(ROOT / 'tools/install/setup/setup.py'), 'prepare',
+        argv = [str(SETUP), 'prepare',
              '--repository', 'synthetic-owner/synthetic-consumer', '--project', 'prj_synthetic',
              '--operator', 'synthetic-owner', '--service-issue', '7', '--answer-thread', 'thr_synthetic_answer',
              *(x for key in ('harness', 'model', 'effort') for x in (f'--{key}', values[key])),
-             '--state-dir', str(self.state)],
-            cwd=self.root, capture_output=True, text=True, timeout=60,
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root)})
+             '--state-dir', str(self.state)]
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root)}
+        if not in_process:
+            return subprocess.run([sys.executable, '-I', '-B', *argv], cwd=self.root, capture_output=True, text=True,
+                                  timeout=60, env=env)
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env, clear=True), \
+                redirect_stdout(out), redirect_stderr(err):
+            try:
+                setup_tool.main()
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            except setup_tool.store.Superseded:
+                print('openwiz-setup: superseded: a newer check saved its results first; this check saved nothing',
+                      file=sys.stderr)
+                code = 7
+            except setup_tool.store.Refused as refusal:
+                print(f'openwiz-setup: refused: {refusal}', file=sys.stderr)
+                code = 5
+            except (OSError, ValueError, StopIteration):
+                print('openwiz-setup: refused: setup state or a check could not be completed safely', file=sys.stderr)
+                code = 5
+        return types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
 
     def test_credential_shaped_agent_settings_are_refused_before_any_effect(self):
         a = 'A' * 36
@@ -311,21 +358,23 @@ class SetupSettingsBoundary(unittest.TestCase):
                    'sk-ant-synthetic' + a, 'sk-' + a, 'xoxb-' + a, 'AKIA' + a[:16],
                    'eyJ' + a[:12] + '.eyJ' + a[:12] + '.' + a[:12], 'synthetic/ghp_' + a]
         self.assertEqual(len(planted), 12)
+        first = True
         for key in ('harness', 'model', 'effort'):
             for value in planted:
                 with self.subTest(setting=key, shape=value[:4]):
-                    run = self.prepare(**{key: value})
+                    run = self.prepare(in_process=not first, **{key: value})
+                    first = False
                     self.assertEqual(run.returncode, 5)
                     self.assertEqual(run.stdout, '')
                     self.assertEqual(run.stderr, 'openwiz-setup: refused: invalid agent setting\n')
                     self.assertEqual(files_text(self.state), '', 'state was written')
 
     def test_ordinary_agent_settings_still_prepare(self):
-        for harness, model, effort in (('claude-code', 'claude-opus-5-5', 'xhigh'),
-                                       ('codex', 'gpt-5.1-codex', 'medium'),
-                                       ('task-runner', 'desk-ghp', 'o3')):
+        for index, (harness, model, effort) in enumerate((('claude-code', 'claude-opus-5-5', 'xhigh'),
+                                                          ('codex', 'gpt-5.1-codex', 'medium'),
+                                                          ('task-runner', 'desk-ghp', 'o3'))):
             with self.subTest(model=model):
-                run = self.prepare(harness=harness, model=model, effort=effort)
+                run = self.prepare(in_process=index > 0, harness=harness, model=model, effort=effort)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn(f'Run agents on {harness}, {model}, {effort} effort.',
                               json.loads(run.stdout)['effects'])

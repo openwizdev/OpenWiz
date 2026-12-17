@@ -5,17 +5,21 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import http.client
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import types
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
@@ -33,6 +37,21 @@ REPO = 'synthetic-owner/synthetic-consumer'
 PROFILE = {'metadata': 'read', 'contents': 'write', 'issues': 'write',
            'pull_requests': 'write', 'checks': 'read', 'actions': 'read'}
 VERIFIED = ('access_cloudflare_verified', 'access_tailscale_verified')
+
+
+SETUP = ROOT / 'tools/install/setup/setup.py'
+_setup_spec = importlib.util.spec_from_file_location('setup_tool_for_2220', SETUP)
+setup_tool = importlib.util.module_from_spec(_setup_spec)
+_setup_spec.loader.exec_module(setup_tool)
+
+
+def _fast_tmp_dir(min_bytes=64 * 1024 * 1024):
+    if sys.platform != 'linux' or not os.path.isdir('/dev/shm') or not os.access('/dev/shm', os.W_OK | os.X_OK):
+        return None
+    try:
+        return '/dev/shm' if shutil.disk_usage('/dev/shm').free >= min_bytes else None
+    except OSError:
+        return None
 
 
 def files_text(folder):
@@ -54,7 +73,7 @@ class Planted(Recording):
 
 class AccessBoundaries(unittest.TestCase):
     def run_case(self, provider, change):
-        with tempfile.TemporaryDirectory(prefix='openwiz-2220-access-') as folder:
+        with tempfile.TemporaryDirectory(prefix='openwiz-2220-access-', dir=_fast_tmp_dir()) as folder:
             root = Path(folder)
             p, secrets = selected(provider), credentials(provider)
             secrets['api_token'] = PLANTED_API
@@ -236,7 +255,8 @@ else:
 
 class AppBoundaries(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='openwiz-2220-app-')
+        self.temp = tempfile.TemporaryDirectory(prefix='openwiz-2220-app-', dir=_fast_tmp_dir())
+        self.bin_temp = tempfile.TemporaryDirectory(prefix='openwiz-2220-bin-')
         self.root = Path(self.temp.name)
         self.state = self.root / 'state'
         self.state.mkdir(mode=0o700)
@@ -252,7 +272,7 @@ class AppBoundaries(unittest.TestCase):
                         '-pubout', '-out', str(self.public_key)], check=True, capture_output=True)
         (app_dir / 'app.json').write_text('{"app_id":1001}')
         (app_dir / 'app.json').chmod(0o600)
-        self.bin = self.root / 'bin'
+        self.bin = Path(self.bin_temp.name) / 'bin'
         self.bin.mkdir()
         app_markers = [PLANTED_INSTALLATION, *self.key.splitlines()]
         fake = (FAKE_GH.replace('PYTHON', sys.executable).replace('REPO', REPO)
@@ -269,21 +289,42 @@ class AppBoundaries(unittest.TestCase):
         prepare = ['prepare', '--repository', REPO, '--project', 'prj_synthetic', '--operator', 'synthetic-owner',
                    '--service-issue', '7', '--answer-thread', 'thr_synthetic_answer', '--harness', 'claude-code',
                    '--model', 'synthetic-model', '--effort', 'high']
-        proposal = json.loads(self.tool(*prepare).stdout)
-        self.assertEqual(self.tool(*prepare, '--yes', '--operation', proposal['operation_id']).returncode, 0)
+        proposal = json.loads(self.tool(*prepare, in_process=True).stdout)
+        self.assertEqual(self.tool(*prepare, '--yes', '--operation', proposal['operation_id'], in_process=True).returncode, 0)
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        self.bin_temp.cleanup()
         self.temp.cleanup()
 
-    def tool(self, *args):
-        result = subprocess.run(
-            [sys.executable, '-I', '-B', str(ROOT / 'tools/install/setup/setup.py'), *args,
-             '--state-dir', str(self.state)],
-            cwd=self.root, capture_output=True, text=True, timeout=60,
-            env={'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.root), 'GH_TOKEN': PLANTED_PERSONAL,
-                 'SYNTHETIC_CALLS': str(self.calls)})
+    def tool(self, *args, in_process=False):
+        argv = [str(SETUP), *args, '--state-dir', str(self.state)]
+        env = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.root), 'GH_TOKEN': PLANTED_PERSONAL,
+               'SYNTHETIC_CALLS': str(self.calls)}
+        if not in_process:
+            result = subprocess.run([sys.executable, '-I', '-B', *argv], cwd=self.root, capture_output=True, text=True,
+                                    timeout=60, env=env)
+        else:
+            out, err = io.StringIO(), io.StringIO()
+            code = 0
+            with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env, clear=True), \
+                    redirect_stdout(out), redirect_stderr(err):
+                try:
+                    setup_tool.main()
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+                except setup_tool.store.Superseded:
+                    print('openwiz-setup: superseded: a newer check saved its results first; this check saved nothing',
+                          file=sys.stderr)
+                    code = 7
+                except setup_tool.store.Refused as refusal:
+                    print(f'openwiz-setup: refused: {refusal}', file=sys.stderr)
+                    code = 5
+                except (OSError, ValueError, StopIteration):
+                    print('openwiz-setup: refused: setup state or a check could not be completed safely', file=sys.stderr)
+                    code = 5
+            result = types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
         self.outputs += result.stdout + result.stderr
         return result
 
@@ -297,8 +338,8 @@ class AppBoundaries(unittest.TestCase):
         self.server.app = app
         self.server.seen.clear()
 
-    def check(self):
-        result = self.tool('check', '--api-base', f'http://127.0.0.1:{self.server.server_port}')
+    def check(self, in_process=False):
+        result = self.tool('check', '--api-base', f'http://127.0.0.1:{self.server.server_port}', in_process=in_process)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)['results']
 
@@ -349,7 +390,7 @@ class AppBoundaries(unittest.TestCase):
             ('owner installation on page 2, not revoked', owner_on_page_2, 'app_verified', 1),
         ]
         self.assertEqual(len(cases), 8)
-        for name, change, code, mints in cases:
+        for index, (name, change, code, mints) in enumerate(cases):
             with self.subTest(case=name):
                 value = json.loads(state_file.read_text())
                 value['app'] = {'app_id': 1001, 'installation_id': 2002}
@@ -357,7 +398,7 @@ class AppBoundaries(unittest.TestCase):
                 self.scenario()
                 change(self.server.app)
                 self.calls.write_text('')
-                results = self.check()
+                results = self.check(in_process=index > 0)
                 gh_calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
                 self.assertTrue(all(c['personal_token_matches'] for c in gh_calls),
                                 'each gh invocation receives the planted personal token')

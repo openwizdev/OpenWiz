@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[4]
@@ -24,6 +27,30 @@ CONTRACTS_READ_FROM_ABOVE_SKILLS = (('to-tickets/scripts/check-approval.sh', 'co
                                     ('write-driver/scripts/write_driver.py', 'contracts/write-driver.v1.md'))
 
 
+def _fast_tmp_dir(min_bytes=64 * 1024 * 1024):
+    if sys.platform != 'linux' or not os.path.isdir('/dev/shm') or not os.access('/dev/shm', os.W_OK | os.X_OK):
+        return None
+    try:
+        return '/dev/shm' if shutil.disk_usage('/dev/shm').free >= min_bytes else None
+    except OSError:
+        return None
+
+
+def _worker_count(task_count):
+    if task_count <= 0:
+        return 1
+    detected = os.cpu_count() or 1
+    try:
+        parts = Path('/sys/fs/cgroup/cpu.max').read_text(encoding='utf-8').split()
+        if len(parts) >= 2 and parts[0] != 'max':
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                detected = min(detected, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(detected, 8, task_count))
+
+
 def run(args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
 
@@ -33,7 +60,7 @@ class InstalledContracts(unittest.TestCase):
     def setUpClass(cls):
         if not (ROOT / '.wizskills/skills').is_dir():
             raise AssertionError('Install WizSkills first: python3 -I tools/wizskills/install.py')
-        cls.tmp = tempfile.TemporaryDirectory(prefix='openwiz-installed-contracts-')
+        cls.tmp = tempfile.TemporaryDirectory(prefix='openwiz-installed-contracts-', dir=_fast_tmp_dir())
         work = Path(cls.tmp.name)
         source = run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], check=True).stdout.strip()
         binaries, job = work / 'bin', work / 'job'
@@ -44,9 +71,15 @@ class InstalledContracts(unittest.TestCase):
         result = run(collector(ROOT, binaries, products, source, TARGET, receipts, VERSION))
         assert result.returncode == 0, 'build_products refused: ' + result.stderr
         package = work / 'package'
-        result = run([sys.executable, '-I', str(ROOT / 'tools/release/package.py'), '--products', str(products),
-                      '--identity', str(products) + '.json', '--output', str(package)])
-        assert result.returncode == 0, 'package refused: ' + result.stderr
+        import package as release_package
+        real_gzip = gzip.GzipFile
+
+        def fast_gzip(*args, **kwargs):
+            kwargs.setdefault('compresslevel', 1)
+            return real_gzip(*args, **kwargs)
+
+        with mock.patch.object(release_package.gzip, 'GzipFile', fast_gzip):
+            release_package.assemble(products, Path(str(products) + '.json'), package)
         manifest = package / f'openwiz-{VERSION}-{TARGET}.manifest.json'
         digest = (package / f'openwiz-{TARGET}.sha256').read_text().split()[0]
         cls.root, cls.home = work / 'installed', work / 'home'
@@ -96,7 +129,7 @@ class InstalledContracts(unittest.TestCase):
             return checker, run(['sh', str(checker), '--checkpoints', '7'], input=OLD_SPEC_WITHOUT_CHECKPOINTS,
                                 env={'PATH': os.environ['PATH'], 'HOME': str(self.home)})
 
-        with ThreadPoolExecutor(max_workers=min(len(self.bases), max(2, os.cpu_count() or 2))) as pool:
+        with ThreadPoolExecutor(max_workers=_worker_count(len(self.bases))) as pool:
             results = list(pool.map(check_base, self.bases))
         for base, (checker, result) in zip(self.bases, results):
             with self.subTest(installed=str(base)):
@@ -124,7 +157,7 @@ class InstalledContracts(unittest.TestCase):
                         '--skills', 'launch-fleet@' + version, '--step', 'Testing the install.'],
                        env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
 
-        with ThreadPoolExecutor(max_workers=min(len(targets), max(2, os.cpu_count() or 2))) as pool:
+        with ThreadPoolExecutor(max_workers=_worker_count(len(targets))) as pool:
             results = list(pool.map(check_status, targets))
         for base, result in zip(targets, results):
             with self.subTest(installed=str(base)):
@@ -162,7 +195,7 @@ class InstalledContracts(unittest.TestCase):
             return run([sys.executable, '-I', '-c', probe, str(base)],
                        env={'PATH': str(self.path_without_gh), 'HOME': str(self.home)})
 
-        with ThreadPoolExecutor(max_workers=min(len(self.bases), max(2, os.cpu_count() or 2))) as pool:
+        with ThreadPoolExecutor(max_workers=_worker_count(len(self.bases))) as pool:
             results = list(pool.map(check_imports, self.bases))
         for base, result in zip(self.bases, results):
             with self.subTest(installed=str(base)):
