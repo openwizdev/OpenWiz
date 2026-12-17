@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
+import atexit
+import contextlib
 import copy
+import io
+import sys
+import threading
+import time
+from types import SimpleNamespace
 import hashlib
 import json
 import os
@@ -21,7 +28,9 @@ ENTRY = ("## 0.0.99 · 2026-11-02\n\nA synthetic release.\n\n"
          "[Full release on GitHub](https://github.com/example-owner/example-release/releases/tag/v0.0.99)\n")
 
 RECORDER = r'''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, sys
+if __name__ == "__main__":
+    import subprocess
 PUBLIC = @PUBLIC@
 tool = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -125,8 +134,80 @@ sys.exit(subprocess.run([REAL_GIT]+mapped).returncode)
 '''.replace("REAL_GIT", repr(REAL_GIT)).replace("@PUBLIC@", repr(PUBLIC))
 
 
+_LOCK = threading.Lock()
+_PUBLISH_TEMPLATE = None
+
+
+def _publish_template():
+    global _PUBLISH_TEMPLATE
+    with _LOCK:
+        if _PUBLISH_TEMPLATE is None:
+            case = Publish()
+            try:
+                case._paths()
+                case._seed()
+                for repo in (case.repo, case.remote):
+                    case.git(repo, "gc", "--quiet")
+            except BaseException:
+                case.doCleanups()
+                raise
+            atexit.register(case.doCleanups)
+            _PUBLISH_TEMPLATE = case
+        return _PUBLISH_TEMPLATE
+
+
+def _inproc_recorder(script, cmd, *, cwd, env, timeout, input=None, **kwargs):
+    deadline = time.monotonic() + timeout
+    out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+    err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+
+    def git(args, **options):
+        passthrough = not options.get("capture_output")
+        if passthrough:
+            options.update(capture_output=True, input=input or b"")
+        result = subprocess.run(args, cwd=cwd, env=env, timeout=max(0, deadline-time.monotonic()), **options)
+        if passthrough:
+            out.buffer.write(result.stdout)
+            err.buffer.write(result.stderr)
+        return result
+
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        old = sys.argv, sys.stdin
+        try:
+            sys.argv, sys.stdin = cmd, io.TextIOWrapper(io.BytesIO(input or b""))
+            exec(script, {"__name__": "recorder", "subprocess": SimpleNamespace(run=git)})
+        except SystemExit as exit:
+            return subprocess.CompletedProcess(cmd, exit.code, out.buffer.getvalue(), err.buffer.getvalue())
+        finally:
+            sys.argv, sys.stdin = old
+    raise AssertionError("recorder returned without exit")
+
+
+def _run_publish():
+    import check, publish
+    sys.argv = sys.argv[1:]
+    script = compile((Path(os.environ["CALLS"]).parent / "bin/git").read_bytes(), "recorder", "exec")
+
+    def dispatch(cmd, **kwargs):
+        if cmd[0] in ("git", "gh"):
+            return _inproc_recorder(script, cmd, **kwargs)
+        return subprocess.run(cmd, **kwargs)
+
+    check.subprocess = SimpleNamespace(run=dispatch, DEVNULL=subprocess.DEVNULL,
+                                       TimeoutExpired=subprocess.TimeoutExpired)
+    sys.exit(publish.main())
+
+
+def _worker_publish(args, env, timeout=120):
+    import test as runner
+    cmd = [sys.executable, "-c", "import test_publish; test_publish._run_publish()", *args[1:]]
+    result = runner.worker_run(cmd, env, timeout=timeout)
+    result.args = args
+    return result
+
+
 class Publish(unittest.TestCase):
-    def setUp(self):
+    def _paths(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="publish-proof-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -138,18 +219,27 @@ class Publish(unittest.TestCase):
                         GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
                         GIT_AUTHOR_EMAIL="123+fixture@users.noreply.github.com",
                         GIT_COMMITTER_EMAIL="123+fixture@users.noreply.github.com")
+
+    def _seed(self):
         self.repo.mkdir()
         self.git(self.repo, "init", "-q", "-b", "main")
         (self.repo/"README.md").write_text("# Synthetic public base\n")
         self.commit()
         self.base = self.oid("HEAD")
         self.git(self.root, "clone", "--bare", self.repo, self.remote)
+        self.git(self.remote, "remote", "set-url", "origin", "../export")
         self.git(self.repo, "checkout", "-qb", "export/openwiz-"+VERSION)
         (self.repo/"README.md").write_text("# Synthetic export\n")
         (self.repo/"CHANGELOG.md").write_text("# Changelog\n\n"+ENTRY+"\n## 0.0.98 · 2026-11-01\n\nOlder fixture.\n")
         self.commit()
         self.head = self.oid("HEAD")
         self.git(self.repo, "remote", "add", "origin", PUBLIC)
+
+    def setUp(self):
+        self._paths()
+        template = _publish_template()
+        shutil.copytree(template.root, self.root, dirs_exist_ok=True)
+        self.head, self.base = template.head, template.base
         self.report = self.root/"report.json"
         self.data = {
             "schema":"openwiz.release-check.v1", "version":VERSION, "status":"pass",
@@ -191,8 +281,9 @@ class Publish(unittest.TestCase):
             args += ["--report", str(self.report)]
         if backfill:
             args += ["--backfill"]
-        r = subprocess.run(args, env=dict(self.env, **env), capture_output=True, text=True)
-        return r
+        if sys.platform.startswith("linux") and "--help" not in args:
+            return _worker_publish(args, dict(self.env, **env))
+        return subprocess.run(args, env=dict(self.env, **env), capture_output=True, text=True)
 
     def calls(self):
         path = self.root/"calls.jsonl"
@@ -218,7 +309,7 @@ class Publish(unittest.TestCase):
         self.data["files"][0]["sha256"] = hashlib.sha256(text.encode()).hexdigest()
         self.save()
 
-    @unittest.skipUnless(os.sys.platform.startswith("linux"), "Linux worker")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux worker")
     def test_worker_matches_cli_and_recovers_after_timeout(self):
         other = Publish()
         other.setUp()
@@ -229,6 +320,9 @@ class Publish(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             _worker_publish(["python3", str(CLI), "publish"], self.env, timeout=0)
         self.assertIsNotNone(runner._WORKERS.proc.poll())
+        killed = runner.worker_run([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+                                   self.env, timeout=5)
+        self.assertEqual((killed.returncode, killed.stdout, killed.stderr), (-15, "", ""))
         for approval in ("wrong ' value", "publish "+VERSION):
             fast = self.publish(approval)
             real = subprocess.run(["python3", str(CLI), "publish", VERSION, "--repo", str(other.repo),
@@ -572,4 +666,5 @@ class Publish(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(CLI.parent))
     unittest.main(verbosity=2)

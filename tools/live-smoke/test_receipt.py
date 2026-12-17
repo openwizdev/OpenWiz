@@ -59,6 +59,53 @@ COMBINED_NOTES = ''.join(
     for v, p in HEADLINES).rstrip('\n') + '\n'
 
 
+_REAL_LAUNCH = smoke.launch
+
+
+def _fast_launch(kit, argv, token_env=None):
+    if not argv or argv[0] != str(FAKE) or token_env is not None:
+        return _REAL_LAUNCH(kit, argv, token_env)
+    root, args = Path(kit['cwd']), argv[1:]
+    with (root / 'calls').open('a') as log:
+        print(json.dumps(args), file=log)
+    try:
+        replies = json.loads((root / 'replies.json').read_text())
+        reply = replies.get(' '.join(args)) or replies.get(' '.join(args[:3])) or replies[args[0]]
+        raw = (str(reply['out']) + '\n').encode()
+        code = reply['exit']
+    except (OSError, ValueError, KeyError, IndexError):
+        return 1, b''
+    if len(raw) >= smoke.LIMIT:
+        raise smoke.Refusal('output_limit')
+    return code, raw
+
+
+smoke.launch = _fast_launch
+
+
+def _run_smoke_inproc(kit_path, state, mode, candidate_path):
+    try:
+        kit = smoke.load_kit(kit_path)
+        if kit['openwiz'] != str(FAKE) or any(
+                'token_env' in step or ('argv' in step and step['argv'][0] != str(FAKE))
+                for step in kit['steps']):
+            return None
+        smoke.verify_artifacts(kit)
+        if mode == ('--fixture',) and kit['mode'] != 'fixture':
+            raise smoke.Refusal('mode_mismatch')
+        if mode[0] == '--execute' and (kit['mode'] != 'live' or mode[1] != smoke.digest(kit)):
+            raise smoke.Refusal('approval_mismatch')
+        candidate = smoke.decode(candidate_path.read_bytes())
+        if mode == ('--dry-run',):
+            smoke.bind_candidate(kit, candidate)
+            return 0, smoke.report(kit, smoke.initial(kit), 'not_run', 'dry_run')
+        doc, code = smoke.run(kit, state, candidate)
+        return code, doc
+    except (smoke.Refusal, OSError, TypeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        reason = str(error) if isinstance(error, smoke.Refusal) else 'invalid_input'
+        return 2, {'schema': 'openwiz.live-smoke.v1', 'verdict': 'incomplete', 'reason': reason}
+
+
 def contract_sha(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=False).encode()).hexdigest()
@@ -153,10 +200,15 @@ class Receipts(unittest.TestCase):
             call(*args)
         self.assertEqual(str(caught.exception), reason)
 
-    def execute(self, *mode, candidate=None):
+    def execute(self, *mode, candidate=None, subprocess_cli=False):
         path = self.root / 'candidate.json'
         path.write_text(json.dumps(self.candidate if candidate is None else candidate))
         mode = mode or ('--execute', smoke.digest(self.kit))
+        if not subprocess_cli and self.kit.get('openwiz') == str(FAKE) and (
+                mode in (('--fixture',), ('--dry-run',)) or len(mode) == 2 and mode[0] == '--execute'):
+            result = _run_smoke_inproc(self.kit_path, self.state, mode, path)
+            if result is not None:
+                return result
         result = subprocess.run([sys.executable, '-I', str(RUNNER), '--kit', str(self.kit_path),
                                  '--state', str(self.state), *mode, '--candidate', str(path)],
                                 capture_output=True, text=True, timeout=60)
@@ -188,7 +240,8 @@ class Receipts(unittest.TestCase):
         argv = [str(fixture.FAKE), 'send', '--name', "a b'c"]
         self.replies(send={'out': 'synthetic', 'exit': 7})
         real = subprocess.run(argv, cwd=self.root, capture_output=True, timeout=5)
-        self.assertEqual(fixture.smoke.launch.__name__, '_fast_launch')
+        self.assertEqual(real.returncode, 7)
+        self.assertIs(fixture.smoke.launch, fixture._fast_launch)
         self.assertEqual(fixture.smoke.launch(self.kit, argv), (real.returncode, real.stdout))
         self.assertEqual(self.calls(), [argv[1:], argv[1:]])
         fixture._REAL_LAUNCH = Mock()
@@ -199,7 +252,7 @@ class Receipts(unittest.TestCase):
 
     def test_live_run_yields_candidate_bound_smoke_and_risk_receipts(self):
         self.live()
-        code, report = self.execute()
+        code, report = self.execute(subprocess_cli=True)
         self.assertEqual((code, report['evidence'], report['verdict']), (0, 'live', 'pass'), report)
         self.assertEqual(self.execute()[0], 0)
         self.assertFalse(any(c[:2] == ['fleet', 'tick'] or c[:1] == ['engine'] for c in self.calls()))

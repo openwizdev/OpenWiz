@@ -411,7 +411,7 @@ subprocess.run = _fast_run
     '@GIT_SHA@', repr(FAKE_GIT_SHA)).replace('@GH_SHA@', repr(FAKE_GH_SHA))
 
 
-_WORLD_TEMPLATE = _READY_TEMPLATE = None
+_WORLD_TEMPLATE = _READY_TEMPLATE = _WAIVER_TEMPLATE = None
 _TEMPLATE_LOCK = threading.RLock()
 _HISTORY = ('anchor', 'published', 'notes', 'head', 'world', 'entry')
 _READY = ('now', 'world', 'comments', 'ship', 'approval', 'made', 'product_rows',
@@ -432,12 +432,15 @@ def _template(ready=False):
                 case._init_paths()
                 if ready:
                     case._copy_history()
+                    case._building_ready = True
                     case._build_ready(None)
                     _READY_TEMPLATE = case
                 else:
                     case._seed()
                     case.history()
                     case.git(case.remote, 'remote', 'set-url', 'origin', '../clone')
+                    for repo in (case.repo, case.remote):
+                        case.git(repo, 'gc', '--quiet')
                     case.inventory = _inventory(case.root)
                     _WORLD_TEMPLATE = case
             except BaseException:
@@ -560,6 +563,16 @@ class World(unittest.TestCase):
                      **overrides.get(p, {})) for p in changed]
 
     def artifacts(self, version=VERSION, folder=None):
+        if (folder is None and version == VERSION and not getattr(self, '_building_ready', False)
+                and not hasattr(self, 'released') and not hasattr(self, 'swapped')
+                and self.head == _template().head):
+            template = _template(ready=True)
+            self.product_rows = copy.deepcopy(template.product_rows)
+            self.product_receipts = copy.deepcopy(template.product_receipts)
+            return shutil.copytree(template.root / 'artifacts', self.root / 'artifacts')
+        return self._build_artifacts(version, folder)
+
+    def _build_artifacts(self, version, folder):
         folder = folder or self.root / 'artifacts'
         folder.mkdir()
         sums, self.product_rows, self.product_receipts = [], [], []
@@ -808,7 +821,9 @@ class World(unittest.TestCase):
     def ready(self, body=None):
         if body is not None or not self._pristine():
             return self._build_ready(body)
-        template = _template(ready=True)
+        self._restore(_template(ready=True))
+
+    def _restore(self, template):
         for key in _READY:
             setattr(self, key, copy.deepcopy(getattr(template, key)))
         for path in template.root.iterdir():
@@ -857,8 +872,9 @@ class Templates(unittest.TestCase):
         helper = fixture.Receipts()
         helper.setUp()
         self.addCleanup(helper.doCleanups)
+        self.addCleanup(fixture._BIN.cleanup)
         calls = []
-        fixture.subprocess = types.SimpleNamespace(
+        fixture.subprocess = types.SimpleNamespace(SubprocessError=subprocess.SubprocessError,
             run=lambda cmd, **kw: calls.append(cmd) or subprocess.run(cmd, **kw))
         helper.ran('--fixture')
         self.assertEqual(calls, [])
@@ -892,18 +908,19 @@ class Templates(unittest.TestCase):
             case.blocked(case.evaluate(), 'app_permissions_live_missing')
 
     def test_artifacts_only_reuse_pristine_inputs(self):
-        for key, value in (('head', 'a' * 40), ('released', {}), ('swapped', ())):
+        for key in ('head', 'released', 'swapped'):
             case = World()
             case.setUp()
             self.addCleanup(case.doCleanups)
-            builds = []
-            case._build_artifacts = lambda *args: builds.append(args)
-            case.artifacts()
-            self.assertTrue((case.root / 'artifacts/SHA256SUMS').is_file())
+            folder = case.artifacts()
+            original = (folder / 'SHA256SUMS').read_bytes()
             self.assertFalse(list(case.root.glob('build-*')))
-            setattr(case, key, value)
-            case.artifacts()
-            self.assertEqual(len(builds), 1)
+            shutil.rmtree(folder)
+            setattr(case, key, case.commit() if key == 'head' else {})
+            rebuilt = case.artifacts()
+            self.assertEqual(len(list(case.root.glob('build-*'))), 1)
+            if key == 'head':
+                self.assertNotEqual((rebuilt / 'SHA256SUMS').read_bytes(), original)
 
     def test_world_and_ready_isolate_parallel_mutations(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -2226,10 +2243,39 @@ SETTLED = {'0.0.12': 6, '0.0.11': 6, '0.0.10': 4, '0.0.9': 11, '0.0.8': 7, '0.0.
 BASE_05 = '# Changelog\n\n## 0.0.5 · 2026-01-05\n\nContext: Earlier public entry.  \n'
 
 
+def _waiver_template():
+    global _WAIVER_TEMPLATE
+    with _TEMPLATE_LOCK:
+        if _WAIVER_TEMPLATE is None:
+            case = Waiver()
+            try:
+                case.setUp()
+                case._build_app_yes()
+            except BaseException:
+                case.doCleanups()
+                raise
+            atexit.register(case.doCleanups)
+            _WAIVER_TEMPLATE = case
+        return _WAIVER_TEMPLATE
+
+
 class Waiver(World):
     FIXTURE = json.dumps([['app_permissions', VERSION]])
 
     def app_yes(self, drop=True):
+        if self._pristine():
+            template = _waiver_template()
+            self._restore(template)
+            root = Path(self.helper.tmp.name)
+            self.helper.state = shutil.copytree(template.helper.state, root / 'state')
+            self.helper.kit_path = root / 'kit.json'
+            shutil.copy2(template.helper.kit_path, self.helper.kit_path)
+        else:
+            self._build_app_yes()
+        if drop:
+            self.drop('app_permissions')
+
+    def _build_app_yes(self):
         self.smoke_kit()
         self.artifacts()
         body = self.body()
@@ -2239,8 +2285,6 @@ class Waiver(World):
         self.decisions()
         self.gates()
         self.assertEqual(self.smoke()[0], 0)
-        if drop:
-            self.drop('app_permissions')
 
     def drop(self, gate):
         saved = json.loads((self.state / 'live.json').read_text())
