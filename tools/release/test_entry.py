@@ -44,6 +44,17 @@ What is being built now, and what comes next.
 """
 
 
+FILTERS = [
+    '{number, body, milestone: (.milestone | {number, title}), pull: (.pull_request != null), '
+    'sub_issues: .sub_issues_summary.total}',
+    '.[] | {number, title, description, html_url}',
+    '.[] | select(.pull_request == null) | {number, state, state_reason, '
+    'sub_issues: .sub_issues_summary.total, html_url}',
+    '.[].ref',
+    '{number, state, state_reason, pull: (.pull_request != null), html_url}',
+]
+
+
 class EntryCheck(base.ReleaseCheck):
     def setUp(self):
         super().setUp()
@@ -78,8 +89,8 @@ class EntryCheck(base.ReleaseCheck):
         self.world_path = self.root / "world.json"
         self.save_world()
         self.env["ENTRY_WORLD"] = str(self.world_path)
-        (self.bin / "gh").write_text('''#!/usr/bin/env python3
-import json, os, subprocess, sys
+        (self.bin / "gh").write_text(f'#!{sys.executable} -I\nFILTERS = {FILTERS!r}\n' + '''
+import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["RELEASE_CALLS"], "a") as f:
     f.write(json.dumps({"tool":"gh","args":args,"cwd":os.getcwd()})+"\\n")
@@ -91,11 +102,66 @@ world = json.loads(open(os.environ["ENTRY_WORLD"]).read())
 if path not in world:
     print("unexpected fixture read: "+path, file=sys.stderr)
     sys.exit(95)
-sys.exit(subprocess.run(["/usr/bin/jq", "-cr", args[args.index("--jq")+1]],
-                        input=json.dumps(world[path]), text=True).returncode)
+expr = args[args.index("--jq")+1]
+data = world[path]
+issue, milestones, issues, refs, ticket = FILTERS
+
+def pick(row, *keys):
+    return {key: row.get(key) for key in keys}
+
+def project(row):
+    if expr == milestones:
+        return pick(row, "number", "title", "description", "html_url")
+    pull = row.get("pull_request") is not None
+    if expr == ticket:
+        return dict(pick(row, "number", "state", "state_reason"), pull=pull, html_url=row.get("html_url"))
+    summary = row.get("sub_issues_summary")
+    total = None if summary is None else summary.get("total")
+    if expr == issues:
+        return dict(pick(row, "number", "state", "state_reason"), sub_issues=total, html_url=row.get("html_url"))
+    milestone = row.get("milestone")
+    return dict(pick(row, "number", "body"),
+                milestone=pick({} if milestone is None else milestone, "number", "title"),
+                pull=pull, sub_issues=total)
+
+def render():
+    if expr not in FILTERS:
+        return None
+    rows = [data] if expr in (issue, ticket) else data
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    if expr == refs:
+        return [r["ref"] for r in rows] if all(isinstance(r.get("ref"), str) for r in rows) else None
+    try:
+        return [json.dumps(project(r), ensure_ascii=False, separators=(",", ":"))
+                for r in rows if expr != issues or r.get("pull_request") is None]
+    except AttributeError:
+        return None
+
+lines = render()
+if lines is None:
+    import subprocess
+    sys.exit(subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(data), text=True).returncode)
+for line in lines:
+    print(line)
 ''')
         self.replan()
         self.approve()
+
+    def test_gh_filters_match_jq(self):
+        self.assertEqual((self.bin / "gh").read_text().splitlines()[0], f"#!{sys.executable} -I")
+        issue = dict(number=7, body="é ' \n", milestone={"title": "v"}, sub_issues_summary={"total": 0})
+        for expr, data in zip(FILTERS + ["length", FILTERS[3], FILTERS[1], "error"],
+                              [issue, [issue], [issue, {"pull_request": {}}], [{"ref": "a b"}],
+                               issue, [issue], [], {"one": issue}, "synthetic"]):
+            path = "repos/example/data"
+            self.world[path] = data
+            self.save_world()
+            actual = subprocess.run([self.bin / "gh", "api", path, "--jq", expr],
+                                    env=self.env, capture_output=True, timeout=5)
+            expected = subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(data).encode(),
+                                      capture_output=True, timeout=5)
+            self.assertEqual((actual.returncode, actual.stdout), (expected.returncode, expected.stdout))
 
     def issue(self, number, version="0.0.99", body="", sub_issues=0):
         self.world[f"repos/{{owner}}/{{repo}}/issues/{number}"] = {
