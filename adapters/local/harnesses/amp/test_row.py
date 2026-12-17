@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix='amp-archives-') as rows:
         json.dump(row, f)
     with th.ThrowawayMachine(rows, NAME, 'amp', os.path.join(rows, NAME, 'fake'), 'allow-all',
                              ['AMP_SKIP_UPDATE_CHECK']) as env:
-        lines = env.kit()
+        lines = env.kit(wait=2)
         logs = ''
         for run in env.runs():
             with open(os.path.join(env.state, run[:-len('.json')] + '.log')) as f:

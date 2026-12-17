@@ -29,6 +29,15 @@ CANT_SET_EFFORT = (
 )
 TOKEN = 'gh' + 'p_' + 'Synthetic0Parity0Value' * 2 + '0'
 CPU_ENV = ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS', 'BASH_ENV', 'CLAUDE_ENV_FILE')
+_AUDIT_POPENS = None
+
+
+def _audit_hook(event, _args):
+    if event == 'subprocess.Popen' and _AUDIT_POPENS is not None:
+        _AUDIT_POPENS.append(event)
+
+
+sys.addaudithook(_audit_hook)
 
 
 def documented_local_levels(harness):
@@ -278,12 +287,19 @@ class BuiltinParityTests(unittest.TestCase):
             self.assertEqual(saved_obj['request']['model'], model)
             self.assertEqual(saved_obj['request']['effort'], effort)
 
-            self.check_case(harness, model, 'none', local_levels)
-            dup_code, dup_out = self.run_driver(
-                'start',
-                '{"repository":"example/quick","repository":"example/quick","ticket":1,'
-                f'"skill":"build-ticket","harness":"{harness}","model":"{model}"}}',
-            )
+            global _AUDIT_POPENS
+            spawned = []
+            _AUDIT_POPENS = spawned
+            try:
+                self.check_case(harness, model, 'none', local_levels)
+                dup_code, dup_out = self.run_driver(
+                    'start',
+                    '{"repository":"example/quick","repository":"example/quick","ticket":1,'
+                    f'"skill":"build-ticket","harness":"{harness}","model":"{model}"}}',
+                )
+            finally:
+                _AUDIT_POPENS = None
+            self.assertEqual(spawned, [], 'catches: refused parity start launching a driver subprocess')
             self.assertEqual(dup_code, 1)
             self.assertEqual(dup_out['error'], 'a key is repeated')
             self.assertEqual(state_file.read_text(encoding='utf-8'), saved_before)
