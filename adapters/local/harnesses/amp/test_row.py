@@ -46,7 +46,7 @@ with th.ThrowawayMachine(ROWS, NAME, mode='allow-all') as env:
           and 'install amp' in out.get('next', '') and env.runs() == before)
 
 with th.ThrowawayMachine(ROWS, NAME, 'amp', FAKE, 'allow-all', ['AMP_SKIP_UPDATE_CHECK']) as env:
-    code, out = env.start(AMP_FAKE_SIGNED_OUT='1')
+    code, out = env.start(AMP_FAKE_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='2')
     check('not signed in (amp\'s own stderr line) is a D3 error that says so, and its next names amp login',
           code == 1 and th.kit.invalid(out, th.ERROR) is None and 'not signed in' in out.get('error', '')
           and 'amp login' in out.get('next', ''))

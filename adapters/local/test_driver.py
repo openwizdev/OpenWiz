@@ -176,7 +176,7 @@ class Local(unittest.TestCase):
         self.env = dict({k: v for k, v in os.environ.items() if k not in CPU + ('BASH_ENV', 'CLAUDE_ENV_FILE')},
                         KIT_TRACKER=self.tracker, LOCAL_TEST=self.mark, GH_TOKEN=TOKEN, FAKE_TURNS=self.log,
                         FAKE_ARGS=os.path.join(self.folder, 'argv'),
-                        FAKE_REPOS=repos, OPENWIZ_LOCAL_SETTLE='2',
+                        FAKE_REPOS=repos, OPENWIZ_LOCAL_SETTLE='0.3',
                         OPENWIZ_LOCAL_STATE=os.path.join(self.folder, 'state'),
                         PATH=self.bin + os.pathsep + os.environ.get('PATH', ''))
         self.env.pop('CLAUDE_CODE_EFFORT_LEVEL', None)
@@ -446,10 +446,11 @@ class Local(unittest.TestCase):
         self.until(lambda: [t[4] for t in self.logged()] == ['acceptEdits'])
 
     def test_a_first_turn_that_ends_at_once_fails_start_with_its_reason(self):
+        settle = dict(self.env, OPENWIZ_LOCAL_SETTLE='2')
         for repo, says in (('refuser', 'refused'), ('expired', 'not signed in'), ('broken', 'exit 3'),
                            ('missing', 'could not clone')):
             with self.subTest(repo):
-                code, err = self.start(repository='example/' + repo)
+                code, err = self.start(env=settle, repository='example/' + repo)
                 self.assertEqual(code, 1, err)
                 self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
                 self.assertIn(says, err['error'])
@@ -462,7 +463,7 @@ class Local(unittest.TestCase):
                 self.assertEqual(os.stat(log).st_mode & 0o777, 0o600)
                 self.assertEqual(self.marked('OPENWIZ_RUN=' + run), [])
                 self.assertEqual(self.driver('wake', {'run': run})[0], 1)
-        code, out = self.start(repository='example/quick')
+        code, out = self.start(env=settle, repository='example/quick')
         self.assertEqual(code, 0, out)
         self.assertEqual(self.driver('wake', out), (0, dict(out, woke=True)))
 
@@ -474,8 +475,8 @@ class Local(unittest.TestCase):
         os.chmod(os.path.join(talker, 'claude'), 0o700)
         request = {'repository': 'example/quick', 'ticket': 7, 'skill': 'build-ticket', 'harness': 'claude',
                    'model': 'synthetic-1'}
-        talks = dict(self.env, PATH=talker + os.pathsep + self.env['PATH'])
-        for case, env in [('relative state', dict(self.env, OPENWIZ_LOCAL_STATE='state'))] + [
+        talks = dict(self.env, OPENWIZ_LOCAL_SETTLE='2', PATH=talker + os.pathsep + self.env['PATH'])
+        for case, env in [('relative state', dict(self.env, OPENWIZ_LOCAL_SETTLE='2', OPENWIZ_LOCAL_STATE='state'))] + [
                 (said, dict(talks, TALK=said)) for said in (
                     'Updated the permission documentation and the login guide.',
                     'Added tests for unauthorized requests.',
@@ -1102,7 +1103,7 @@ class Local(unittest.TestCase):
         start_env, _, _ = self.limit_env([
             {'exit': 1, 'immediate': True, 'line': 'Usage limit reached. Resets at 2026-12-02T17:00:00Z'},
         ])
-        code, err = self.start('claude', env=start_env, program=prog)
+        code, err = self.start('claude', env=dict(start_env, OPENWIZ_LOCAL_SETTLE='2'), program=prog)
         self.assertEqual(code, 1, err)
         self.assertIn('2026-12-02T17:00:00Z', err['error'])
         self.assertEqual(err['next'], 'reset is more than 6 hours away; start again after 2026-12-02T17:00:00Z')
@@ -1112,14 +1113,14 @@ class Local(unittest.TestCase):
             {'exit': 1, 'immediate': True,
              'line': 'Claude AI usage limit reached. Resets at %s (%s)' % (near_iso, OPAQUE)},
         ])
-        code, err = self.start('claude', env=env2, program=prog)
+        code, err = self.start('claude', env=dict(env2, OPENWIZ_LOCAL_SETTLE='2'), program=prog)
         self.assertEqual(code, 1, err)
         self.assertIsNone(kit.invalid(err, kit.load_schema()['error']), err)
         self.assertIn('usage limit', err['error'])
         self.assertIn(near_iso, err['error'])
         self.assertNotIn(OPAQUE, json.dumps(err))
 
-        code, err = self.start('claude', repository='example/broken')
+        code, err = self.start('claude', env=dict(self.env, OPENWIZ_LOCAL_SETTLE='2'), repository='example/broken')
         self.assertEqual(code, 1, err)
         self.assertIn('the harness failed (exit 3)', err['error'])
 
@@ -1267,7 +1268,7 @@ class Local(unittest.TestCase):
             os.close(fd)
 
     def test_the_drivers_lock_is_free_again_while_a_start_watches_its_first_turn(self):
-        p = self.starting(DRIVER, dict(self.capped('1', 'hold'), OPENWIZ_LOCAL_SETTLE='6'))
+        p = self.starting(DRIVER, dict(self.capped('1', 'hold'), OPENWIZ_LOCAL_SETTLE='1.5'))
         self.until(lambda: len(self.logged()) == 1)
         self.assertEqual((p.poll(), self.lock_held()), (None, False))
         self.assertEqual(self.start(env=self.capped('1')), self.full(1, 1))
@@ -1291,7 +1292,8 @@ class Local(unittest.TestCase):
                 self.assertEqual(self.start(env=self.capped(cap)), (1, BAD_CAP))
                 self.assertEqual(os.listdir(state), ['approvals.json'])
         self.no_new_turn(0)
-        self.assertIn('refused a tool', self.start(env=self.capped('1'), repository='example/refuser')[1]['error'])
+        self.assertIn('refused a tool', self.start(env=dict(self.capped('1'), OPENWIZ_LOCAL_SETTLE='2'),
+                                                   repository='example/refuser')[1]['error'])
         for cap in ('1', '1000'):
             code, run = self.start(env=self.capped(cap, 'hold'))
             self.assertEqual(code, 0, run)
