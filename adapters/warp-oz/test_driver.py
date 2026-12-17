@@ -14,6 +14,10 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER = os.path.join(HERE, 'driver')
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
+sys.path.insert(0, KIT)
+from adapter_tests import call_driver, module
+sys.path.pop(0)
+WARP_OZ = module(DRIVER, 'warp-oz_driver')
 _spec = importlib.util.spec_from_file_location('kit', os.path.join(KIT, 'kit.py'))
 kit = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(kit)
@@ -57,13 +61,14 @@ class Driver(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def call(self, cmd, request, **env):
-        p = subprocess.run([sys.executable, DRIVER, cmd], input=json.dumps(request), capture_output=True, text=True,
-                           env=dict(self.env, **env), timeout=60)
-        out = json.loads(p.stdout)
+        settings = dict(self.env, **env)
+        attrs = (('STATE', settings['OPENWIZ_WARP_OZ_STATE']),)
+        code, stdout, stderr = call_driver(WARP_OZ, DRIVER, cmd, request, settings, module_attrs=attrs)
+        out = json.loads(stdout)
         schema = kit.load_schema()
-        self.assertIsNone(kit.invalid(out, schema['commands'][cmd]['output'] if p.returncode == 0 else schema['error']))
-        self.assertNotIn(self.key, p.stdout + p.stderr)
-        return p.returncode, out
+        self.assertIsNone(kit.invalid(out, schema['commands'][cmd]['output'] if code == 0 else schema['error']))
+        self.assertNotIn(self.key, stdout + stderr)
+        return code, out
 
     def reconcile(self, out):
         self.assertRegex(out['next'], r'remove unknown-start-[0-9a-f]{16} from ')

@@ -29,6 +29,7 @@ def module(path, name):
     return found
 
 
+adapter_tests = module(os.path.join(HERE, 'adapter_tests.py'), 'adapter_tests')
 kit = module(os.path.join(HERE, 'kit.py'), 'kit')
 
 
@@ -73,9 +74,22 @@ class Base(unittest.TestCase):
         return {k: v for k, v in env.items() if v is not None}
 
     def run_helper(self, request, raw=None, isolated=True, **env):
-        p = subprocess.run([sys.executable] + ['-I'] * isolated + [self.helper], cwd=self.folder,
-                           input=json.dumps(request) if raw is None else raw, env=self.env(**env),
-                           capture_output=True, text=True, timeout=60)
+        argv = [sys.executable] + ['-I'] * isolated + [self.helper]
+        settings = self.env(**env)
+        payload = json.dumps(request) if raw is None else raw
+        loopback = None
+        if (isolated and sys.flags.isolated and self.helper == HOSTKEY
+                and 'OPENSSL_CONF' not in settings and 'PYTHONWARNINGS' not in settings):
+            hk = adapter_tests._load_hostkey()
+            try:
+                loopback = hk.test_origin(settings)
+            except hk.Refused:
+                pass
+        if loopback:
+            p = adapter_tests._run_hostkey_inproc(argv, payload, settings)
+        else:
+            p = subprocess.run(argv, cwd=self.folder, input=payload, env=settings,
+                               capture_output=True, text=True, timeout=60)
         for text in (p.stdout, p.stderr):
             self.assertNotIn(KEY, text)
             self.assertNotIn(PRODUCTION, text)

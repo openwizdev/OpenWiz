@@ -31,13 +31,10 @@ CANT = ("this host can't set effort: remove the effort for this harness in your 
         "run it at the host's default")
 
 
-def setUpModule():
-    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
-        raise unittest.SkipTest('this host cannot make the test a subreaper')
-
-
 class Factory(unittest.TestCase):
     def setUp(self):
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise unittest.SkipTest('this host cannot make the test a subreaper')
         self.folder = tempfile.mkdtemp()
         self.tracker = os.path.join(self.folder, 'tracker.json')
         with open(self.tracker, 'w') as f:

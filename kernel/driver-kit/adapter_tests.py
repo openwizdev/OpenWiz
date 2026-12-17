@@ -123,6 +123,18 @@ def call_driver(driver_mod, driver_path, cmd, request, env, module_attrs=()):
     real_run = driver_mod.subprocess.run
     saved_attrs = [(name, getattr(driver_mod, name)) for name, _ in module_attrs]
 
+    fcntl = getattr(driver_mod, 'fcntl', None)
+    locks = {}
+
+    class DriverLocks:
+        def __getattr__(self, name):
+            return getattr(fcntl, name)
+
+        def flock(self, fd, operation):
+            if isinstance(fd, int):
+                locks[fd] = os.fstat(fd)
+            return fcntl.flock(fd, operation)
+
     def intercept_run(argv, *args, **kwargs):
         if _isolated_mode() and _is_hostkey_cmd(argv):
             run_env = os.environ if kwargs.get('env') is None else kwargs['env']
@@ -137,6 +149,8 @@ def call_driver(driver_mod, driver_path, cmd, request, env, module_attrs=()):
         os.environ.update(env)
         for name, value in module_attrs:
             setattr(driver_mod, name, value(env) if callable(value) else value)
+        if fcntl is not None:
+            driver_mod.fcntl = DriverLocks()
         driver_mod.subprocess.run = intercept_run
         sys.argv = [driver_path] if cmd is None else [driver_path, cmd]
         sys.stdin, sys.stdout, sys.stderr = io.StringIO(stdin_text), out_buf, err_buf
@@ -146,6 +160,8 @@ def call_driver(driver_mod, driver_path, cmd, request, env, module_attrs=()):
         except SystemExit as e:
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     finally:
+        if fcntl is not None:
+            driver_mod.fcntl = fcntl
         driver_mod.subprocess.run = real_run
         for name, old_value in saved_attrs:
             setattr(driver_mod, name, old_value)
@@ -153,4 +169,11 @@ def call_driver(driver_mod, driver_path, cmd, request, env, module_attrs=()):
         sys.stdin, sys.stdout, sys.stderr = saved_stdin, saved_stdout, saved_stderr
         os.environ.clear()
         os.environ.update(saved_env)
+        for fd, original in locks.items():
+            try:
+                current = os.fstat(fd)
+            except OSError:
+                continue
+            if os.path.samestat(original, current):
+                os.close(fd)
     return code, out_buf.getvalue(), err_buf.getvalue()

@@ -16,6 +16,10 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER = os.path.join(HERE, 'driver')
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit', 'kit.py')
+sys.path.insert(0, os.path.dirname(KIT))
+from adapter_tests import call_driver, module
+sys.path.pop(0)
+PANE = module(DRIVER, 'pane_driver')
 TOKEN = 'gh' + 'p_' + 'Synthetic0Pane0Value' * 2 + '00'
 REAL = ('claude', 'codex', 'cursor-agent', 'agent', 'opencode', 'pi', 'boat', 'gh', 'npm', 'node')
 REQUEST = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': 'claude',
@@ -61,9 +65,10 @@ class Pane(unittest.TestCase):
                     pass
 
     def driver(self, cmd, request, **env):
-        p = subprocess.run([DRIVER, cmd], input=json.dumps(request), env=dict(self.env, **env),
-                           capture_output=True, text=True, timeout=120)
-        return p.returncode, json.loads(p.stdout)
+        settings = dict(self.env, **env)
+        attrs = (('STATE', settings['OPENWIZ_PANE_STATE']),)
+        code, stdout, stderr = call_driver(PANE, DRIVER, cmd, request, settings, module_attrs=attrs)
+        return code, json.loads(stdout)
 
     def called(self):
         try:
