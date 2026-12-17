@@ -114,9 +114,8 @@ def _entry_sig(p):
 
 
 def _state_stamp(root):
-    repo_stamp = lambda repo: {rel: _entry_sig(p) for p in repo.rglob("*")
-                               for rel in (p.relative_to(repo).as_posix(),)
-                               if rel != ".git" and (not rel.startswith(".git/") or rel.startswith((".git/HEAD", ".git/refs", ".git/packed-refs")))}
+    repo_stamp = lambda repo: ({p.relative_to(repo).as_posix(): _entry_sig(p) for p in repo.rglob("*")}
+                               if repo.is_dir() and not repo.is_symlink() else None)
     return (repo_stamp(root / "public"), repo_stamp(root / "source"),
             tuple(_entry_sig(root / rel) if (root / rel).exists() or (root / rel).is_symlink() else None
                   for rel in ("plan.json", "fixture-tools/privacy-check/check.py")))
@@ -165,10 +164,10 @@ class Backfill(base.ReleaseCheck):
         self.base, self.data, self.real_git = tpl["base"], json.loads(tpl["plan_json"]), _REAL_GIT
         self.env = dict(os.environ, **test_entry._GIT_ENV, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         RELEASE_CALLS=str(self.root / "calls.jsonl"))
-        self._stamp = _state_stamp(self.root)
+        self._stamp = (_state_stamp(self.root), tpl["plan_json"])
 
     def _restore_pristine(self, kind):
-        if base._active_cli() != base._DEFAULT_CLI or self._stamp is None or _state_stamp(self.root) != self._stamp:
+        if base._active_cli() != base._DEFAULT_CLI or self._stamp is None or (_state_stamp(self.root), json.dumps(self.data)) != self._stamp:
             return None
         tpl = _backfill_template(kind)
         shutil.rmtree(self.repo); shutil.rmtree(self.public)
