@@ -131,6 +131,11 @@ pub fn first_changelog_line(notes: &str) -> Option<&str> {
             .unwrap_or(line)
             .trim();
         if !text.is_empty() {
+            for (index, _) in text.match_indices(['.', '!', '?']) {
+                if text[index + 1..].starts_with(char::is_whitespace) {
+                    return Some(&text[..=index]);
+                }
+            }
             return Some(text);
         }
     }
@@ -152,10 +157,10 @@ pub fn parse_report(bytes: &[u8]) -> Option<CheckReport> {
     let line = fields.get("changelog_line")?;
     if fields.get("verified")?.as_bool()? {
         let report = CheckReport::verified(current, latest?, line.as_str()?)?;
-        let matches = match report.reason {
-            None => reason.is_null(),
-            Some(Reason::NotNewer) => reason == "not-newer",
-            Some(Reason::Failure(_)) => false,
+        let matches = if report.is_offer() {
+            reason.is_null()
+        } else {
+            reason == "not-newer"
         };
         matches.then_some(report)
     } else {
@@ -295,8 +300,14 @@ mod tests {
         let bytes = fixture!("verified");
         let saved = parse_report(bytes).unwrap();
         let before = serde_json::to_vec(&saved).unwrap();
-        for bad in [b"".as_slice(), b"\xff", b"[]", &bytes[..bytes.len()/2],
-            br#"{"current":"0.1.9","latest":"0.1.10","verified":false,"verified":true,"reason":null,"changelog_line":"Fixed."}"#] {
+        let duplicate = br#"{"current":"0.1.9","latest":"0.1.10","verified":false,"verified":true,"reason":null,"changelog_line":"Fixed."}"#;
+        for bad in [
+            b"".as_slice(),
+            b"\xff",
+            b"[]",
+            &bytes[..bytes.len() / 2],
+            duplicate,
+        ] {
             assert!(parse_report(bad).is_none());
         }
         assert_eq!(serde_json::to_vec(&saved).unwrap(), before);
