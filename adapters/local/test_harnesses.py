@@ -236,7 +236,7 @@ class ThrowawayMachine:
             json.dump({'record_authors': ['Example-Bot[bot]'], 'comments': []}, f)
         path = os.pathsep.join([binary, stubs, os.environ.get('PATH', '')])
         self.env = dict(os.environ, PATH=path, KIT_TRACKER=self.tracker, FAKE_REPOS=os.path.join(self.folder, 'repos'),
-                        OPENWIZ_LOCAL_STATE=self.state, OPENWIZ_LOCAL_SETTLE='2',
+                        OPENWIZ_LOCAL_STATE=self.state, OPENWIZ_LOCAL_SETTLE='0.3',
                         FAKE_CLI_LIB=FIXTURES, FAKE_CLI_RECORD=self.record, FAKE_CLI_ENV=','.join(names),
                         FAKE_CLI_HOST=os.path.join(self.folder, 'host'), PYTHONDONTWRITEBYTECODE='1')
         self.host = RunningHubOutsideEveryRun(self.env['FAKE_CLI_HOST'], {'PATH': path})
@@ -340,11 +340,11 @@ class ThrowawayMachine:
             f.write('%s\n\n| Harness | Effort |\n| --- | --- |\n| `%s` | %s |\n' % (
                 said[0], self.name, effort_cell(said[1][len('Effort: '):])))
 
-    def kit(self):
+    def kit(self, wait=15):
         self.stage_effort()
         p = subprocess.run([sys.executable, '-I', os.path.join(KIT_DIR, 'kit.py'), '--driver', self.driver_path,
                             '--repo', 'example/site', '--ticket', '7', '--harness', self.name, '--model', 'synthetic-1',
-                            '--tracker', self.tracker, '--wait', '15'], env=self.env, capture_output=True, text=True,
+                            '--tracker', self.tracker, '--wait', str(wait)], env=self.env, capture_output=True, text=True,
                            timeout=300)
         return p.stdout.splitlines()
 
@@ -467,7 +467,7 @@ def check_commands(env, row):
 def check_signed_out(env, row):
     if not row.get('signed_out'):
         return
-    code, out = env.start(FAKE_CLI_SIGNED_OUT='1')
+    code, out = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='2')
     if not (code == 1 and kit.invalid(out, ERROR) is None and 'the harness is not signed in' in out['error'] and
             row['login_command'] in out['next']):
         raise Fail('signed_out', "a signed-out first turn did not fail start with 'the harness is not signed in' "
@@ -480,7 +480,7 @@ def check_login_env(env, row):
     # PRIVACY: a canary value under the row's login_env must reach the CLI only through the environment it inherits.
     name, value = row['login_env'], 'synthetic-canary-0000-2918'
     want = 'sign in with %s, or set %s for %s yourself, then start again' % (row['login_command'], name, row['program'])
-    code, said = env.start(FAKE_CLI_SIGNED_OUT='1', **{name: value})
+    code, said = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='2', **{name: value})
     if not (said.get('next') == want or said.get('next', '').startswith(want + '; ')):
         raise Fail('login_env', 'a signed-out first turn\'s next does not name both sign-in routes: ' + want)
     before = len(env.records())

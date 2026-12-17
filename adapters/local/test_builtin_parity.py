@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +20,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DRIVER = HERE / 'driver'
+FAKE_GH = (HERE / 'fixtures' / 'gh').resolve()
 README = HERE / 'README.md'
 HELP_DIR = HERE / 'fixtures' / 'help'
 BOAT_FIXTURES = ROOT / 'adapters' / 'boat' / 'fixtures'
@@ -29,6 +34,27 @@ CANT_SET_EFFORT = (
 )
 TOKEN = 'gh' + 'p_' + 'Synthetic0Parity0Value' * 2 + '0'
 CPU_ENV = ('OMP_NUM_THREADS', 'PYTHON_CPU_COUNT', 'CARGO_BUILD_JOBS', 'BASH_ENV', 'CLAUDE_ENV_FILE')
+_AUDIT_POPENS = None
+_DRIVER_MOD = None
+
+
+def _load_driver():
+    global _DRIVER_MOD
+    if _DRIVER_MOD is None:
+        loader = importlib.machinery.SourceFileLoader('local_driver_inproc', str(DRIVER))
+        spec = importlib.util.spec_from_loader('local_driver_inproc', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _DRIVER_MOD = mod
+    return _DRIVER_MOD
+
+
+def _audit_hook(event, _args):
+    if event == 'subprocess.Popen' and _AUDIT_POPENS is not None:
+        _AUDIT_POPENS.append(event)
+
+
+sys.addaudithook(_audit_hook)
 
 
 def documented_local_levels(harness):
@@ -161,15 +187,83 @@ class BuiltinParityTests(unittest.TestCase):
 
     def run_driver(self, command, payload):
         raw = payload if isinstance(payload, str) else json.dumps(payload)
-        proc = subprocess.run(
-            [str(DRIVER), command],
-            input=raw,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        return proc.returncode, json.loads(proc.stdout)
+        drv = _load_driver()
+        saved_env = os.environ.copy()
+        saved_argv = sys.argv
+        saved_stdin = sys.stdin
+        saved_state = (drv.STATE, drv.APPROVALS, drv.SETTLE)
+        real_run = drv.subprocess.run
+        real_sleep = drv.time.sleep
+        real_open = drv.os.open
+        real_close = drv.os.close
+        lock_fds = set()
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+
+        def track_open(path, flags, *args, **kw):
+            fd = real_open(path, flags, *args, **kw)
+            if isinstance(path, (str, bytes, os.PathLike)) and os.fspath(path).endswith('.lock') and flags == (os.O_RDONLY | os.O_CREAT):
+                lock_fds.add(fd)
+            return fd
+
+        def track_close(fd):
+            lock_fds.discard(fd)
+            return real_close(fd)
+
+        def inproc_run(cmd, *args, **kw):
+            if (isinstance(cmd, (list, tuple)) and len(cmd) == 5 and cmd[1:3] == ['repo', 'clone']
+                    and Path(cmd[0]).resolve() == FAKE_GH):
+                source = os.path.join(os.environ['FAKE_REPOS'], cmd[3])
+                if os.path.isdir(source):
+                    shutil.copytree(source, cmd[4])
+                    return subprocess.CompletedProcess(cmd, 0)
+                msg = ("GraphQL: Could not resolve to a Repository with the name '%s' "
+                       "(opaque-fixture-value-7Kq2Zr9w).\n" % cmd[3]).encode()
+                err_target = kw.get('stderr')
+                if isinstance(err_target, int):
+                    os.write(err_target, msg)
+                return subprocess.CompletedProcess(cmd, 1)
+            return real_run(cmd, *args, **kw)
+
+        def fast_sleep(seconds):
+            return real_sleep(min(seconds, 0.01))
+
+        code = 0
+        try:
+            os.environ.clear()
+            os.environ.update(self.env)
+            sys.argv = [str(DRIVER), command]
+            sys.stdin = io.StringIO(raw)
+            drv.STATE = os.path.abspath(self.env['OPENWIZ_LOCAL_STATE'])
+            drv.APPROVALS = os.path.join(drv.STATE, 'approvals.json')
+            drv.SETTLE = float(self.env.get('OPENWIZ_LOCAL_SETTLE') or 30)
+            drv.LSOF_COULD_NOT_CHECK.clear()
+            drv.STOP_NOTES.clear()
+            drv.subprocess.run = inproc_run
+            drv.time.sleep = fast_sleep
+            drv.os.open = track_open
+            drv.os.close = track_close
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                try:
+                    drv.main()
+                except SystemExit as exc:
+                    code = 0 if exc.code is None else int(exc.code)
+        finally:
+            drv.subprocess.run = real_run
+            drv.time.sleep = real_sleep
+            drv.os.open = real_open
+            drv.os.close = real_close
+            for fd in list(lock_fds):
+                with contextlib.suppress(OSError):
+                    real_close(fd)
+            drv.LSOF_COULD_NOT_CHECK.clear()
+            drv.STOP_NOTES.clear()
+            drv.STATE, drv.APPROVALS, drv.SETTLE = saved_state
+            sys.stdin = saved_stdin
+            sys.argv = saved_argv
+            os.environ.clear()
+            os.environ.update(saved_env)
+        return code, json.loads(out_buf.getvalue())
 
     def argv_records(self):
         if not self.argv_log.exists():
@@ -278,12 +372,19 @@ class BuiltinParityTests(unittest.TestCase):
             self.assertEqual(saved_obj['request']['model'], model)
             self.assertEqual(saved_obj['request']['effort'], effort)
 
-            self.check_case(harness, model, 'none', local_levels)
-            dup_code, dup_out = self.run_driver(
-                'start',
-                '{"repository":"example/quick","repository":"example/quick","ticket":1,'
-                f'"skill":"build-ticket","harness":"{harness}","model":"{model}"}}',
-            )
+            global _AUDIT_POPENS
+            spawned = []
+            _AUDIT_POPENS = spawned
+            try:
+                self.check_case(harness, model, 'none', local_levels)
+                dup_code, dup_out = self.run_driver(
+                    'start',
+                    '{"repository":"example/quick","repository":"example/quick","ticket":1,'
+                    f'"skill":"build-ticket","harness":"{harness}","model":"{model}"}}',
+                )
+            finally:
+                _AUDIT_POPENS = None
+            self.assertEqual(spawned, [], 'catches: refused parity start launching a driver subprocess')
             self.assertEqual(dup_code, 1)
             self.assertEqual(dup_out['error'], 'a key is repeated')
             self.assertEqual(state_file.read_text(encoding='utf-8'), saved_before)
