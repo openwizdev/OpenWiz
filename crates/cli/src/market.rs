@@ -114,13 +114,13 @@ impl MarketListing {
         if let Some(cmd) = self.command.as_deref() {
             return Some(cmd);
         }
+        if let Some(mapped) = known_program(&self.id) {
+            return mapped;
+        }
         if let Some(driver) = self.package_driver.as_deref()
             && is_safe_command_name(driver)
         {
             return Some(driver);
-        }
-        if let Some(mapped) = known_program(&self.id) {
-            return mapped;
         }
         if self.tags.iter().any(|t| {
             matches!(
@@ -892,10 +892,11 @@ fn known_program(id: &str) -> Option<Option<&'static str>> {
         "claude-code" => Some(Some("claude")),
         "cline-cli" => Some(Some("cline")),
         "cloudroom" => Some(Some("room-cli")),
+        "codespaces" => Some(Some("gh")),
         "copilot-cli" => Some(Some("copilot")),
         "cursor-cli" => Some(Some("agent")),
         "factory" => Some(Some("droid")),
-        "fly-sprites" => Some(Some("sprites")),
+        "fly-sprites" => Some(Some("sprite")),
         "gemini-cli" => Some(Some("gemini")),
         "junie-cli" => Some(Some("junie")),
         "kilo-code" => Some(Some("kilo")),
