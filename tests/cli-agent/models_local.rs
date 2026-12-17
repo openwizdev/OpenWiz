@@ -398,7 +398,6 @@ fn packaged_cli_placement_avoids_executable_file_busy_under_concurrent_spawns() 
     }
 }
 
-// catches: ignoring OpenCode alone, executing it, or treating config as an installation.
 #[test]
 fn opencode_list_uses_only_executable_path_entries() {
     let sandbox = project();
@@ -445,10 +444,12 @@ fn opencode_list_uses_only_executable_path_entries() {
     }
     assert!(result["saved"].is_null());
     assert!(!sandbox.0.join(SNAPSHOT).exists());
-    assert!(!sandbox.0.join("calls").exists());
+    assert!(
+        !sandbox.0.join("calls").exists(),
+        "catches: running OpenCode during discovery"
+    );
 }
 
-// catches: dropping another harness or overwriting a snapshot after a partial read.
 #[test]
 fn opencode_preserves_snapshot_until_catalogue_retry_succeeds() {
     let sandbox = project();
@@ -477,7 +478,7 @@ fn opencode_preserves_snapshot_until_catalogue_retry_succeeds() {
     install(&sandbox, "codex");
     let retry = save();
     let rows = retry["offered"]["harnesses"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 3, "catches: losing a harness after retry");
     assert_eq!(rows[0], original["offered"]["harnesses"][0]);
     assert_eq!(rows[1]["provider"], "codex");
     assert_eq!(rows[2]["provider"], "opencode");

@@ -2087,6 +2087,7 @@ fn j306_models_lister_exception_rejects_planted_widening() {
         (r#"OS=="macos""#, r#"OS!="windows""#),
         ("Some(&macos_ls)", "Some(&|p: &Path| macos_ls(p))"),
         (r#"Command::new(codex)"#, r#"Command::new("/bin/sh")"#),
+        (r#"Command::new(codex)"#, r#"Command::new("opencode")"#),
         (r#".arg("app-server")"#, r#".arg("exec")"#),
         (
             r#".arg("app-server")"#,
