@@ -7,6 +7,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 t = d.t
 NAME = 'DEV' + 'IN_API_' + 'KEY'
+DELAY = 0.9 if sys.platform == 'darwin' or os.environ.get('NO_PROC_PYTHON') else 0.35
 launch = t.launch
 
 
@@ -14,7 +15,7 @@ def reader(req, run, woken):
     folder = os.path.join(os.environ['OPENWIZ_TEMPLATE_STATE'], 'gh' + 'p_' + 'Synthetic0Kit0Value' * 2 + '00')
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, 'reader'), 'w') as f:
-        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(3)\n')
+        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(%s)\n' % DELAY)
     subprocess.Popen([sys.executable, os.path.join(folder, 'reader')])
     return launch(req, run, woken)
 

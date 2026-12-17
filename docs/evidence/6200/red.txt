@@ -1,0 +1,73 @@
+cargo test --locked -p openwiz-core update
+running 5 tests
+test update::tests::changelog_and_equal_release ... FAILED
+test update::tests::canonical_numeric_versions ... FAILED
+test update::tests::incomplete_or_ambiguous_read_then_retry ... FAILED
+test update::tests::strict_report_shape_and_reasons ... FAILED
+test update::tests::fixture_offers_and_round_trips ... FAILED
+
+failures:
+
+---- update::tests::changelog_and_equal_release stdout ----
+
+thread 'update::tests::changelog_and_equal_release' panicked at crates/core/src/update.rs:95:13:
+assertion `left == right` failed
+  left: Some("")
+ right: Some("Fixed setup.")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- update::tests::canonical_numeric_versions stdout ----
+
+thread 'update::tests::canonical_numeric_versions' panicked at crates/core/src/update.rs:78:9:
+assertion failed: version("0.1.10") > version("0.1.9")
+
+---- update::tests::incomplete_or_ambiguous_read_then_retry stdout ----
+
+thread 'update::tests::incomplete_or_ambiguous_read_then_retry' panicked at crates/core/src/update.rs:163:13:
+assertion failed: parse_report(bad).is_none()
+
+---- update::tests::strict_report_shape_and_reasons stdout ----
+
+thread 'update::tests::strict_report_shape_and_reasons' panicked at crates/core/src/update.rs:116:13:
+changelog_line
+
+---- update::tests::fixture_offers_and_round_trips stdout ----
+
+thread 'update::tests::fixture_offers_and_round_trips' panicked at crates/core/src/update.rs:65:13:
+assertion `left == right` failed
+  left: false
+ right: true
+
+
+failures:
+    update::tests::canonical_numeric_versions
+    update::tests::changelog_and_equal_release
+    update::tests::fixture_offers_and_round_trips
+    update::tests::incomplete_or_ambiguous_read_then_retry
+    update::tests::strict_report_shape_and_reasons
+
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p openwiz-core --lib`
+
+cargo test --locked -p openwiz-core --lib update::tests::first_sentence
+running 1 test
+test update::tests::first_sentence_keeps_version_dots ... FAILED
+
+failures:
+
+---- update::tests::first_sentence_keeps_version_dots stdout ----
+
+thread 'update::tests::first_sentence_keeps_version_dots' panicked at crates/core/src/update.rs:242:9:
+assertion `left == right` failed
+  left: Some("Fixed setup in 0.1.10. More details.")
+ right: Some("Fixed setup in 0.1.10.")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    update::tests::first_sentence_keeps_version_dots
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p openwiz-core --lib`

@@ -563,7 +563,8 @@ def tag_commit(client, repository, version):
                   'do not install this package; its tag and commit disagree')
 
 
-def prepare(package, publisher, kind, client, kit_schema, receipt_date, key_host=None):
+def prepare(package, publisher, kind, client, kit_schema, receipt, key_host=None):
+    receipt_date, receipt_runner = receipt or (None, None)
     if not package_shape(package) or not PUBLISHER.fullmatch(publisher):
         raise Refused('the package block is malformed',
                       'do not install this listing; its package block does not match the contract')
@@ -600,7 +601,8 @@ def prepare(package, publisher, kind, client, kit_schema, receipt_date, key_host
         'name': package['driver'], 'publisher': publisher, 'version': package['version'],
         'repository': package['repository'], 'sha256': package['sha256'],
         'login': login, 'can': can, 'abilities': ability_text,
-        'receipt_date': receipt_date, 'kind': kind, 'key_host': key_host,
+        'receipt_date': receipt_date, 'receipt_runner': receipt_runner,
+        'kind': kind, 'key_host': key_host,
         'files': files,
     }
 
@@ -612,6 +614,14 @@ def show(checked, ask):
     lines.extend([
         'Name: ' + checked['name'],
         'Publisher: ' + checked['publisher'],
+    ])
+    if checked['kind'] != 'pin':
+        lines.append('Publisher note: self-declared by the listing (not a publisher signature).')
+        owner = checked['repository'].split('/', 1)[0]
+        if checked['publisher'].lower() != owner.lower():
+            lines.append('Warning: declared publisher %s differs from repository owner %s.' % (
+                checked['publisher'], owner))
+    lines.extend([
         'Version: ' + checked['version'],
         'Login: ' + sanitize_display(checked['login']),
         'Abilities: ' + sanitize_display(checked['abilities']),
@@ -623,7 +633,10 @@ def show(checked, ask):
                 checked['key_host']['variable'], checked['key_host']['keychain']),
         ])
     if checked['receipt_date']:
-        lines.append('Receipt: ' + checked['receipt_date'])
+        runner = sanitize_display(checked.get('receipt_runner') or '')
+        attribution = ', run by ' + runner if runner else ''
+        lines.append('Receipt: %s (self-reported kit text%s, not cryptographically signed)' % (
+            checked['receipt_date'], attribution))
     if checked['kind'] != 'pin':
         lines.extend(['Repository: ' + checked['repository'], 'SHA-256: ' + checked['sha256']])
     if ask:
@@ -980,11 +993,11 @@ def verify_pin_evidence(client, package, publisher, evidence, manifest):
     except (UnicodeError, Refused):
         raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
                       'do not install it; the receipt must match the package and the kit run')
-    date = bind_receipt(text, package, receipt_path, listing_id)
-    if date is None:
+    receipt = bind_receipt(text, package, receipt_path, listing_id)
+    if receipt is None:
         raise Refused("this pin's receipt is not a reviewed receipt for the pinned commit",
                       'do not install it; the receipt must match the package and the kit run')
-    return date
+    return receipt
 
 
 def load_pin(build, name, client, manifest):
@@ -1040,8 +1053,8 @@ def load_pin(build, name, client, manifest):
     if found is None:
         return None
     package, publisher, evidence = found
-    date = verify_pin_evidence(client, package, publisher, evidence, manifest)
-    return package, publisher, date
+    receipt = verify_pin_evidence(client, package, publisher, evidence, manifest)
+    return package, publisher, receipt
 
 
 def filled(line, prefix):
@@ -1084,7 +1097,7 @@ def bind_receipt(text, package, path, listing_id):
         return None
     if lines[13] != 'Result: 5 of 5 pass':
         return None
-    return file_date
+    return file_date, lines[7].removeprefix('# run by: ')
 
 
 def market_listing(client, commit, name):
@@ -1166,7 +1179,7 @@ def market_listing(client, commit, name):
     if not isinstance(publisher, str) or status not in ('listed', 'verified'):
         raise Refused('the package block is malformed',
                       'do not install this listing; its package block does not match the contract')
-    date = None
+    receipt = None
     if status == 'verified':
         proof = body.get('proof')
         path = proof.get('receipt') if isinstance(proof, dict) else None
@@ -1179,12 +1192,12 @@ def market_listing(client, commit, name):
         except (UnicodeError, Refused):
             raise Refused("this verified listing's receipt is not a reviewed receipt for the pinned commit",
                           'do not install it; the receipt must match the package and the kit run')
-        date = bind_receipt(text, body['package'], path, listing_id)
-        if date is None:
+        receipt = bind_receipt(text, body['package'], path, listing_id)
+        if receipt is None:
             raise Refused("this verified listing's receipt is not a reviewed receipt for the pinned commit",
                           'do not install it; the receipt must match the package and the kit run')
     key_host = listing_key_host(body)
-    return body['package'], publisher, 'verified' if status == 'verified' else 'listed', date, key_host
+    return body['package'], publisher, 'verified' if status == 'verified' else 'listed', receipt, key_host
 
 
 def resolve(name, build, commit, client, manifest):
@@ -1198,8 +1211,8 @@ def resolve(name, build, commit, client, manifest):
         return None, None, 'core', None, None
     pin = load_pin(build, name, client, manifest)
     if pin is not None:
-        package, publisher, date = pin
-        return package, publisher, 'pin', date, None
+        package, publisher, receipt = pin
+        return package, publisher, 'pin', receipt, None
     return market_listing(client, commit, name)
 
 
@@ -1217,14 +1230,14 @@ def add(name, root, build, commit, client):
     if found is None:
         raise Refused('no WizMarket listing matches this host',
                       'check the name, or the recorded WizMarket commit; nothing was installed')
-    package, publisher, kind, date, key_host = found
+    package, publisher, kind, receipt, key_host = found
     if kind == 'core':
         raise Refused('this host is a core driver in the selected build',
                       "use the build's copy; nothing was downloaded")
     if kind == 'pin':
         key_host = pinned_key_host(root, name, package, publisher)
     kit = build_kit(build, manifest)
-    checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
+    checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], receipt, key_host)
     refuse_key_host_clash(checked, kit, saved_key_hosts(root, replacing=name))
     if not gate(checked, False):
         raise Refused('this driver is not installed without a yes',
@@ -1399,7 +1412,7 @@ def update(root, build, commit, client):
         if found is None or found[2] == 'core':
             unchanged.append(previous)
             continue
-        package, publisher, kind, date, key_host = found
+        package, publisher, kind, receipt, key_host = found
         if kind == 'pin':
             same_source = old['repository'] == package['repository'] and old['publisher'] == publisher
             key_host = saved.get(name) if same_source else None
@@ -1412,7 +1425,7 @@ def update(root, build, commit, client):
             continue
         if kit is None:
             kit = build_kit(build, manifest)
-        checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], date, key_host)
+        checked = prepare(package, publisher, kind, client, kit['kernel/driver-kit/schema.json'], receipt, key_host)
         current = dict(saved)
         for item, _, _ in planned:
             current.pop(item['name'], None)

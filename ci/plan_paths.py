@@ -11,8 +11,9 @@ import sys
 RELEASE_PARTS = {
     1: ("release-proofs", "chrome", "helpers"),
     2: ("live-rig", "wizskills", "release-package", "installer", "github-app", "importer"),
-    3: ("kernel-kits",),
-    4: ("driver-tests", "live-smoke"),
+    3: ("kernel-kits", "live-smoke"),
+    4: ("driver-tests",),
+    5: ("driver-tests",),
 }
 ALL_SUITES = {"lint", "rust", *(suite for suites in RELEASE_PARTS.values() for suite in suites)}
 CONTROL_FILES = {"ci/paths.yml", "ci/plan_paths.py", "ci/test_plan_paths.py"}

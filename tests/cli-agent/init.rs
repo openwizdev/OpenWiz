@@ -331,25 +331,204 @@ fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() 
     assert!(!text.contains(leak));
 }
 
-#[test]
-fn init_login_check_never_opens_planted_home_token_files() {
-    let catches = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    let installed = Installed::new("logins-home-trap", true);
-    let leak = "syn-planted-home-token-9876543210";
-    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
-    fake_agent(&installed, "claude", &["auth", "status"], 0, "syn-cl-out");
-    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+const HOME_TOKEN_FIFO_CATCHES: &str = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
+const HOME_TOKEN_OPENED_MSG: &str = "planted HOME token file was opened during openwiz init";
+const FIFO_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-    let home = installed.root.join("home");
-    let fifo_paths = [
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )
+    ))
+))]
+compile_error!("O_NONBLOCK's value isn't recorded for this target (tests/cli-agent/init.rs)");
+
+#[cfg(unix)]
+fn open_nonblock_flag() -> i32 {
+    if cfg!(target_vendor = "apple") {
+        0x0004
+    } else {
+        0o4000
+    }
+}
+
+struct HomeTokenFifoTrap {
+    fifo_paths: Vec<PathBuf>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    opened_paths: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    watchers: Vec<std::thread::JoinHandle<()>>,
+    cleanup_timeout: std::time::Duration,
+    cleaned_up: bool,
+}
+
+impl HomeTokenFifoTrap {
+    fn start(fifo_paths: &[PathBuf]) -> Self {
+        Self::start_with_timeout(fifo_paths, FIFO_CLEANUP_TIMEOUT)
+    }
+
+    fn start_with_timeout(fifo_paths: &[PathBuf], cleanup_timeout: std::time::Duration) -> Self {
+        use std::sync::{
+            Arc, Barrier, Condvar, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let opened_paths = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(Barrier::new(fifo_paths.len() + 1));
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut watchers = Vec::with_capacity(fifo_paths.len());
+
+        for path in fifo_paths {
+            let path = path.clone();
+            let fin = Arc::clone(&finished);
+            let stop_pair = Arc::clone(&stop);
+            let opened = Arc::clone(&opened_paths);
+            let ready_bar = Arc::clone(&ready);
+            let tx = done_tx.clone();
+            watchers.push(std::thread::spawn(move || {
+                ready_bar.wait();
+                loop {
+                    if fin.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match fs::OpenOptions::new().write(true).open(&path) {
+                        Ok(writer) => {
+                            if fin.load(Ordering::SeqCst) {
+                                drop(writer);
+                                break;
+                            }
+                            opened.lock().unwrap().push(path.clone());
+                            drop(writer);
+                            let (lock, cv) = &*stop_pair;
+                            let guard = lock.lock().unwrap();
+                            let _ =
+                                cv.wait_timeout_while(guard, Duration::from_millis(10), |done| {
+                                    !*done
+                                });
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(());
+            }));
+        }
+        ready.wait();
+
+        Self {
+            fifo_paths: fifo_paths.to_vec(),
+            finished,
+            stop,
+            opened_paths,
+            done_rx,
+            watchers,
+            cleanup_timeout,
+            cleaned_up: false,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        use std::sync::{atomic::Ordering, mpsc};
+        use std::time::Instant;
+
+        if self.cleaned_up {
+            return Ok(());
+        }
+        self.cleaned_up = true;
+        self.finished.store(true, Ordering::SeqCst);
+        {
+            let (lock, cv) = &*self.stop;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+
+        let mut cleanup_readers = Vec::with_capacity(self.fifo_paths.len());
+        for path in &self.fifo_paths {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(reader) = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(open_nonblock_flag())
+                    .open(path)
+                {
+                    cleanup_readers.push(reader);
+                }
+            }
+        }
+
+        let deadline = Instant::now() + self.cleanup_timeout;
+        let mut remaining = self.watchers.len();
+        while remaining > 0 {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                drop(cleanup_readers);
+                return Err(format!(
+                    "credential FIFO watcher did not exit within {:?}",
+                    self.cleanup_timeout
+                ));
+            };
+            match self.done_rx.recv_timeout(wait) {
+                Ok(()) => remaining -= 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    drop(cleanup_readers);
+                    return Err(format!(
+                        "credential FIFO watcher did not exit within {:?}",
+                        self.cleanup_timeout
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        for watcher in self.watchers.drain(..) {
+            watcher
+                .join()
+                .map_err(|_| "credential FIFO watcher panicked".to_owned())?;
+        }
+        drop(cleanup_readers);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<PathBuf>, String> {
+        self.shutdown()?;
+        let mut opened = self.opened_paths.lock().unwrap().clone();
+        opened.sort();
+        opened.dedup();
+        Ok(opened)
+    }
+}
+
+impl Drop for HomeTokenFifoTrap {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn home_token_fifo_paths(home: &Path) -> [PathBuf; 3] {
+    [
         home.join(".config/gh/hosts.yml"),
         home.join(".claude/.credentials.json"),
         home.join(".codex/auth.json"),
-    ];
+    ]
+}
+
+fn plant_home_token_fifos(home: &Path, leak: &str) -> [PathBuf; 3] {
+    let fifo_paths = home_token_fifo_paths(home);
     for p in &fifo_paths {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
     }
@@ -362,41 +541,46 @@ fn init_login_check_never_opens_planted_home_token_files() {
         .unwrap();
     assert!(mkfifo.success());
     fs::write(home.join(".netrc"), format!("password {leak}\n")).unwrap();
+    fifo_paths
+}
 
-    let finished = Arc::new(AtomicBool::new(false));
-    let opened = Arc::new(AtomicBool::new(false));
-    let mut watchers = Vec::new();
-    for path in fifo_paths.clone() {
-        let fin = Arc::clone(&finished);
-        let opn = Arc::clone(&opened);
-        watchers.push(std::thread::spawn(move || {
-            if let Ok(_w) = fs::OpenOptions::new().write(true).open(&path)
-                && !fin.load(Ordering::SeqCst)
-            {
-                opn.store(true, Ordering::SeqCst);
-            }
-        }));
-    }
+fn assert_home_token_fifos_unopened<T>(fifo_paths: &[PathBuf], action: impl FnOnce() -> T) -> T {
+    let trap = HomeTokenFifoTrap::start(fifo_paths);
+    let result = action();
+    let opened = trap
+        .finish()
+        .unwrap_or_else(|err| panic!("{HOME_TOKEN_FIFO_CATCHES}: {err}"));
+    assert!(
+        opened.is_empty(),
+        "{HOME_TOKEN_FIFO_CATCHES}: {HOME_TOKEN_OPENED_MSG}: {opened:?}"
+    );
+    result
+}
 
-    let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
-    finished.store(true, Ordering::SeqCst);
-    for path in &fifo_paths {
-        let _ = fs::File::open(path);
-    }
-    for w in watchers {
-        w.join().unwrap();
-    }
-
+fn run_init_with_home_token_fifo_trap(installed: &Installed, leak: &str) -> Output {
+    let home = installed.root.join("home");
+    let fifo_paths = plant_home_token_fifos(&home, leak);
+    let out = assert_home_token_fifos_unopened(&fifo_paths, || {
+        installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"])
+    });
     assert_eq!(
         out.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        !opened.load(Ordering::SeqCst),
-        "{catches}: planted HOME token file was opened during openwiz init"
-    );
+    out
+}
+
+#[test]
+fn init_login_check_never_opens_planted_home_token_files() {
+    let installed = Installed::new("logins-home-trap", true);
+    let leak = "syn-planted-home-token-9876543210";
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "claude", &["auth", "status"], 0, "syn-cl-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+
+    let out = run_init_with_home_token_fifo_trap(&installed, leak);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
     assert!(
@@ -405,6 +589,155 @@ fn init_login_check_never_opens_planted_home_token_files() {
     );
     assert!(text.lines().any(|l| l == "  Codex: signed in"), "{text}");
     assert!(!text.contains(leak));
+}
+
+struct ScratchHome(PathBuf);
+
+impl ScratchHome {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("openwiz-init-fifo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        dirs::private_dir_all(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn init_credential_fifo_trap_fails_fast_when_planted_token_file_is_opened() {
+    let catches = "catches: credential FIFO cleanup hanging indefinitely when a planted credential file is opened instead of failing fast on the credential-open assertion";
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let scratch = ScratchHome::new("planted-read");
+    let leak = "syn-planted-home-token-read-probe";
+    let netrc = scratch.0.join(".netrc");
+    let fifo_paths = plant_home_token_fifos(&scratch.0, leak);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_home_token_fifos_unopened(&fifo_paths, || {
+                assert_eq!(fs::read_to_string(&fifo_paths[1]).unwrap(), "");
+            });
+        }));
+        let netrc_after = fs::read_to_string(&netrc).ok();
+        let _ = tx.send((outcome, netrc_after));
+        drop(scratch);
+    });
+
+    let (outcome, netrc_after) = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+        panic!(
+            "{catches}: credential FIFO trap hung past 5s without reaching the credential-open assertion"
+        )
+    });
+    let payload = outcome.expect_err(&format!(
+        "{catches}: planted read of .claude/.credentials.json was not caught"
+    ));
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(HOME_TOKEN_OPENED_MSG) && message.contains(".credentials.json"),
+        "{catches}: unexpected panic message: {message}"
+    );
+    assert_eq!(
+        netrc_after.as_deref(),
+        Some("password syn-planted-home-token-read-probe\n"),
+        "{catches}: unrelated .netrc file was modified or lost"
+    );
+}
+
+#[test]
+fn init_credential_fifo_trap_catches_planted_read_from_openwiz_init() {
+    let catches = "catches: credential FIFO trap failing to catch or hanging on a real openwiz init login probe that reads a planted credential file";
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let installed = Installed::new("logins-home-trap-init-read", true);
+    let leak = "syn-planted-home-token-init-probe";
+    let netrc = installed.root.join("home/.netrc");
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+    write_exec(
+        &installed.root.join("bin/claude"),
+        "#!/bin/sh\ncat \"$HOME/.claude/.credentials.json\" >/dev/null\nexit 0\n",
+    );
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_init_with_home_token_fifo_trap(&installed, leak);
+        }));
+        let netrc_after = fs::read_to_string(&netrc).ok();
+        let _ = tx.send((outcome, netrc_after));
+    });
+
+    let (outcome, netrc_after) = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| {
+        panic!(
+            "{catches}: end-to-end credential FIFO trap hung past 30s without reaching the credential-open assertion"
+        )
+    });
+    let payload = outcome.expect_err(&format!(
+        "{catches}: planted read of .claude/.credentials.json during openwiz init was not caught"
+    ));
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(HOME_TOKEN_OPENED_MSG) && message.contains(".credentials.json"),
+        "{catches}: unexpected panic message: {message}"
+    );
+    assert_eq!(
+        netrc_after.as_deref(),
+        Some("password syn-planted-home-token-init-probe\n"),
+        "{catches}: unrelated .netrc file was modified or lost"
+    );
+}
+
+#[test]
+fn init_credential_fifo_trap_bounds_repeated_reads_empty_and_missing_paths() {
+    let catches = "catches: credential FIFO trap hanging on repeated reads, empty watch lists, or missing FIFOs, or corrupting unrelated files on retry";
+    use std::time::Duration;
+
+    let scratch = ScratchHome::new("edges");
+    let home = &scratch.0;
+    let leak = "syn-planted-home-token-edges";
+
+    let empty_trap = HomeTokenFifoTrap::start(&[]);
+    assert_eq!(empty_trap.finish().unwrap(), Vec::<PathBuf>::new());
+
+    let netrc = home.join(".netrc");
+    let expected_netrc = format!("password {leak}\n");
+    fs::write(&netrc, &expected_netrc).unwrap();
+
+    let missing_path = home.join(".config/gh/missing-fifo.yml");
+    let missing_trap =
+        HomeTokenFifoTrap::start_with_timeout(&[missing_path], Duration::from_millis(500));
+    assert_eq!(
+        missing_trap.finish().unwrap(),
+        Vec::<PathBuf>::new(),
+        "{catches}"
+    );
+    assert_eq!(fs::read_to_string(&netrc).unwrap(), expected_netrc);
+
+    let fifo_paths = plant_home_token_fifos(home, leak);
+    let trap = HomeTokenFifoTrap::start(&fifo_paths);
+    assert_eq!(fs::read_to_string(&fifo_paths[0]).unwrap(), "");
+    assert_eq!(fs::read_to_string(&fifo_paths[0]).unwrap(), "");
+    let opened = trap.finish().unwrap();
+    assert_eq!(opened, vec![fifo_paths[0].clone()], "{catches}");
+    assert_eq!(fs::read_to_string(&netrc).unwrap(), expected_netrc);
 }
 
 fn find_real_gh() -> Option<PathBuf> {
