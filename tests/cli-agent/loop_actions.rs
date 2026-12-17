@@ -603,15 +603,11 @@ fn generated_workflow_check_and_agent_scripts_enforce_timeout_and_outcomes() {
             &root.join("loops/syn-digest/check.sh"),
             format!("#!/bin/sh\nprintf '%s' '{stdout}'\n{exit_cmd}\n").as_bytes(),
         );
-        write_file(
+        fs::create_dir_all(root.join("bin")).unwrap();
+        super::place::place_script(
             &root.join("bin/synthetic-agent"),
-            b"#!/bin/sh\n[ \"$1\" = --print ] && cat > \"$RUNNER_TEMP/agent.in\"\n",
+            "#!/bin/sh\n[ \"$1\" = --print ] && cat > \"$RUNNER_TEMP/agent.in\"\n",
         );
-        fs::set_permissions(
-            root.join("bin/synthetic-agent"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
         write_file(&root.join("out"), b"");
         let path_env = format!("{}:/usr/bin:/bin", root.join("bin").display());
         let checked = Command::new("bash")
