@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import concurrent.futures
+import contextlib
+from importlib.machinery import SourceFileLoader
+import importlib.util
 import io
+from unittest.mock import patch
 import itertools
 import json
 import multiprocessing
@@ -94,6 +98,47 @@ class Run:
         self.calls = calls
 
 
+def load_script(name, path):
+    loader = SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def capture(argv, main, out):
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = main(argv[1:])
+        except SystemExit as stop:
+            code = stop.code
+    return code, err.getvalue()
+
+
+def in_process(argv, env, cwd):
+    previous = Path.cwd()
+    with patch.dict(os.environ, env, clear=True), patch.object(sys, "dont_write_bytecode", True):
+        try:
+            os.chdir(cwd)
+            roadmap = load_script("roadmap", SCRIPT)
+            gh = load_script("fixture_gh", FIX / "gh")
+
+            def run_gh(args, *, cwd, capture_output, timeout):
+                if args[0] != "gh":
+                    raise AssertionError(args[0])
+                buf = io.BytesIO()
+                with io.TextIOWrapper(buf, encoding="utf-8", write_through=True) as out:
+                    code, error = capture(args, gh.main, out)
+                    return subprocess.CompletedProcess(args, code, buf.getvalue(), error.encode())
+
+            with patch.object(subprocess, "run", run_gh), patch.object(sys, "argv", argv[1:]):
+                out = io.StringIO()
+                code, error = capture(argv[1:], roadmap.main, out)
+                return subprocess.CompletedProcess(argv, code, out.getvalue(), error)
+        finally:
+            os.chdir(previous)
+
+
 class Case(unittest.TestCase):
     maxDiff = None
 
@@ -128,12 +173,15 @@ class Case(unittest.TestCase):
         full_env.update(extra or {})
         return full_env, log
 
-    def run_roadmap(self, w=None, *args, env=None, path=None, public=True):
+    def run_roadmap(self, w=None, *args, env=None, path=None, public=True, via_subprocess=False):
         full_env, log = self.env(w, path, env)
         argv = [sys.executable, str(SCRIPT), "--root", str(self.root), *args]
         if public:
             argv += ["--public", str(self.public)]
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=full_env, cwd=self.tmp)
+        if via_subprocess or path is not None or "ROADMAP_PY" in full_env:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=full_env, cwd=self.tmp)
+        else:
+            proc = in_process(argv, full_env, self.tmp)
         calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         return Run(proc, calls)
 
@@ -521,6 +569,18 @@ class FailsClosed(Case):
                     r = self.run_roadmap(None, env={fault: planted})
                     self.assert_stopped(r, prefix=f"roadmap: gh failed reading {path} (exit 1): fake gh: planted failure")
 
+        unrelated = self.out_dir / "notes.txt"
+        unrelated.write_bytes(b"keep")
+        self.public.write_bytes(b"previous")
+        failed = self.run_roadmap(env={"FAKE_GH_PARTIAL": "issues/31 "})
+        self.assertEqual(failed.code, 1)
+        self.assertIn("nothing written", failed.err)
+        self.assertEqual(self.public.read_bytes(), b"previous")
+        retry = self.run_roadmap()
+        self.assertEqual((retry.code, retry.err), (0, ""))
+        self.assertEqual(self.read(self.public), PUBLIC)
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
     def test_a_ticket_that_isnt_there_writes_nothing(self):
         w = world()
         m = milestone(w, "0.0.3")
@@ -725,19 +785,15 @@ def _iter_tests(suite):
 
 
 def _worker_count(task_count, workers=None):
-    if workers is not None:
-        return max(1, min(int(workers), task_count))
-    raw = os.environ.get("OPENWIZ_TEST_WORKERS")
-    if raw:
-        return max(1, min(int(raw), task_count))
-    detected = os.cpu_count() or 1
+    limit = workers if workers is not None else os.environ.get('OPENWIZ_TEST_WORKERS') or 8
+    detected = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
     try:
         quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
         if quota != "max" and int(period) > 0:
             detected = min(detected, max(1, int(quota) // int(period)))
     except (OSError, ValueError):
         pass
-    return max(1, min(detected, 8, task_count))
+    return max(1, min(detected, int(limit), task_count))
 
 
 def _run_one_test(run_id, test_id):
