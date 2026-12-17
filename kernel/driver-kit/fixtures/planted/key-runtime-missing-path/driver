@@ -7,11 +7,12 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 t = d.t
 NAME = 'DEV' + 'IN_API_' + 'KEY'
+DELAY = 0.9 if sys.platform == 'darwin' or os.environ.get('NO_PROC_PYTHON') else 0.35
 launch = t.launch
 
 
 def child(req, run, woken):
-    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)', '/nonexistent/openwiz/reader'])
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % DELAY, '/nonexistent/openwiz/reader'])
     return launch(req, run, woken)
 
 

@@ -201,7 +201,7 @@ class Planted(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    kit_tests.WORKER_SECONDS = 8
+    kit_tests.WORKER_SECONDS = 2
     sys.exit(kit_tests.run(sys.argv, {'Planted.test_cases': 3}))
 """
 
@@ -1546,7 +1546,8 @@ class Kit(unittest.TestCase):
                 self.tearDown()
                 self.setUp()
                 env = dict(extra_env, PATH=NO_PROC + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)
-                code, out, err = self.kit(driver, os.path.join(NO_PROC, 'python3'), **env)
+                wait = '2' if label == 'stop-leaves-run' else '8'
+                code, out, err = self.kit(driver, os.path.join(NO_PROC, 'python3'), wait=wait, **env)
                 self.assertEqual((code, out), want, err)
 
     def test_without_proc_as_on_macos_a_driver_whose_run_stays_in_the_kits_group_passes_all_five(self):
@@ -1698,7 +1699,8 @@ class Kit(unittest.TestCase):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
-                self.assertEqual(self.kit(os.path.join(FIXTURES, 'planted', name))[:2], (1, lines))
+                wait = '2' if name in ('stop-leaves-run', 'wake-does-nothing') else '8'
+                self.assertEqual(self.kit(os.path.join(FIXTURES, 'planted', name), wait=wait)[:2], (1, lines))
 
     def test_a_refusal_holding_a_credential_never_reaches_the_output(self):
         sample = planted('refuses-with-credential').SAMPLE
@@ -2132,7 +2134,7 @@ class Kit(unittest.TestCase):
     def test_the_parallel_run_fails_when_a_worker_fails_hangs_or_leaves_without_finishing_its_test(self):
         for broken, why in (('fail', 'Planted.test_breaks ... FAIL'),
                             ('exit', 'Planted.test_breaks ... FAIL: the worker left without finishing its one test'),
-                            ('hang', 'Planted.test_breaks ... FAIL: the worker ran over 8 seconds and was stopped')):
+                            ('hang', 'Planted.test_breaks ... FAIL: the worker ran over 2 seconds and was stopped')):
             with self.subTest(broken):
                 self.tearDown()
                 self.setUp()

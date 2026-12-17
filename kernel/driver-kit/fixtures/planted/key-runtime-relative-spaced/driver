@@ -7,6 +7,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 t = d.t
 NAME = 'DEV' + 'IN_API_' + 'KEY'
+DELAY = 0.9 if sys.platform == 'darwin' or os.environ.get('NO_PROC_PYTHON') else 0.35
 launch = t.launch
 
 
@@ -15,7 +16,7 @@ def reader(req, run, woken):
     state = os.environ['OPENWIZ_TEMPLATE_STATE']
     os.makedirs(os.path.join(state, 'shared scripts'), exist_ok=True)
     with open(os.path.join(state, 'shared scripts', 'reader.py'), 'w') as f:
-        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(3)\n')
+        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(%s)\n' % DELAY)
     subprocess.Popen([sys.executable, 'shared scripts/reader.py'], cwd=state)
     return launch(req, run, woken)
 
