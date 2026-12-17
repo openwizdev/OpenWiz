@@ -3083,6 +3083,16 @@ fn market_install_rejects_launcher_widening() {
     let text =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_INSTALL)).unwrap();
     assert_eq!(install_source_problems(&text), Vec::<String>::new());
+    let code = l3_compact(&text);
+    let ignored = code.replace(
+        "build.driver_matches(package,&item.publisher).map_err(|e|e.to_string())?;",
+        "let_=build.driver_matches(package,&item.publisher);",
+    );
+    assert_ne!(ignored, code);
+    assert!(
+        !install_source_problems(&ignored).is_empty(),
+        "driver fetch must not ignore a local precondition failure"
+    );
     for (before, after) in [
         ("/usr/bin/python3", "python3"),
         ("runtime/drivers/fetch.py", "other.py"),
