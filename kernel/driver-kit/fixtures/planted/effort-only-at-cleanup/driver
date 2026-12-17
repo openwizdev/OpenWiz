@@ -13,7 +13,7 @@ end = t.end
 def late(turns, run):
     with open(os.environ['FAKE_LATE'], 'a') as f:
         f.write(run + '\n')
-    subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(3)', '--effort', 'medium'],
+    subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(0.5)', '--effort', 'medium'],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return end(turns, run)
 

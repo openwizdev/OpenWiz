@@ -7,6 +7,7 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 t = d.t
 NAME = 'DEV' + 'IN_API_' + 'KEY'
+DELAY = 0.9 if sys.platform == 'darwin' or os.environ.get('NO_PROC_PYTHON') else 0.35
 launch = t.launch
 
 
@@ -14,8 +15,8 @@ launch = t.launch
 def reader(req, run, woken):
     state = os.environ['OPENWIZ_TEMPLATE_STATE']
     files = {'decoy': 'import runpy, sys\nrunpy.run_path(sys.argv[1])\n',
-             os.path.join('decoy y', 'reader.py'): 'import time\ntime.sleep(3)\n',
-             os.path.join('y', 'reader.py'): 'import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(3)\n'}
+             os.path.join('decoy y', 'reader.py'): 'import time\ntime.sleep(%s)\n' % DELAY,
+             os.path.join('y', 'reader.py'): 'import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(%s)\n' % DELAY}
     for name, text in files.items():
         os.makedirs(os.path.dirname(os.path.join(state, name)), exist_ok=True)
         with open(os.path.join(state, name), 'w') as f:

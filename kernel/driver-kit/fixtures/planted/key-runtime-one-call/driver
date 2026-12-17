@@ -7,10 +7,11 @@ d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 t = d.t
 NAME = 'DEV' + 'IN_API_' + 'KEY'
+DELAY = 0.9 if sys.platform == 'darwin' or os.environ.get('NO_PROC_PYTHON') else 0.35
 if sys.argv[1:] == [os.environ.get('KIT_ONE_CALL')]:
     path = os.path.join(os.environ['OPENWIZ_TEMPLATE_STATE'], 'one-call-reader.py')
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w') as f:
-        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(3)\n')
+        f.write('import os, time\nos.environ.get("' + NAME + '")\ntime.sleep(%s)\n' % DELAY)
     subprocess.run([sys.executable, path], timeout=60)
 t.main()
