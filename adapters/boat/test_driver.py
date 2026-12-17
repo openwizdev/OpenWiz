@@ -156,13 +156,15 @@ def failing(args, *rest, **options):
 t.subprocess.run = failing
 t.main()
 '''
-ENVIRON_OPENS, WATCHING = [], []
+ENVIRON_OPENS, WATCHING, POPEN_EVENTS, WATCH_POPENS = [], [], [], []
 
 
 def watch(event, args):
     if WATCHING and event == 'open' and isinstance(args[0], (str, bytes)) \
             and re.search(r'^/proc/[0-9]+/environ$', os.fsdecode(args[0])):
         ENVIRON_OPENS.append(os.fsdecode(args[0]))
+    if WATCH_POPENS and event == 'subprocess.Popen':
+        POPEN_EVENTS.append(args[0])
 
 
 sys.addaudithook(watch)
@@ -292,6 +294,23 @@ class Boat(unittest.TestCase):
     def notes(self):
         with open(self.tracker) as f:
             return [(c['id'], c['body'].split('step: ')[1].split('\n')[0]) for c in json.load(f)['comments']]
+
+    def test_the_tests_shell_reaches_no_real_binary(self):
+        # catches: the test PATH leaking a real CLI binary to `sh`, setUp() regressing to slow settle/shell
+        # spawns on every test, or ordinary self.driver() calls spawning driver subprocesses.
+        self.assertEqual(self.env['OPENWIZ_BOAT_SETTLE'], '0.3')
+        del POPEN_EVENTS[:]
+        WATCH_POPENS.append(1)
+        try:
+            self.tearDown()
+            self.setUp()
+            self.assertEqual(self.driver('version', {})[0], 0)
+        finally:
+            WATCH_POPENS.pop()
+        self.assertEqual(POPEN_EVENTS, [], 'setUp() or ordinary self.driver() spawned a subprocess')
+        found = subprocess.run(['sh', '-c', 'command -v claude codex gh git; echo "$PATH"'], env=self.env,
+                               capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(found, [self.env['PATH']], 'the tests\' shell reaches a real binary')
 
     def test_kit_passes_all_five(self):
         # catches: a wake that opens a new boat conversation (a second note), a start that answers before
