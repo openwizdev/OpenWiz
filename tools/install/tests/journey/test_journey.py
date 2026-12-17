@@ -1173,6 +1173,18 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
 
 
 class ParallelRunner(unittest.TestCase):
+    def test_direct_gh_resets_world_and_headers(self):
+        gh = module('journey_gh', HERE / 'gh.py')
+        with mock.patch('os.execv', side_effect=AssertionError('unexpected execv')):
+            for argv, header in [(['api', 'user'], False), (['api', '--include', '-X', 'GET', 'user'], True)]:
+                c = Consumer(self)
+                c.github()
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, c.env()), contextlib.redirect_stdout(out):
+                    self.assertEqual(gh.main(argv), 0)
+                self.assertEqual(out.getvalue().startswith('HTTP/2.0 200'), header)
+                self.assertEqual(json.loads(c.world.read_text())['log'], [['GET', 'user']])
+
 
     def test_parallel_plan_covers_every_test_method_once(self):
         expected = []

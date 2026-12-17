@@ -1430,6 +1430,30 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
 
 
 class ParallelRunner(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, 'fork'), 'needs fork')
+    def test_worker_exit_without_result_fails_the_plan(self):
+        name = 'test_parallel_plan_covers_every_test_method_once'
+        out = io.StringIO()
+        with mock.patch.object(ParallelRunner, name, lambda self: os._exit(0)):
+            self.assertEqual(run_journey_parallel(['ParallelRunner.' + name], stream=out, timeout=10), 1)
+        self.assertIn(name, out.getvalue())
+
+    def test_comment_bytes_match_jq(self):
+        j = Journey(self)
+        comments = [{'body': 'one\u2028two\n"三"', 'user': None}, {'body': '', 'user': {'login': 'bot'}}]
+        j.world['issues'] = [{'number': 1, 'comments': [{'body': item['body'], 'author': (item['user'] or {}).get('login')}
+                                                       for item in comments]}]
+        j.save_world()
+        expr = '.[] | {author: .user.login, body} | @json'
+        expected = subprocess.run(['jq', '-r', expr], input=json.dumps(comments).encode(), capture_output=True, check=True)
+        args = ['api', '--paginate', f'repos/{REPO}/issues/1/comments?per_page=100', '--jq', expr]
+        gh = module('comment_gh', FAKE_GH)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, j.env()), contextlib.redirect_stdout(out), \
+                mock.patch('subprocess.run', side_effect=AssertionError('unexpected subprocess')):
+            self.assertEqual(gh.main(args), 0)
+        self.assertEqual(out.getvalue().encode(), expected.stdout)
+
 
     def test_parallel_plan_covers_every_test_method_once(self):
         expected = []
@@ -1530,11 +1554,15 @@ class ParallelRunner(unittest.TestCase):
              'body': 'Foreign child.\n', 'comments': []},
         ]
         j.save_world()
+        j.world['issues'][0]['title'] += '\u2028'
+        j.save_world()
         fake_gh = module('onboard_fake_gh_fast_path', FAKE_GH)
         jq_meta = ('"#\\(.number)\\t\\([.blockedBy.nodes[].number] | sort | map("#" + tostring) '
                    '| join(" ") | if . == "" then "none" else . end)\\t\\(.title)"')
         cases = (
             ('subIssues', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues.totalCount, (.subIssues.nodes[].number)'], {}),
+            ('subs-json', ['issue', 'view', '900', '--json', 'subIssues', '--jq', '.subIssues'], {}),
+            ('title-json', ['issue', 'view', '900', '--json', 'number,title,blockedBy', '--jq', '{number, title}'], {}),
             ('spec-body', ['issue', 'view', '900', '--json', 'body', '--jq', '.body'], {}),
             ('ticket-meta-none', ['issue', 'view', '901', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
             ('ticket-meta-multi', ['issue', 'view', '905', '--json', 'number,title,blockedBy', '--jq', jq_meta], {}),
