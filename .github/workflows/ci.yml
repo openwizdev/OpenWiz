@@ -178,18 +178,22 @@ jobs:
           python3 -I ci/test_ci_driver_tests.py
           env -u OPENWIZ_GITHUB_APP_KEY python3 -I kernel/driver-kit/test_stubs.py
           python3 -I contracts/fixtures/feedback-loop/test_check.py
-      - name: The kernel kits' tests (part 2)
-        if: matrix.part == 4 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'driver-tests'))
-        run: |
-          python3 -I ci/driver-tests.py
-          python3 -I kernel/records/model/test_model.py
-          python3 -I kernel/driver-kit/test_hostkey.py
       - name: The live-smoke tests
-        if: matrix.part == 4 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'live-smoke'))
+        if: matrix.part == 3 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'live-smoke'))
         run: |
           python3 -I tools/live-smoke/test_smoke.py
           python3 -I tools/live-smoke/test_kit.py
           python3 -I tools/live-smoke/test_review.py
+      - name: Driver tests (1/2) and model tests
+        if: matrix.part == 4 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'driver-tests'))
+        run: |
+          python3 -I ci/driver-tests.py --shard 1/2
+          python3 -I kernel/records/model/test_model.py
+      - name: Driver tests (2/2) and host key tests
+        if: matrix.part == 5 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'driver-tests'))
+        run: |
+          python3 -I ci/driver-tests.py --shard 2/2
+          python3 -I kernel/driver-kit/test_hostkey.py
       - name: The live-check rig's tests
         if: matrix.part == 2 && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.selection).suites, 'live-rig'))
         env:
@@ -347,7 +351,7 @@ jobs:
               and ($plan.parts | type) == "array"
               and $plan.cache_only == $cache_only
               and (($cache_only | not) or ($plan.lint and $plan.rust and $plan.parts == [2]))
-              and (($event != "merge_group") or ($plan.lint and $plan.rust and $plan.parts == [1, 2, 3, 4]))
+              and (($event != "merge_group") or ($plan.lint and $plan.rust and $plan.parts == [1, 2, 3, 4, 5]))
               and .lint.result == expected($plan.lint)
               and .rust.result == expected($plan.rust)
               and .release.result == expected(($plan.parts | length) > 0)

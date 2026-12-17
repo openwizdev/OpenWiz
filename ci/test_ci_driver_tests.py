@@ -15,14 +15,45 @@ KILLED = PASS + 'import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n'
 
 
 class DriverTests(unittest.TestCase):
-    def run_on(self, files):
+    def run_on(self, files, *args):
         with tempfile.TemporaryDirectory(prefix='openwiz-driver-tests-') as temporary:
             root = Path(temporary)
             for path, text in files.items():
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text(text)
-            return subprocess.run([sys.executable, '-I', str(RUNNER), '--root', str(root)],
+            return subprocess.run([sys.executable, '-I', str(RUNNER), '--root', str(root), *args],
                                   capture_output=True, text=True, timeout=60)
+
+    def test_file_shards_partition_priority_order(self):
+        names = ['aaa/test_other.py', 'boat/test_driver.py', 'local/test_driver.py',
+                 'local/test_harnesses.py', 'sprites/test_driver.py']
+        files = {'adapters/' + name: PASS for name in names}
+        for shard, expected in [('1/2', [0, 3, 4]), ('2/2', [1, 2]), ('1/1', range(5)),
+                                ('3/3', [3]), ('6/6', [])]:
+            with self.subTest(shard=shard):
+                result = self.run_on(files, '--shard', shard, '-j', '1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith('== ')],
+                                 ['== adapters/' + names[i] for i in expected])
+                self.assertEqual(result.stdout.count('ran '), len(expected))
+                self.assertIn(f'driver-tests: ok ({len(expected)} test files)', result.stdout)
+
+    def test_file_shards_keep_global_guards(self):
+        for shard in ('1/2', '2/2'):
+            result = self.run_on({'adapters/bare/driver': '', 'adapters/abc/test_driver.py': PASS},
+                                 '--shard', shard)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, 'driver-tests: failed: adapters/bare has a driver and no test_driver.py\n')
+        empty = self.run_on({}, '--shard', '1/2')
+        self.assertEqual((empty.returncode, empty.stderr), (1, 'driver-tests: failed: no driver test found\n'))
+
+    def test_invalid_file_shard_refused_before_execution(self):
+        for shard in ('0/2', '3/2', '1/0', 'abc', '', '1/2/3', '1/ 2', '+1/2', '1/2\n'):
+            with self.subTest(shard=shard):
+                result = self.run_on({'adapters/abc/test_driver.py': PASS}, '--shard', shard)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('argument --shard:', result.stderr)
+                self.assertEqual(result.stdout, '')
 
     def test_every_folders_tests_run_once_in_name_order(self):
         result = self.run_on({'adapters/zed/driver': '', 'adapters/zed/test_driver.py': PASS,

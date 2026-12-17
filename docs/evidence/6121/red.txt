@@ -1,0 +1,9 @@
+984b06f97a with the new tests (excerpts)
+python3 -I ci/test_ci_driver_tests.py
+AssertionError: 2 != 1
+driver-tests.py: error: unrecognized arguments: --shard 1/2
+FAILED (failures=15)
+python3 -I ci/test_plan_paths.py
+AssertionError: Lists differ: [1, 2, 3, 4] != [1, 2, 3, 4, 5]
+AssertionError: Lists differ: [1, 2, 3, 4] != [1, 2, 3, 4, 5]
+FAILED (failures=21)
