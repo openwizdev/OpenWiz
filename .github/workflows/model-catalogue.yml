@@ -58,8 +58,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           gh auth setup-git
-          if git ls-remote --exit-code --heads origin "refs/heads/chore/model-catalogue-update" >/dev/null 2>&1; then
+          lookup_status=0
+          git ls-remote --exit-code --heads origin "refs/heads/chore/model-catalogue-update" >/dev/null || lookup_status=$?
+          if [ "$lookup_status" -eq 0 ]; then
             git fetch --no-tags --depth=1 origin "refs/heads/chore/model-catalogue-update:refs/remotes/origin/chore/model-catalogue-update"
+          elif [ "$lookup_status" -ne 2 ]; then
+            echo "model-catalogue: branch lookup failed (exit $lookup_status)" >&2
+            exit "$lookup_status"
           fi
           report="$(python3 -I tools/model-catalogue/check.py --input "$tmp/models.json" --commit)"
           changed="$(printf '%s' "$report" | jq -r '.changed')"
