@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import concurrent.futures
+import contextlib
 import hashlib
 import io
 import itertools
@@ -7,6 +8,9 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import runpy
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,7 +42,23 @@ CARRIED = REVIEWED_CARRIAGE + tuple(row[0] for row in CLASSIFIED_2405)
 TREE = HERE.parents[1]
 
 
+def run_script(argv, env):
+    out, err = io.StringIO(), io.StringIO()
+    with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), \
+            patch.object(sys, 'path', sys.path.copy()), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            runpy.run_path(argv[0], run_name='__main__')
+        except SystemExit as stop:
+            code = stop.code
+        else:
+            code = 0
+    return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
+
 class Import(unittest.TestCase):
+    template = None
+
     def test_reviewed_carriage_names_files_in_this_tree(self):
         missing = [name for name in CARRIED if not (TREE / name).is_file()]
         self.assertEqual(missing, [])
@@ -53,21 +73,26 @@ class Import(unittest.TestCase):
             if key.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
                 del self.env[key]
         self.env.pop('GIT_CONFIG_COUNT', None)
-        self.source = self.repo('source', {
-            'crates/core/src/lib.rs': b'pub const VALUE: u8 = 42;\n',
-            'README.md': b'source readme replaces public readme\n',
-            'LICENSE': b'source licence must not replace public licence\n',
-            'docs/grills/README.md': b'synthetic source grill index\n',
-            'private/evidence/secret': b'not for carriage\n',
-            'tools/ci-overflow/retired': b'not for carriage\n',
-        })
-        self.public = self.repo('public', {
-            'README.md': b'public readme\n', 'LICENSE': b'public license\n',
-            'docs/grills/README.md': b'synthetic destination grill index\n',
-            'crates/core/src/lib.rs': b'old\n', 'obsolete': b'delete this\n',
-        })
-        self.base = self.git(self.public, 'rev-parse', 'HEAD').strip()
-        self.head = self.git(self.source, 'rev-parse', 'HEAD').strip()
+        if self.template is None:
+            self.source = self.repo('source', {
+                'crates/core/src/lib.rs': b'pub const VALUE: u8 = 42;\n',
+                'README.md': b'source readme replaces public readme\n',
+                'LICENSE': b'source licence must not replace public licence\n',
+                'docs/grills/README.md': b'synthetic source grill index\n',
+                'private/evidence/secret': b'not for carriage\n',
+                'tools/ci-overflow/retired': b'not for carriage\n',
+            })
+            self.public = self.repo('public', {
+                'README.md': b'public readme\n', 'LICENSE': b'public license\n',
+                'docs/grills/README.md': b'synthetic destination grill index\n',
+                'crates/core/src/lib.rs': b'old\n', 'obsolete': b'delete this\n',
+            })
+            self.base = self.git(self.public, 'rev-parse', 'HEAD').strip()
+            self.head = self.git(self.source, 'rev-parse', 'HEAD').strip()
+        else:
+            self.source = shutil.copytree(self.template.source, self.root / 'source')
+            self.public = shutil.copytree(self.template.public, self.root / 'public')
+            self.base, self.head = self.template.base, self.template.head
         self.checker = self.root / 'checker.py'
         self.checker.write_text(
             'import sys\nsys.dont_write_bytecode = True\n'
@@ -104,7 +129,7 @@ class Import(unittest.TestCase):
         self.git(repo, 'commit', '-qm', 'synthetic input')
         return self.git(repo, 'rev-parse', 'HEAD').strip()
 
-    def call(self, command='tree', *extra):
+    def call(self, command='tree', *extra, via_subprocess=False):
         args = [sys.executable, '-I', str(CLI), command,
                 '--destination', str(self.public), '--checker', str(self.checker),
                 '--literals', str(self.literals)]
@@ -112,8 +137,22 @@ class Import(unittest.TestCase):
             args += ['--source', str(self.source), '--commit', self.head]
         else:
             args += ['--binding-sha256', self.binding]
-        return subprocess.run(args + list(map(str, extra)), env=self.env,
-                              capture_output=True, text=True)
+        args.extend(map(str, extra))
+        if via_subprocess:
+            return subprocess.run(args, env=self.env, capture_output=True, text=True)
+
+        real_run = subprocess.run
+        checker = [sys.executable, '-I', str(self.checker.resolve())]
+
+        def dispatch(argv, **kwargs):
+            if argv[:3] != checker:
+                return real_run(argv, **kwargs)
+            with patch.dict(sys.modules):
+                sys.modules.pop('check', None)
+                return run_script(argv[2:], kwargs['env'])
+
+        with patch.object(subprocess, 'run', dispatch):
+            return run_script(args[2:], self.env)
 
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -134,7 +173,7 @@ class Import(unittest.TestCase):
             path.write_bytes(data)
         self.head = self.commit(self.source)
         before = self.snapshot(self.public)
-        a = self.success(self.call())
+        a = self.success(self.call(via_subprocess=True))
         b = self.success(self.call())
         self.assertEqual(before, self.snapshot(self.public))
         self.assertEqual((a['tree'], a['commit']), (b['tree'], b['commit']))
@@ -237,9 +276,11 @@ class Import(unittest.TestCase):
         binaries.mkdir()
         log = self.root / 'git-log'
         wrapper = binaries / 'git'
-        wrapper.write_text('#!' + sys.executable + '\nimport json, os, sys\n'
-                           f'with open({str(log)!r}, "a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
-                           f'os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n')
+        wrapper.write_text(
+            '#!/bin/sh\n'
+            "set -e\n"
+            "{ printf '%s\\0' \"$#\"; printf '%s\\0' \"$@\"; } >> " + shlex.quote(str(log)) + "\n"
+            "exec " + shlex.quote(real_git) + ' "$@"\n')
         wrapper.chmod(0o755)
         self.env['PATH'] = str(binaries) + os.pathsep + self.env['PATH']
         original_git = self.git
@@ -251,7 +292,15 @@ class Import(unittest.TestCase):
             self.success(self.call('tree', '--write-local'))
             output, _ = self.patch()
             self.success(self.call('apply-patch', '--patch-dir', output, '--write-local'))
-        commands = [json.loads(line) for line in log.read_text().splitlines()]
+        fields = log.read_bytes().split(b'\0')
+        self.assertEqual(fields.pop(), b'')
+        commands = []
+        while fields:
+            count = int(fields.pop(0))
+            self.assertGreater(count, 0)
+            self.assertGreaterEqual(len(fields), count)
+            commands.append([os.fsdecode(arg) for arg in fields[:count]])
+            del fields[:count]
         self.assertGreater(len(commands), 0)
         forbidden = {'push', 'fetch', 'clone', 'pull', 'send-pack', 'receive-pack', 'ls-remote'}
         self.assertFalse(any(any(word in forbidden for word in command) for command in commands))
@@ -599,19 +648,15 @@ def _iter_tests(suite):
 
 
 def _worker_count(task_count, workers=None):
-    if workers is not None:
-        return max(1, min(int(workers), task_count))
-    raw = os.environ.get('OPENWIZ_TEST_WORKERS')
-    if raw:
-        return max(1, min(int(raw), task_count))
-    detected = os.cpu_count() or 1
+    limit = workers if workers is not None else os.environ.get('OPENWIZ_TEST_WORKERS') or 8
+    detected = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
     try:
         quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()[:2]
         if quota != 'max' and int(period) > 0:
             detected = min(detected, max(1, int(quota) // int(period)))
     except (OSError, ValueError):
         pass
-    return max(1, min(detected, 8, task_count))
+    return max(1, min(detected, int(limit), task_count))
 
 
 def _run_one_test(run_id, test_id):
@@ -681,5 +726,12 @@ def run_parallel(target, *, verbosity=1, workers=None, stream=None):
 
 if __name__ == '__main__':
     if len(sys.argv) == 1:
-        sys.exit(run_parallel(sys.modules[__name__]))
+        seed = Import()
+        try:
+            seed.setUp()
+            Import.template = seed
+            sys.exit(run_parallel(sys.modules[__name__]))
+        finally:
+            Import.template = None
+            seed.doCleanups()
     unittest.main()

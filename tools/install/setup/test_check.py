@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -422,9 +426,18 @@ class HostFixtureCase(unittest.TestCase):
         self.env = {'HOME': str(self.base), 'PATH': str(self.base)}
 
     def invoke(self, command, *args, script='setup.py'):
-        return subprocess.run([sys.executable, '-I', '-B', str(HERE / script), command,
-                               '--state-dir', str(self.state), *args], capture_output=True, env=self.env,
-                              timeout=30)
+        argv = [str(HERE / script), command, '--state-dir', str(self.state), *map(str, args)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(sys, 'path', sys.path.copy()), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                runpy.run_path(argv[0], run_name='__main__')
+            except SystemExit as stop:
+                code = stop.code
+            else:
+                code = 0
+        return subprocess.CompletedProcess(argv, code, out.getvalue().encode(), err.getvalue().encode())
 
     def prepare_args(self, project):
         return [part for key, value in project.items() if key != 'runtime' and value is not None
@@ -941,5 +954,53 @@ class FleetSettingsValidation(unittest.TestCase):
         self.assertIn('CI checks', hints['project'])
 
 
+def worker_count():
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if quota != 'max':
+            available = min(available, int(quota) // int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(available, 8, int(os.environ.get('OPENWIZ_TEST_WORKERS') or 8)))
+
+
+def _case_ids(suite):
+    for case in suite:
+        if isinstance(case, unittest.TestSuite):
+            yield from _case_ids(case)
+        else:
+            yield case.id()
+
+
+def run_case(name):
+    suite = unittest.defaultTestLoader.loadTestsFromName(name)
+    log = io.StringIO()
+    result = unittest.TextTestRunner(stream=log).run(suite)
+    return result.testsRun == 1 and result.wasSuccessful() and not result.skipped, log.getvalue()
+
+
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = list(_case_ids(suite))
+    if not names or len(names) != len(set(names)):
+        raise RuntimeError('empty or duplicate setup test plan')
+    started = time.monotonic()
+    failures = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(names), worker_count()),
+                                                mp_context=multiprocessing.get_context('fork')) as pool:
+        for name, (ok, log) in zip(names, pool.map(run_case, names)):
+            if not ok:
+                failures.append((name, log))
+            print('.' if ok else 'F', end='', file=sys.stderr, flush=True)
+    for name, log in failures:
+        print(f'\n{name}\n{log}', file=sys.stderr)
+    print(f'\nRan {len(names)} tests in {time.monotonic() - started:.3f}s\n', file=sys.stderr)
+    print(f'FAILED (failures={len(failures)})' if failures else 'OK', file=sys.stderr)
+    return int(bool(failures))
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and sys.platform == 'linux' and 'fork' in multiprocessing.get_all_start_methods():
+        sys.exit(run_parallel())
     unittest.main()

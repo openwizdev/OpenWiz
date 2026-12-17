@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -81,6 +83,28 @@ with open(os.path.join(here, name + '.json')) as f:
 '''
 
 
+def capture(command, env, main):
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, 'argv', command), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = main()
+        except SystemExit as stop:
+            code = stop.code
+    return subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
+
+
+def run_gh(command, *, env, capture_output, text, stdin, timeout):
+    if Path(command[0]) != Path(env['FAKE_GH_DIR']) / 'gh':
+        raise AssertionError(command[0])
+
+    def fixture():
+        runpy.run_path(command[0], run_name='__main__')
+        return 0
+
+    return capture(command, env, fixture)
+
+
 class Proof(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='proof-test-'))
@@ -94,7 +118,7 @@ class Proof(unittest.TestCase):
         os.utime(self._touch(self.state / 'setup' / 'setup.json'), (1893456000, 1893456000))
 
     def tearDown(self):
-        subprocess.run(['rm', '-rf', str(self.tmp)], check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _touch(self, path):
         path.write_text('{}', encoding='utf-8')
@@ -105,11 +129,20 @@ class Proof(unittest.TestCase):
             name = 'first' if index == 0 else f'c{index}'
             (self.fake / f'page-{name}.json').write_text(json.dumps(body), encoding='utf-8')
 
-    def run_tool(self, *args, repo=REPO):
+    def run_tool(self, *args, repo=REPO, via_subprocess=False):
         env = dict(os.environ, PATH=f'{self.fake}:/usr/bin:/bin', FAKE_GH_DIR=str(self.fake))
         env.pop('OPENWIZ_STATE_DIR', None)
         command = [sys.executable, '-I', '-B', str(TOOL), '--repo', repo, '--state-dir', str(self.state), *args]
-        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        return self.dispatch(command, env, via_subprocess)
+
+    def dispatch(self, command, env, via_subprocess=False):
+        if via_subprocess or any(self.fake.glob('*.sleep')):
+            return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        spec = importlib.util.spec_from_file_location('proof_under_test', TOOL)
+        proof = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, 'dont_write_bytecode', True), mock.patch.object(subprocess, 'run', run_gh):
+            spec.loader.exec_module(proof)
+            return capture(command[3:], env, proof.main)
 
     def calls(self):
         log = self.fake / 'log.jsonl'
@@ -560,7 +593,7 @@ class Proof(unittest.TestCase):
                 else:
                     self.assertEqual(self.cards(), before)
                 self.assertEqual((folder / 'notes.txt').read_text(), 'mine')
-                self.assertEqual(self.run_tool().returncode, 0)
+                self.assertEqual(self.run_tool(via_subprocess=True).returncode, 0)
                 self.assertIn('fleet merges: 1\n', self.cards()[0])
                 self.assertIn('fleet merges: 1\n', self.cards()[1])
                 self.assertEqual(sorted(p.name for p in folder.iterdir()), ['card.txt', 'notes.txt', 'redacted.txt'])
@@ -618,7 +651,7 @@ class Proof(unittest.TestCase):
                     self.assertIn('kept', err.getvalue())
                     self.assertEqual(self.cards(), before)
                     self.assertEqual(out.getvalue(), '')
-                self.assertEqual(self.run_tool().returncode, 0)
+                self.assertEqual(self.run_tool(via_subprocess=True).returncode, 0)
                 self.assertIn('fleet merges: 1\n', self.cards()[0])
 
     def test_symlinked_proof_folder_is_refused(self):
@@ -638,13 +671,12 @@ class Proof(unittest.TestCase):
                 base = {'--repo': REPO, '--state-dir': str(self.state)}
                 base.update(dict(zip(args[::2], args[1::2])))
                 command = [sys.executable, '-I', '-B', str(TOOL), *sum(map(list, base.items()), [])]
-                run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+                run = self.dispatch(command, env)
                 self.assertEqual(run.returncode, 2, run.stderr)
         env = dict(os.environ, PATH=f'{self.fake}:/usr/bin:/bin', FAKE_GH_DIR=str(self.fake))
         env.pop('OPENWIZ_STATE_DIR', None)
         for state in ([], ['--state-dir', 'relative/state']):
-            run = subprocess.run([sys.executable, '-I', '-B', str(TOOL), '--repo', REPO, *state], env=env,
-                                 capture_output=True, text=True, timeout=60)
+            run = self.dispatch([sys.executable, '-I', '-B', str(TOOL), '--repo', REPO, *state], env)
             self.assertEqual(run.returncode, 2)
         self.assertEqual(self.calls(), [])
 
@@ -669,14 +701,14 @@ class Proof(unittest.TestCase):
         self.pages(page([fleet_pr(101, 3)], more=True, cursor='c1'), page([fleet_pr(102, 5)]))
         (self.fake / 'page-c1.sleep').touch()
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(proof, 'CALL_SECONDS', 1), \
+        with mock.patch.object(proof, 'CALL_SECONDS', 0.2), \
                 mock.patch.dict(os.environ, {'PATH': f'{self.fake}:/usr/bin:/bin', 'FAKE_GH_DIR': str(self.fake)}), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = proof.main(['--repo', REPO, '--state-dir', str(self.state)])
         self.assertEqual(code, 0)
         self.assertIn('fleet merges: at least 1 (a later page could not be read)', out.getvalue())
         (self.fake / 'page-first.sleep').touch()
-        with mock.patch.object(proof, 'CALL_SECONDS', 1), \
+        with mock.patch.object(proof, 'CALL_SECONDS', 0.2), \
                 mock.patch.dict(os.environ, {'PATH': f'{self.fake}:/usr/bin:/bin', 'FAKE_GH_DIR': str(self.fake)}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(proof.main(['--repo', REPO, '--state-dir', str(self.state)]), 1)
