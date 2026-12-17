@@ -1233,7 +1233,7 @@ class Backfill(base.ReleaseCheck):
             c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
             c.setUp()
             try:
-                fn(c)
+                return fn(c)
             finally:
                 c.doCleanups()
 
@@ -1259,9 +1259,18 @@ class Backfill(base.ReleaseCheck):
             ("public-same-stat", "publish_history", lambda c: (
                 lambda p, st: (p.write_text("# Public Xase\n"), os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns)))
             )(c.public / "README.md", (c.public / "README.md").stat())),
+            ("source-git-config", "product_source", lambda c: c.git(c.repo, "config", "user.name", "Edited")),
+            ("in-memory-plan", "product_source", lambda c: c.data.update(version="9.9.9")),
         ):
             with self.subTest(replaced=label):
                 run_fresh(lambda c, k=kind, m=mutate: (m(c), self.assertIsNone(c._restore_pristine(k))))
+        with self.subTest(replaced="public-origin-config"):
+            def check_origin(c, raw):
+                if raw: c._stamp = None
+                c.git(c.public, "config", "remote.origin.url", "synthetic-local"); c.publish_history(); r = c.historical()
+                return c.git(c.public, "config", "remote.origin.url").stdout.strip(), r.returncode, "origin must name one GitHub repository" in r.stderr
+            cached, uncached = (run_fresh(lambda c, u=u: check_origin(c, u)) for u in (False, True))
+            self.assertEqual((cached, uncached), (("synthetic-local", 1, True), ("synthetic-local", 1, True)))
 
 
 class FutureRelease(test_entry.EntryCheck):
