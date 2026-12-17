@@ -226,7 +226,7 @@ def launch(req, run, woken):
     cmd = command(req, woken)
     forked = False
     try:
-        if subprocess.Popen is _REAL_POPEN and hasattr(os, 'fork'):
+        if LINUX and subprocess.Popen is _REAL_POPEN and hasattr(os, 'fork'):
             r_fd, w_fd = os.pipe()
             sys.stdout.flush()
             sys.stderr.flush()
