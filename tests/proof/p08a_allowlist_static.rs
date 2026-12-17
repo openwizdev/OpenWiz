@@ -2991,6 +2991,18 @@ fn market_search_exception_rejects_planted_widening() {
 fn install_source_problems(text: &str) -> Vec<String> {
     let code = l3_compact(text);
     let mut problems = Vec::new();
+    let driver_plan = l3_compact(
+        "Pinned::Driver { name, package } => {
+            build.driver_matches(package, &item.publisher).map_err(|e| e.to_string())?;
+            Package::Driver { name, package }
+        }",
+    );
+    if !code
+        .split_once("fetch_driver(yes,")
+        .is_some_and(|(before, _)| before.contains(&driver_plan))
+    {
+        problems.push("driver plan must check the installed driver before fetch".into());
+    }
     l3_counts(
         &mut problems,
         &code,
