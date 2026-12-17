@@ -719,7 +719,7 @@ fn market_install_selected_build() {
         }
         std::os::unix::fs::symlink(&build, root.join("current")).unwrap();
         let exe = build.join("openwiz");
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        place::place(&std::env::current_exe().unwrap(), &exe);
         let output = Command::new(exe)
             .env_clear()
             .env("SYN_MARKET_ROOT", &root)

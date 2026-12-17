@@ -128,11 +128,14 @@ fn ui_json_is_a_usage_error_document_and_the_catalogue_has_no_ui() {
 
 #[test]
 fn executables_these_tests_run_are_placed_by_a_child_cp_not_in_process() {
-    let in_process = [
+    let modes = [
         "from_mode(0o7",
         "from_mode(0o75",
         "set_mode(0o7",
         "set_mode(0o75",
+    ];
+    let copies = [
+        "fs::copy(std::env::current_exe()",
         "fs::copy(fixture_cli()",
         "fs::copy(super::fixture_cli()",
         "fs::copy(&gh_src",
@@ -151,13 +154,28 @@ fn executables_these_tests_run_are_placed_by_a_child_cp_not_in_process() {
         ),
     ];
     let mut found = Vec::new();
-    for (name, text) in files {
+    let mut scan = |name: &str, text: &str, check_modes: bool| {
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with('"') {
                 continue;
             }
-            if in_process.iter().any(|p| line.contains(p)) {
+            if copies.iter().any(|p| line.contains(p))
+                || (check_modes && modes.iter().any(|p| line.contains(p)))
+            {
                 found.push(format!("{name}:{}: {}", n + 1, line.trim()));
+            }
+        }
+    };
+    for (name, text) in files {
+        scan(name, text, true);
+    }
+    let root = Path::new(super::ROOT);
+    for entry in std::fs::read_dir(root.join("tests/cli-agent")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if !files.iter().any(|(known, _)| *known == name) {
+                scan(name, &std::fs::read_to_string(&path).unwrap(), false);
             }
         }
     }
