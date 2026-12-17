@@ -39,7 +39,7 @@ class Comparison(unittest.TestCase):
         self.assertIn("error:", result.stderr)
 
     def test_receipt(self):
-        """catches: swapping arms, counting failures or averaging totals across runs."""
+        # comment-ok: catches: swapping arms, counting failures or averaging totals across runs.
         report = self.report()
         self.assertEqual(report["results_commit"], "b" * 40)
         self.assertEqual(report["link"], LINK)
@@ -52,7 +52,7 @@ class Comparison(unittest.TestCase):
         })
 
     def test_coverage(self):
-        """catches: a dropped row becoming a zero or two incomplete runs looking complete."""
+        # comment-ok: catches: a dropped row becoming a zero or two incomplete runs looking complete.
         self.arm["tasks"].pop()
         for path in self.files[::-1]:
             path.write_text(json.dumps(self.arm))
@@ -60,7 +60,7 @@ class Comparison(unittest.TestCase):
                 self.assertIn("unknown: missing task", value)
 
     def test_figures(self):
-        """catches: losing other metrics when one measure is absent or invalid."""
+        # comment-ok: catches: losing other metrics when one measure is absent or invalid.
         row = self.arm["tasks"][0]
         for field in ("tokens", "wall_minutes"):
             old = row.pop(field)
@@ -72,7 +72,7 @@ class Comparison(unittest.TestCase):
             row[field] = old
 
     def test_pairing(self):
-        """catches: positional joins, zero attempts included, wrong even median."""
+        # comment-ok: catches: positional joins, zero attempts included, wrong even median.
         self.arm["tasks"][-1]["attempts"] = 0
         metrics = self.report()["metrics"]
         self.assertEqual(metrics["passes"], "single: 0 · fleet: 1")
@@ -81,7 +81,7 @@ class Comparison(unittest.TestCase):
         self.assertIn("unknown:", self.report()["metrics"]["attempts"])
 
     def test_refusals(self):
-        """catches: duplicate IDs or changed caps accepted and absent provenance."""
+        # comment-ok: catches: duplicate IDs or changed caps accepted and absent provenance.
         self.refused(*self.files, *FLAGS[:2])
         self.refused(*self.files, *FLAGS[2:])
         self.refused(*self.files, *FLAGS[:-1], "a" * 39)
@@ -96,7 +96,7 @@ class Comparison(unittest.TestCase):
             self.refused(*self.files, *FLAGS)
 
     def test_retry(self):
-        """catches: emitting partial output or changing files after failed reads."""
+        # comment-ok: catches: emitting partial output or changing files after failed reads.
         first, second = self.files
         original = first.read_bytes()
         other = first.parent / "other"
@@ -110,7 +110,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"keep")
 
     def test_local(self):
-        """catches: a network dependency even on an unexercised path."""
+        # comment-ok: catches: a network dependency even on an unexercised path.
         self.assertTrue(TOOL.is_file())
         tree = ast.parse(TOOL.read_text())
         modules = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
