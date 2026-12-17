@@ -1,0 +1,14 @@
+{
+  "schema":"wrong","schema": "openwiz.doctor.v1",
+  "checks": [
+    {"id":"path","state":"ok","detail":"Check passed","fix":null},
+    {"id":"state-dir","state":"warn","detail":"Permissions too broad","fix":{"kind":"auto","command":"openwiz doctor --fix"}},
+    {"id":"state-files","state":"fail","detail":"Permissions too broad","fix":{"kind":"auto","command":"openwiz doctor --fix"}},
+    {"id":"git","state":"ok","detail":"Check passed","fix":null},
+    {"id":"gh","state":"ok","detail":"Check passed","fix":null},
+    {"id":"gh-login","state":"fail","detail":"Signed out","fix":{"kind":"command","command":"gh auth login"}},
+    {"id":"agents","state":"warn","detail":"Missing","fix":{"kind":"manual","command":"Install an agent"}},
+    {"id":"settings","state":"ok","detail":"Check passed","fix":null},
+    {"id":"skills","state":"unknown","detail":"Could not verify","fix":null}
+  ]
+}
