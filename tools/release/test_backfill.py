@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -7,6 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -100,13 +104,93 @@ serde_json.workspace = true
 """
 
 
-class Backfill(base.ReleaseCheck):
-    def setUp(self):
-        super().setUp()
-        self.git(self.public,"remote","add","origin",test_publish.PUBLIC)
-        self.real_git = shutil.which("git", path=os.defpath+":/usr/bin:/usr/local/bin")
+_BACKFILL_LOCK, _BACKFILL_TEMPLATES = threading.Lock(), {}
+_REAL_GIT = shutil.which("git", path=os.defpath + ":/usr/bin:/usr/local/bin")
 
-    def product_source(self, link_target=TARGET, alias=ALIAS):
+
+def _entry_sig(p):
+    st = p.lstat()
+    return (st.st_mode, os.readlink(p) if p.is_symlink() else (digest(p.read_bytes()) if p.is_file() else None))
+
+
+def _state_stamp(root):
+    repo_stamp = lambda repo: ({p.relative_to(repo).as_posix(): _entry_sig(p) for p in repo.rglob("*")}
+                               if repo.is_dir() and not repo.is_symlink() else None)
+    return (repo_stamp(root / "public"), repo_stamp(root / "source"),
+            tuple(_entry_sig(root / rel) if (root / rel).exists() or (root / rel).is_symlink() else None
+                  for rel in ("plan.json", "fixture-tools/privacy-check/check.py")))
+
+
+def _backfill_template(kind):
+    if kind in _BACKFILL_TEMPLATES:
+        return _BACKFILL_TEMPLATES[kind]
+    with _BACKFILL_LOCK:
+        if kind in _BACKFILL_TEMPLATES:
+            return _BACKFILL_TEMPLATES[kind]
+        case = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+        try:
+            case._seed_base()
+            if kind == "publish_history": case._build_publish_history(CHANGELOG, None)
+            elif kind == "product_source": case._build_product_source(TARGET, ALIAS)
+            elif kind == "regression_successors": case._build_regression_successors()
+            for repo in (case.public, case.repo): case.git(repo, "gc", "--quiet")
+            tpl = {"tmp": case.tmp, "root": case.root, "base": case.base, "plan_json": json.dumps(case.data),
+                   "head": getattr(case, "head", None), "later": getattr(case, "later", None),
+                   "root_manifest": getattr(case, "root_manifest", None)}
+        except BaseException:
+            case.doCleanups(); raise
+        atexit.register(tpl["tmp"].cleanup)
+        _BACKFILL_TEMPLATES[kind] = tpl
+        return tpl
+
+
+class Backfill(base.ReleaseCheck):
+    def _seed_base(self):
+        super().setUp()
+        self.git(self.public, "remote", "add", "origin", test_publish.PUBLIC)
+        self.real_git = _REAL_GIT
+
+    def setUp(self):
+        if base._active_cli() != base._DEFAULT_CLI:
+            self._seed_base(); self._stamp = None; return
+        tpl = _backfill_template("base")
+        self.tmp = tempfile.TemporaryDirectory(prefix="release-backfill-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copytree(tpl["root"], self.root, symlinks=True, dirs_exist_ok=True)
+        (self.repo, self.public, self.stage, self.evidence, self.bin, self.literals, self.plan,
+         self.cli) = [self.root / p for p in ("source", "public", "staging", "evidence", "bin",
+                      "named-terms.txt", "plan.json", "fixture-tools/release/release")]
+        self.base, self.data, self.real_git = tpl["base"], json.loads(tpl["plan_json"]), _REAL_GIT
+        self.env = dict(os.environ, **test_entry._GIT_ENV, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                        RELEASE_CALLS=str(self.root / "calls.jsonl"))
+        self._stamp = (_state_stamp(self.root), tpl["plan_json"])
+
+    def _restore_pristine(self, kind):
+        if base._active_cli() != base._DEFAULT_CLI or self._stamp is None or (_state_stamp(self.root), json.dumps(self.data)) != self._stamp:
+            return None
+        tpl = _backfill_template(kind)
+        shutil.rmtree(self.repo); shutil.rmtree(self.public)
+        shutil.copytree(tpl["root"] / "source", self.repo, symlinks=True)
+        shutil.copytree(tpl["root"] / "public", self.public, symlinks=True)
+        self.plan.write_text(tpl["plan_json"])
+        shutil.copy2(tpl["root"] / "fixture-tools/privacy-check/check.py",
+                     self.cli.parent.parent / "privacy-check/check.py")
+        self.data = json.loads(tpl["plan_json"])
+        self._stamp = None
+        return tpl
+
+    def _amend_plan(self, *paths):
+        self.git(self.repo, "add", "-A"); self.git(self.repo, "commit", "--amend", "-qm", "Synthetic fixture")
+        by_path = {f["path"]: f for f in self.data["files"]}
+        for rel in paths:
+            p = self.repo / rel
+            if p.is_file(): by_path[rel] = {"path": rel, "source": rel, "sha256": digest(p.read_bytes())}
+            else: by_path.pop(rel, None)
+        self.data["files"] = [by_path[k] for k in sorted(by_path)]
+        self.save_plan()
+
+    def _build_product_source(self, link_target, alias):
         for path, text in PRODUCT.items():
             p = self.repo/path
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +211,11 @@ class Backfill(base.ReleaseCheck):
         self.data["claim_reviews"] = [r for r in self.data["claim_reviews"] if r["path"] not in PRODUCT]
         self.data["claim_reviews"] += reviews({p: t for p, t in PRODUCT.items()})
         self.save_plan()
+
+    def product_source(self, link_target=TARGET, alias=ALIAS):
+        if link_target == TARGET and alias == ALIAS and self._restore_pristine("product_source") is not None:
+            return
+        self._build_product_source(link_target, alias)
 
     def test_r1_product_paths_and_alias_stage_from_tracked_sources(self):
         self.product_source()
@@ -334,7 +423,7 @@ class Backfill(base.ReleaseCheck):
                 self.allow_url("src/hosts.rs", other)
                 self.refused(reason)
 
-    def regression_successors(self):
+    def _build_regression_successors(self):
         self.regression_fixture()
         (self.repo/"tests/messaging/environment.rs").unlink()
         (self.repo/"tests/new-thread").mkdir(parents=True)
@@ -349,6 +438,13 @@ class Backfill(base.ReleaseCheck):
         (self.repo/"tests/Cargo.toml").write_text(TESTS_MANIFEST)
         self.commit(self.repo)
         self.replan()
+
+    def regression_successors(self):
+        tpl = self._restore_pristine("regression_successors")
+        if tpl is not None:
+            self.root_manifest = tpl["root_manifest"]
+            return
+        self._build_regression_successors()
 
     def test_r10_approved_regression_successors_run_and_nothing_is_dropped(self):
         self.regression_successors()
@@ -398,6 +494,10 @@ class Backfill(base.ReleaseCheck):
         self.save_plan()
         (self.repo/"tests/new-thread/actual.rs").write_text(
             "#[test]\nfn every_call_runs_without_the_thread_context() {}\n")
+        self.commit(self.repo)
+        self.replan()
+        self.data["regressions"] = [successor]
+        self.save_plan()
         mains = {
             "path override": '#[path = "actual.rs"]\nmod n02_no_rewrite;\n',
             "cfg_attr path override": '#[cfg_attr(all(), path = "actual.rs")]\npub mod n02_no_rewrite;\n',
@@ -423,10 +523,7 @@ class Backfill(base.ReleaseCheck):
             with self.subTest(case=case):
                 self.outputs_clear()
                 (self.repo/"tests/new-thread/main.rs").write_text(main)
-                self.commit(self.repo)
-                self.replan()
-                self.data["regressions"] = [successor]
-                self.save_plan()
+                self._amend_plan("tests/new-thread/main.rs")
                 self.refused("0.0.3-R3")
                 r = json.loads((self.evidence/"report.json").read_text())
                 self.assertEqual(r["checks"][-1], {"id": "regression-proofs", "status": "fail",
@@ -435,18 +532,12 @@ class Backfill(base.ReleaseCheck):
         (self.repo/"tests/new-thread/main.rs").write_text("pub mod n02_no_rewrite;\n")
         (self.repo/"tests/new-thread/n02_no_rewrite.rs").write_text(
             "/*\n#[test]\nfn every_call_runs_without_the_thread_context() {}\n*/\n")
-        self.commit(self.repo)
-        self.replan()
-        self.data["regressions"] = [successor]
-        self.save_plan()
+        self._amend_plan("tests/new-thread/main.rs", "tests/new-thread/n02_no_rewrite.rs")
         self.refused("missing named regression")
         self.outputs_clear()
         (self.repo/"tests/new-thread/n02_no_rewrite.rs").write_text(
             "/* A synthetic proof. */\n#[test]\nfn every_call_runs_without_the_thread_context() {}\n")
-        self.commit(self.repo)
-        self.replan()
-        self.data["regressions"] = [successor]
-        self.save_plan()
+        self._amend_plan("tests/new-thread/n02_no_rewrite.rs")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
 
@@ -511,6 +602,10 @@ class Backfill(base.ReleaseCheck):
             '#[test]\nfn every_call_runs_without_the_thread_context() { panic!("proof"); }\n')
         (public/"tests/new-thread/actual.rs").write_text(
             "mod n02_no_rewrite {\n    #[test]\n    fn every_call_runs_without_the_thread_context() {}\n}\n")
+        self.commit(self.repo)
+        self.replan()
+        self.data["regressions"] = [successor]
+        self.save_plan()
         target = 'name = "new-thread"\npath = "new-thread/main.rs"\n'
         decoy = ('[package]\nname = "openwiz-tests"\nversion = "0.0.1"\nautotests = false\n\n'
                  '[[test]]\nname = "new-thread"\npath = "../../tests/new-thread/actual.rs"\n')
@@ -538,10 +633,7 @@ class Backfill(base.ReleaseCheck):
                 for path, text in files.items():
                     (public/path).parent.mkdir(parents=True, exist_ok=True)
                     (public/path).write_text(text)
-                self.commit(self.repo)
-                self.replan()
-                self.data["regressions"] = [successor]
-                self.save_plan()
+                self._amend_plan("Cargo.toml", "tests/Cargo.toml", "crates/decoy/Cargo.toml")
                 self.refused("0.0.3-R3")
                 r = json.loads((self.evidence/"report.json").read_text())
                 self.assertEqual(r["checks"][-1]["id"], "regression-proofs")
@@ -551,10 +643,8 @@ class Backfill(base.ReleaseCheck):
         shutil.rmtree(public/"crates/decoy", ignore_errors=True)
         (public/"tests/new-thread/n02_no_rewrite.rs").write_text(
             "#[test]\nfn every_call_runs_without_the_thread_context() {}\n")
-        self.commit(self.repo)
-        self.replan()
-        self.data["regressions"] = [successor]
-        self.save_plan()
+        self._amend_plan("Cargo.toml", "tests/Cargo.toml", "crates/decoy/Cargo.toml",
+                         "tests/new-thread/n02_no_rewrite.rs")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
 
@@ -682,7 +772,7 @@ class Backfill(base.ReleaseCheck):
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
 
-    def publish_history(self, changelog=CHANGELOG, extra=None):
+    def _build_publish_history(self, changelog, extra):
         for name, content in base.fixture_files().items():
             p = self.public/name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -708,18 +798,27 @@ class Backfill(base.ReleaseCheck):
         self.later = self.git(self.public, "rev-parse", "HEAD").stdout.strip()
         self.historical_plan()
 
+    def publish_history(self, changelog=CHANGELOG, extra=None):
+        if changelog == CHANGELOG and extra is None:
+            tpl = self._restore_pristine("publish_history")
+            if tpl is not None:
+                self.head, self.later = tpl["head"], tpl["later"]
+                return
+        self._build_publish_history(changelog, extra)
+
     def published(self, ref=None):
-        ref = ref or self.head
-        rows = {}
-        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", ref],
+        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", ref or self.head],
                              capture_output=True, check=True).stdout
-        for row in out.split(b"\0"):
-            if row:
-                meta, path = row.split(b"\t", 1)
-                mode, _, oid = meta.split()
-                data = subprocess.run([self.real_git, "-C", self.public, "cat-file", "blob", oid],
-                                      capture_output=True, check=True).stdout
-                rows[path.decode()] = (mode.decode(), data)
+        entries = [(path.decode(), mode.decode(), oid) for row in out.split(b"\0") if row
+                   for meta, path in (row.split(b"\t", 1),) for mode, _, oid in (meta.split(),)]
+        if not entries: return {}
+        batch = subprocess.run([self.real_git, "-C", self.public, "cat-file", "--batch"],
+                               input=b"".join(oid + b"\n" for _, _, oid in entries),
+                               capture_output=True, check=True).stdout
+        rows, pos = {}, 0
+        for path, mode, _ in entries:
+            nl = batch.index(b"\n", pos); size = int(batch[pos:nl].split()[2])
+            rows[path] = (mode, batch[nl + 1:nl + 1 + size]); pos = nl + 2 + size
         return rows
 
     def historical_plan(self):
@@ -1015,9 +1114,13 @@ class Backfill(base.ReleaseCheck):
         return dict(self.env, CALLS=str(self.calls_path), PUBLIC_FAKE=str(remote), **env), remote
 
     def publish(self, env, backfill=True, approval="publish "+VERSION, report=None):
-        args = [sys.executable, self.cli, "publish", VERSION, "--repo", self.stage/"export",
-                "--report", report or self.evidence/"report.json", "--approval", approval]
-        return base.run(args+(["--backfill"] if backfill else []), env=env)
+        args = [sys.executable, str(self.cli), "publish", VERSION, "--repo", str(self.stage/"export"),
+                "--report", str(report or self.evidence/"report.json"), "--approval", approval]
+        if backfill:
+            args.append("--backfill")
+        if sys.platform.startswith("linux") and base._active_cli() == base._DEFAULT_CLI:
+            return test_publish._worker_publish(args, env)
+        return base.run(args, env=env)
 
     def publish_calls(self):
         p = self.calls_path
@@ -1095,6 +1198,79 @@ class Backfill(base.ReleaseCheck):
                 self.assertEqual(actions, writes)
                 self.assertLessEqual(actions.count("release"), 1)
 
+    def test_backfill_templates_isolate_mutations_and_batch_published(self):
+        self.assertIsNotNone(globals().get("_BACKFILL_TEMPLATES"), "_BACKFILL_TEMPLATES missing")
+        self.publish_history()
+        batched = self.published()
+        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", self.head],
+                             capture_output=True, check=True).stdout
+        direct = {path.decode(): (mode.decode(), subprocess.run(
+            [self.real_git, "-C", self.public, "cat-file", "blob", oid], capture_output=True, check=True).stdout)
+            for row in out.split(b"\0") if row for meta, path in (row.split(b"\t", 1),)
+            for mode, _, oid in (meta.split(),)}
+        self.assertEqual((batched, batched[ALIAS][0], batched["skills/alpha/scripts/run.sh"][0]),
+                         (direct, "120000", "100755"))
+
+        def run_isolated(mutate):
+            case = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+            case.setUp()
+            try:
+                if mutate:
+                    marker = case.root / "extra-marker.txt"; marker.write_text("keep\n")
+                    case.regression_successors(); self.assertTrue(marker.is_file())
+                    (case.repo / "README.md").write_text("mutated\n"); return 0
+                case.product_source(); return case.check().returncode
+            finally:
+                case.doCleanups()
+
+        with ThreadPoolExecutor(2) as pool:
+            f1, f2 = pool.submit(run_isolated, True), pool.submit(run_isolated, False)
+            self.assertEqual((f1.result(), f2.result()), (0, 0))
+
+    def test_backfill_restore_preserves_unrelated_inputs_and_falls_back_on_replaced_edits(self):
+        def run_fresh(fn):
+            c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+            c.setUp()
+            try:
+                return fn(c)
+            finally:
+                c.doCleanups()
+
+        for method in ("product_source", "publish_history", "regression_successors"):
+            with self.subTest(unrelated="literals", method=method):
+                def check_literals(c, m=method):
+                    c.literals.write_bytes(b""); getattr(c, m)()
+                    self.assertEqual(c.literals.stat().st_size, 0)
+                    r = c.historical() if m == "publish_history" else c.check()
+                    self.assertEqual((r.returncode, c.stage.exists(), c.evidence.exists()), (1, False, False))
+                    self.assertIn("named-terms input", r.stderr)
+                run_fresh(check_literals)
+        with self.subTest(unrelated="bin/git"):
+            def check_bin(c):
+                custom = b"#!/bin/sh\nexit 42\n"
+                (c.bin / "git").write_bytes(custom); c.product_source()
+                self.assertEqual((c.bin / "git").read_bytes(), custom)
+            run_fresh(check_bin)
+        for label, kind, mutate in (
+            ("plan.json", "product_source", lambda c: c.plan.write_text("{}")),
+            ("privacy-check", "product_source",
+             lambda c: (c.cli.parent.parent / "privacy-check/check.py").write_text("# edited\n")),
+            ("public-same-stat", "publish_history", lambda c: (
+                lambda p, st: (p.write_text("# Public Xase\n"), os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns)))
+            )(c.public / "README.md", (c.public / "README.md").stat())),
+            ("source-git-config", "product_source", lambda c: c.git(c.repo, "config", "user.name", "Edited")),
+            ("in-memory-plan", "product_source", lambda c: c.data.update(version="9.9.9")),
+        ):
+            with self.subTest(replaced=label):
+                run_fresh(lambda c, k=kind, m=mutate: (m(c), self.assertIsNone(c._restore_pristine(k))))
+        with self.subTest(replaced="public-origin-config"):
+            def check_origin(c, raw):
+                if raw: c._stamp = None
+                c.git(c.public, "config", "remote.origin.url", "synthetic-local"); c.publish_history(); r = c.historical()
+                return c.git(c.public, "config", "remote.origin.url").stdout.strip(), r.returncode, "origin must name one GitHub repository" in r.stderr
+            cached, uncached = (run_fresh(lambda c, u=u: check_origin(c, u)) for u in (False, True))
+            self.assertEqual((cached, uncached), (("synthetic-local", 1, True), ("synthetic-local", 1, True)))
+
 
 class FutureRelease(test_entry.EntryCheck):
     def test_r7_new_release_stages_from_tracked_inputs_and_publishes_unedited(self):
@@ -1127,8 +1303,12 @@ class FutureRelease(test_entry.EntryCheck):
             (self.bin/name).write_text(test_publish.RECORDER)
         calls = self.root/"publish-calls.jsonl"
         env = dict(self.env, CALLS=str(calls), PUBLIC_FAKE=str(remote))
-        r = base.run([sys.executable, self.cli, "publish", VERSION, "--repo", export, "--report", report,
-                      "--approval", "publish "+VERSION], env=env)
+        pub_args = [sys.executable, str(self.cli), "publish", VERSION, "--repo", str(export),
+                    "--report", str(report), "--approval", "publish "+VERSION]
+        if sys.platform.startswith("linux") and base._active_cli() == base._DEFAULT_CLI:
+            r = test_publish._worker_publish(pub_args, env)
+        else:
+            r = base.run(pub_args, env=env)
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
         rows = [json.loads(s) for s in calls.read_text().splitlines()]
         self.assertEqual([c["action"] for c in rows if c["action"] not in ("read", "gh-read")],

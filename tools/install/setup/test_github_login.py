@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+from contextlib import redirect_stderr, redirect_stdout
 import fcntl
+import io
 import signal
+import shutil
 import time
 import json
 import os
@@ -14,9 +17,19 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
+import github_login
 import store
 
 TOOL = HERE / 'github_login.py'
+_AUDIT_POPENS = None
+
+
+def _audit_hook(event, _args):
+    if event == 'subprocess.Popen' and _AUDIT_POPENS is not None:
+        _AUDIT_POPENS.append(event)
+
+
+sys.addaudithook(_audit_hook)
 REPOSITORY = 'synthetic-owner/synthetic-consumer'
 PROJECT = {'repository': REPOSITORY, 'project': 'prj_synthetic', 'operator': 'synthetic-owner',
            'service_issue': 7, 'answer_thread': 'thr_synthetic_answer', 'harness': 'claude-code',
@@ -85,13 +98,86 @@ sys.exit(2)
 '''
 
 
+def _run_fake_gh(args, env):
+    here = Path(env['SYNTHETIC_GH_DIR'])
+    scenario = json.loads((here / 'scenario.json').read_text())
+    with open(here / 'calls.log', 'a') as log:
+        log.write(' '.join(args) + '\n')
+    if args[:2] == ['auth', 'status']:
+        status_out = scenario.get('auth_status_out')
+        if status_out is not None:
+            return 1, '', status_out + '\n'
+        if scenario.get('account') is None and scenario.get('failure') is None:
+            return 1, '', 'You are not logged into any GitHub hosts. To log in, run: gh auth login\n'
+        return 0, '', 'github.com\n  Logged in\n'
+    if args[:2] == ['auth', 'login']:
+        mode = scenario['login']
+        if mode in ('approve', 'approve_then_interrupt'):
+            scenario['account'] = scenario['approve_as']
+            (here / 'scenario.json').write_text(json.dumps(scenario))
+        return {'approve': 0, 'callback_only': 0, 'approve_then_interrupt': 130}.get(mode, 1), '', ''
+    enterprise = scenario.get('enterprise_account')
+    host = env.get('GH_HOST') or ('github.com' if scenario['account'] is not None or enterprise is None
+                                  else 'enterprise.example')
+    account = scenario['account'] if host == 'github.com' else enterprise
+    failure = scenario.get('failure')
+    if failure is not None:
+        return 1, '', failure + '\n'
+    if account is None and enterprise is not None:
+        return (1, '{"message":"Requires authentication","status":"401"}\n',
+                'gh: Requires authentication (HTTP 401)\n')
+    if account is None:
+        return 4, '', 'To get started with GitHub CLI, please run:  gh auth login\n'
+    if args == ['api', 'user']:
+        return 0, json.dumps({'login': account, 'type': scenario.get('type', 'User')}) + '\n', ''
+    if len(args) == 2 and args[0] == 'api' and args[1].startswith('repos/'):
+        push = scenario['push'].get(account, {}).get(args[1][len('repos/'):])
+        if push is None:
+            return 1, '{"message":"Not Found"}\n', ''
+        return 0, json.dumps({'full_name': args[1][len('repos/'):], 'permissions': {'push': push}}) + '\n', ''
+    return 2, '', ''
+
+
+class _FakeGhPopen:
+    def __init__(self, args, env):
+        self._args = args
+        self._env = env
+        self.pid = os.getpid()
+        self.returncode = None
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode, _, _ = _run_fake_gh(self._args, self._env)
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        if self.returncode is None:
+            self.returncode = -signal.SIGKILL
+
+
 def stop_pending(gh_dir):
     marker = gh_dir / 'auth.pid'
     if marker.exists():
+        pid = int(marker.read_text())
         try:
-            os.kill(int(marker.read_text()), signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        else:
+            def gone():
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+            wait_for(gone, f'pending gh process {pid} to exit')
         marker.unlink()
 
 
@@ -119,7 +205,7 @@ class Recording(unittest.TestCase):
 
     def tearDown(self):
         stop_pending(self.gh_dir)
-        subprocess.run(['rm', '-rf', str(self.base)], check=True)
+        shutil.rmtree(self.base, ignore_errors=True)
 
     def scenario(self, **values):
         (self.gh_dir / 'scenario.json').write_text(json.dumps(values))
@@ -137,10 +223,69 @@ class Recording(unittest.TestCase):
         return [c for c in self.calls() if c.startswith('auth login')]
 
     def tool(self, *args, ok=True, env=None):
-        result = subprocess.run([sys.executable, '-I', '-B', str(TOOL), *args], capture_output=True, text=True,
-                                env={**self.env, **(env or {})}, stdin=subprocess.DEVNULL, timeout=60)
-        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
-        return json.loads(result.stdout) if ok else result.stderr
+        run_env = {**self.env, **(env or {})}
+        scenario_path = self.gh_dir / 'scenario.json'
+        pending_sign_in = (
+            'sign-in' in args
+            and '--yes' in args
+            and scenario_path.exists()
+            and json.loads(scenario_path.read_text()).get('login') == 'pending'
+        )
+        if pending_sign_in:
+            result = subprocess.run([sys.executable, '-I', '-B', str(TOOL), *args], capture_output=True, text=True,
+                                    env=run_env, stdin=subprocess.DEVNULL, timeout=60)
+            self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+            return json.loads(result.stdout) if ok else result.stderr
+        fake_gh_bin = os.path.abspath(str(self.gh_dir / 'gh'))
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+
+        def fake_run(argv, *pos, **kw):
+            if argv and os.path.abspath(str(argv[0])) == fake_gh_bin:
+                call_env = kw.get('env') if kw.get('env') is not None else os.environ
+                rc, out, err = _run_fake_gh(list(argv[1:]), call_env)
+                as_text = bool(kw.get('text') or kw.get('universal_newlines') or kw.get('encoding'))
+                return subprocess.CompletedProcess(
+                    argv,
+                    rc,
+                    out if as_text else out.encode('utf-8'),
+                    err if as_text else err.encode('utf-8'),
+                )
+            return real_run(argv, *pos, **kw)
+
+        def fake_popen(argv, *pos, **kw):
+            if argv and os.path.abspath(str(argv[0])) == fake_gh_bin:
+                call_env = kw.get('env') if kw.get('env') is not None else os.environ
+                return _FakeGhPopen(list(argv[1:]), call_env)
+            return real_popen(argv, *pos, **kw)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        code = 0
+        with (mock.patch.dict(os.environ, run_env, clear=True),
+              mock.patch.object(sys, 'argv', [str(TOOL), *args]),
+              mock.patch.object(subprocess, 'run', fake_run),
+              mock.patch.object(subprocess, 'Popen', fake_popen),
+              redirect_stdout(stdout_buf),
+              redirect_stderr(stderr_buf)):
+            try:
+                github_login.main()
+            except SystemExit as exit_exc:
+                if isinstance(exit_exc.code, int):
+                    code = exit_exc.code
+                else:
+                    code = 1 if exit_exc.code else 0
+            except store.Refused as refusal:
+                print(f'openwiz-github-login: refused: {refusal}', file=sys.stderr)
+                code = 5
+            except (OSError, ValueError):
+                print('openwiz-github-login: refused: setup state or the GitHub read could not be completed safely',
+                      file=sys.stderr)
+                code = 5
+        stdout = stdout_buf.getvalue()
+        stderr = stderr_buf.getvalue()
+        self.assertEqual(code == 0, ok, stdout + stderr)
+        return json.loads(stdout) if ok else stderr
 
     def prepare(self):
         setup = store.Store(str(self.state))
@@ -198,9 +343,16 @@ class SignIn(Recording):
 
     def test_an_existing_login_is_reused_without_a_browser(self):
         self.update_scenario(account='synthetic-owner')
-        for args in (('sign-in',), ('sign-in', '--yes')):
-            result = self.tool(*args)
-            self.assertEqual((result['code'], result['login']), ('login_reused', 'synthetic-owner'))
+        popens = []
+        global _AUDIT_POPENS
+        _AUDIT_POPENS = popens
+        try:
+            for args in (('sign-in',), ('sign-in', '--yes')):
+                result = self.tool(*args)
+                self.assertEqual((result['code'], result['login']), ('login_reused', 'synthetic-owner'))
+        finally:
+            _AUDIT_POPENS = None
+        self.assertEqual(popens, [], 'non-pending Recording.tool calls must run in-process')
         self.assertEqual(self.sign_ins(), [])
 
     def test_cancellation_and_a_callback_alone_are_never_a_login(self):
