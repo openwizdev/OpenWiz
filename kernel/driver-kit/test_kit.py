@@ -2132,7 +2132,7 @@ class Kit(unittest.TestCase):
     def test_the_parallel_run_fails_when_a_worker_fails_hangs_or_leaves_without_finishing_its_test(self):
         for broken, why in (('fail', 'Planted.test_breaks ... FAIL'),
                             ('exit', 'Planted.test_breaks ... FAIL: the worker left without finishing its one test'),
-                            ('hang', 'Planted.test_breaks ... FAIL: the worker ran over 8 seconds and was stopped')):
+                            ('hang', 'Planted.test_breaks ... FAIL: the worker ran over 2 seconds and was stopped')):
             with self.subTest(broken):
                 self.tearDown()
                 self.setUp()
