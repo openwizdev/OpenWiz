@@ -90,7 +90,7 @@ class EntryCheck(base.ReleaseCheck):
         self.save_world()
         self.env["ENTRY_WORLD"] = str(self.world_path)
         (self.bin / "gh").write_text(f'#!{sys.executable} -I\nFILTERS = {FILTERS!r}\n' + '''
-import json, os, subprocess, sys
+import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["RELEASE_CALLS"], "a") as f:
     f.write(json.dumps({"tool":"gh","args":args,"cwd":os.getcwd()})+"\\n")
@@ -140,6 +140,7 @@ def render():
 
 lines = render()
 if lines is None:
+    import subprocess
     sys.exit(subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(data), text=True).returncode)
 for line in lines:
     print(line)
