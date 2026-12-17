@@ -406,7 +406,6 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
         );
     }
 
-    // Package driver IDs can differ from the executable the adapter looks up.
     let drivers = sandbox.0.join("driver bin");
     fs::create_dir(&drivers).unwrap();
     let driver_probe = FakeProbe {
@@ -414,13 +413,28 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
         gh_auth: GithubAuth::Yes,
         gh_calls: AtomicUsize::new(0),
     };
+    let script = "#!/bin/sh\nexit 1\n";
+    for exe in ["sprite", "gh"] {
+        place::place_script(&drivers.join(exe), script);
+    }
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        market::run_with(
+            &os_args(&["search", "fly-sprites", "--json"]),
+            &FakeSource::err(IndexError::TimedOut),
+            &driver_probe,
+            &mut out,
+            &mut err,
+        ),
+        1
+    );
+
     let mut mismatches = Vec::new();
     for installed in [true, false] {
-        for exe in ["sprite", "gh"] {
-            let path = drivers.join(exe);
-            if installed {
-                place::place_script(&path, "#!/bin/sh\nexit 1\n");
-            } else {
+        if !installed {
+            for exe in ["sprite", "gh"] {
+                let path = drivers.join(exe);
+                assert_eq!(fs::read_to_string(&path).unwrap(), script);
                 fs::remove_file(path).unwrap();
             }
         }
@@ -455,6 +469,8 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
                     0
                 );
                 let doc: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(schema::validate(&market_schema, &doc), Vec::<String>::new());
+                assert_eq!(doc["hits"].as_array().unwrap().len(), 1);
                 let hit = &doc["hits"][0];
                 assert_eq!(hit["id"], id);
                 let fit = &hit["local_fit"];

@@ -2894,6 +2894,10 @@ fn market_search_exception_rejects_planted_widening() {
     let code = l3_compact(&source);
     assert_eq!(market_source_problems(&code), Vec::<String>::new());
     for (from, to) in [
+        (
+            "probe.command_on_path(name)",
+            "std::process::Command::new(name).status().is_ok()",
+        ),
         ("\"--max-time\",\"60\"", "\"--max-time\",\"120\""),
         (
             "\"--no-progress-meter\",",
