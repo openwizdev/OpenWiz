@@ -1241,6 +1241,47 @@ class Backfill(base.ReleaseCheck):
             f1, f2 = pool.submit(run_isolated, True), pool.submit(run_isolated, False)
             self.assertEqual((f1.result(), f2.result()), (0, 0))
 
+    def test_backfill_restore_preserves_unrelated_inputs_and_falls_back_on_replaced_edits(self):
+        for method in ("product_source", "publish_history", "regression_successors"):
+            with self.subTest(unrelated="literals", method=method):
+                c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+                c.setUp()
+                try:
+                    c.literals.write_bytes(b"")
+                    getattr(c, method)()
+                    self.assertEqual(c.literals.stat().st_size, 0)
+                    r = c.historical() if method == "publish_history" else c.check()
+                    self.assertEqual((r.returncode, c.stage.exists(), c.evidence.exists()), (1, False, False))
+                    self.assertIn("named-terms input", r.stderr)
+                finally:
+                    c.doCleanups()
+        with self.subTest(unrelated="bin/git"):
+            c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+            c.setUp()
+            try:
+                custom = b"#!/bin/sh\nexit 42\n"
+                (c.bin / "git").write_bytes(custom)
+                c.product_source()
+                self.assertEqual((c.bin / "git").read_bytes(), custom)
+            finally:
+                c.doCleanups()
+        for label, kind, mutate in (
+            ("plan.json", "product_source", lambda c: c.plan.write_text("{}")),
+            ("privacy-check", "product_source",
+             lambda c: (c.cli.parent.parent / "privacy-check/check.py").write_text("# edited\n")),
+            ("public-same-stat", "publish_history", lambda c: (
+                lambda p, st: (p.write_text("# Public Xase\n"), os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns)))
+            )(c.public / "README.md", (c.public / "README.md").stat())),
+        ):
+            with self.subTest(replaced=label):
+                c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+                c.setUp()
+                try:
+                    mutate(c)
+                    self.assertIsNone(c._restore_pristine(kind))
+                finally:
+                    c.doCleanups()
+
 
 class FutureRelease(test_entry.EntryCheck):
     def test_r7_new_release_stages_from_tracked_inputs_and_publishes_unedited(self):
