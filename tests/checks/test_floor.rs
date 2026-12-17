@@ -145,19 +145,26 @@ fn main() {
     );
 
     // comment-ok: Run just the build statements so parallel proofs never share a fake CLI directory.
-    fn statements<'a>(source: &'a str, function: &str) -> &'a str {
+    fn statements<'a>(source: &'a str, function: &str, first: &str) -> &'a str {
         let (_, source) = source.split_once(function).unwrap();
         let (source, _) = source.split_once("\n}").unwrap();
-        let start = source.find("let root =").unwrap();
+        let start = source.find(first).unwrap();
         source[start..].split_once("assert!(").unwrap().0
     }
     let p04b = statements(
         include_str!("../proof/p04b_source_diagnostics.rs"),
         "fn release_openwiz()",
+        "let root =",
     );
     let p10 = statements(
         include_str!("../proof/p10_json_matches_text.rs"),
         "fn the_release_build_prints_schema_valid_json()",
+        "let root =",
+    );
+    let fleet = statements(
+        include_str!("../fleet/support.rs"),
+        "fn openwiz_release()",
+        "let target =",
     );
     let probe = dir.join("probe");
     fs::write(
@@ -166,7 +173,12 @@ fn main() {
             r#"
 use std::{{path::Path, process::Command}};
 fn main() {{
-    let output = if std::env::args().nth(1).unwrap() == "p04b" {{
+    const ROOT: &str = ".";
+    let site = std::env::args().nth(1).unwrap();
+    let output = if site == "fleet" {{
+        {fleet}
+        build
+    }} else if site == "p04b" {{
         {p04b}
         build
     }} else {{
@@ -192,7 +204,7 @@ fn main() {{
     );
 
     let mut profiles = Vec::new();
-    for site in ["ci", "p04b", "p10"] {
+    for site in ["ci", "fleet", "p04b", "p10"] {
         let mut cmd = if site == "ci" {
             let mut sh = Command::new("sh");
             sh.arg(root().join("ci/rust-tests.sh"))
@@ -208,6 +220,7 @@ fn main() {{
             .env("CARGO", env!("CARGO"))
             .env("CARGO_TARGET_DIR", dir.join("target"))
             .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "3")
+            .env("CARGO_PROFILE_DEV_OPT_LEVEL", "0")
             .env("CARGO_INCREMENTAL", "0")
             .output()
             .unwrap();
@@ -221,5 +234,9 @@ fn main() {{
         fs::remove_file(observed).unwrap();
     }
     fs::remove_dir_all(dir).unwrap();
-    assert_eq!(profiles, ["release 0"; 3], "CI, p04b, p10");
+    assert_eq!(
+        profiles,
+        ["release 0", "debug 0", "release 0", "release 0"],
+        "CI, fleet, p04b, p10"
+    );
 }
