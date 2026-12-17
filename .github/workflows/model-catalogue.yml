@@ -57,6 +57,10 @@ jobs:
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "refs/heads/chore/model-catalogue-update" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "refs/heads/chore/model-catalogue-update:refs/remotes/origin/chore/model-catalogue-update"
+          fi
           report="$(python3 -I tools/model-catalogue/check.py --input "$tmp/models.json" --commit)"
           changed="$(printf '%s' "$report" | jq -r '.changed')"
           if [ "$changed" != "true" ]; then
@@ -66,7 +70,6 @@ jobs:
           branch="$(printf '%s' "$report" | jq -r '.branch')"
           title="$(printf '%s' "$report" | jq -r '.title')"
           body="$(printf '%s' "$report" | jq -r '.body')"
-          gh auth setup-git
           git push -u origin "$branch"
           existing="$(gh pr list --head "$branch" --state open --json url --jq '.[0].url // empty')"
           if [ -z "$existing" ]; then
