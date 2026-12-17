@@ -75,6 +75,37 @@ class ReadmeTests(unittest.TestCase):
         huge_readme = ('Driver: synthetic-host\nLogin: local\nAbilities: start\n' + 'x' * (70 * 1024)).encode()
         self.assertIsNone(fetch.readme_of(huge_readme, 'synthetic-host'))
 
+    def test_show_discloses_listing_and_sanitizes_reporter(self):
+        checked = {
+            'name': 'synthetic-host', 'publisher': 'other', 'version': '1.2.3',
+            'repository': REPO, 'sha256': 'a' * 64, 'receipt_date': '2030-01-02',
+            'receipt_runner': 'test\u202e\x1b\n' + 'x' * 201, 'kind': 'verified',
+            'key_host': None, 'login': 'local', 'abilities': 'start',
+        }
+        note = 'Publisher note: self-declared by the listing (not a publisher signature).'
+        with redirect_stderr(StringIO()) as err:
+            fetch.show(checked, False)
+        lines = err.getvalue().splitlines()
+        self.assertIn('Publisher: other', lines)
+        self.assertIn(note, lines)
+        self.assertIn('Warning: declared publisher other differs from repository owner example-publisher.', lines)
+        self.assertIn('Receipt: 2030-01-02 (self-reported kit text, run by test' + 'x' * 196
+                      + ', not cryptographically signed)', lines)
+
+        checked.update(kind='listed', publisher='Example-Publisher', receipt_date=None)
+        with redirect_stderr(StringIO()) as err:
+            fetch.show(checked, True)
+        self.assertIn(note, err.getvalue())
+        self.assertNotIn('Warning: declared publisher', err.getvalue())
+        self.assertNotIn('Receipt:', err.getvalue())
+
+        checked.update(kind='pin', publisher='other', receipt_date='2030-01-02', receipt_runner='')
+        with redirect_stderr(StringIO()) as err:
+            fetch.show(checked, False)
+        self.assertNotIn(note, err.getvalue())
+        self.assertNotIn('Warning: declared publisher', err.getvalue())
+        self.assertIn('Receipt: 2030-01-02 (self-reported kit text, not cryptographically signed)', err.getvalue())
+
     def test_show_sanitizes_and_bounds_confirmation_text(self):
         checked = {
             'name': 'synthetic-host', 'publisher': 'example-publisher', 'version': '1.2.3',
@@ -874,6 +905,23 @@ class FetchTests(unittest.TestCase):
         with patch('sys.stdin', stdin), redirect_stdout(out_buf), redirect_stderr(err_buf):
             code = fetch.main(args)
         return (code, out_buf.getvalue(), err_buf.getvalue()), seen_before_read
+
+    def test_add_discloses_receipt_runner_and_mismatch_before_consent(self):
+        package = self.package()
+        self.publish(package, FIXTURES / 'good', publisher='other')
+        path = '/openwizdev/WizMarket/%s/receipts/synthetic-host/2030-01-02-%s.txt' % (
+            MARKET, package['commit'][:12])
+        self.route('raw.githubusercontent.com', path, receipt(package).replace(
+            b'# run by: example-publisher', b'# run by: kit-reporter'))
+        result, prompts = self.add_with_tty(response='yes\n')
+        body, _ = self.assert_ok(result)
+        self.assertNotIn('error', body)
+        self.assertEqual(len(prompts), 1)
+        before, prompt, _ = prompts[0].partition('Type yes')
+        self.assertTrue(prompt)
+        self.assertIn('Warning: declared publisher other differs from repository owner example-publisher.', before)
+        self.assertIn('self-reported kit text, run by kit-reporter, not cryptographically signed', before)
+        self.assertNotIn(b'kit-reporter', self.saved()['approval.json'])
 
     def test_add_refuses_non_interactive_unbound_consent_and_shows_warning_before_prompt(self):
         package = self.package()
