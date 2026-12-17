@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -9,6 +12,16 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, 'fixtures')
+
+
+def _load_check():
+    spec = importlib.util.spec_from_file_location('records_kit_check_under_test', os.path.join(HERE, 'check.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_CHECK_MOD = _load_check()
 
 BREAKS = {
     'wrong-label': ['#2 L1: label building says what an agent is doing; read it from GitHub'],
@@ -31,10 +44,20 @@ BREAKS = {
 }
 
 
-def run(path):
+def run_cli(path):
     p = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'check.py'), '--fixture', path],
                        capture_output=True, text=True, timeout=60)
     return p.returncode, p.stdout.splitlines(), p.stderr
+
+
+def run(path):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = _CHECK_MOD.main(['--fixture', path])
+        except SystemExit as exc:
+            code = 0 if exc.code is None else exc.code if isinstance(exc.code, int) else 1
+    return code, out.getvalue().splitlines(), err.getvalue()
 
 
 def valid():
@@ -48,8 +71,12 @@ class Kit(unittest.TestCase):
         self.assertEqual(names, ['valid-own-long-form.json', 'valid.json'])
         for name in names:
             with self.subTest(name):
-                code, out, err = run(os.path.join(FIXTURES, name))
+                path = os.path.join(FIXTURES, name)
+                code, out, err = run(path)
                 self.assertEqual((code, out), (0, []), err)
+                if name == 'valid.json':
+                    cli_code, cli_out, cli_err = run_cli(path)
+                    self.assertEqual((cli_code, cli_out), (0, []), cli_err)
 
     def test_each_planted_break_is_reported(self):
         names = sorted(n[len('broken-'):-len('.json')] for n in os.listdir(FIXTURES) if n.startswith('broken-'))
