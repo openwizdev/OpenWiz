@@ -2140,6 +2140,71 @@ class SuiteSpeedTests(unittest.TestCase):
             self.assertIsNone(bare.search(text), name)
         self.assertLessEqual(SUPPORT.POLL_INTERVAL, 0.02)
 
+    def test_run_cli_isolates_state_streams_exit_codes_and_clock(self):
+        import warnings
+
+        self.assertTrue(hasattr(SUPPORT, "load_script"), "test_support must expose load_script")
+        self.assertTrue(hasattr(SUPPORT, "run_cli"), "test_support must expose run_cli")
+        with tempfile.TemporaryDirectory(prefix="openwiz-run-cli-") as tmp:
+            script = Path(tmp) / "sample-cli.py"
+            script.write_text(
+                "from datetime import datetime, timezone\n"
+                "import os, sys, time\n"
+                "def main(argv=None):\n"
+                "    args = sys.argv[1:] if argv is None else argv\n"
+                "    mode = args[0]\n"
+                "    if mode == 'echo':\n"
+                "        sys.stdout.write(f'{sys.stdin.read()}|{os.environ.get(\"KEY\", \"\")}|{int(time.time())}|{int(datetime.now(timezone.utc).timestamp())}|')\n"
+                "        sys.stdout.buffer.write(b'bin')\n"
+                "        sys.stderr.write('err-text')\n"
+                "        return 0\n"
+                "    if mode == 'exit-none': sys.exit(None)\n"
+                "    if mode == 'exit-int': sys.exit(7)\n"
+                "    if mode == 'exit-str': sys.exit('bad-arg')\n"
+                "    if mode == 'boom': raise RuntimeError('synthetic-boom')\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+            self.assertIs(SUPPORT.load_script(script), SUPPORT.load_script(script))
+            orig_argv, orig_key = list(sys.argv), os.environ.get("KEY")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                ok = SUPPORT.run_cli(script, ["echo"], env={"KEY": "v1"}, stdin="hi", text=True, clock=1700000000)
+                raw = SUPPORT.run_cli(script, ["echo"], env={"KEY": "v2"}, stdin=b"by", text=False, patch_time=lambda: 1700000123.0)
+                e_none = SUPPORT.run_cli(script, ["exit-none"], pass_argv=True)
+                e_int = SUPPORT.run_cli(script, ["exit-int"], pass_argv=True)
+                e_str = SUPPORT.run_cli(script, ["exit-str"], pass_argv=True)
+                handled = SUPPORT.run_cli(script, ["boom"], on_error=lambda _m, _e: sys.exit(5))
+                with self.assertRaises(RuntimeError):
+                    SUPPORT.run_cli(script, ["boom"], env={"KEY": "leaked"})
+            self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, "hi|v1|1700000000|1700000000|bin", "err-text"))
+            self.assertEqual(raw.returncode, 0)
+            self.assertTrue(raw.stdout.startswith(b"by|v2|1700000123|") and raw.stdout.endswith(b"|bin"))
+            self.assertEqual((e_none.returncode, e_int.returncode, e_str.returncode, e_str.stderr), (0, 7, 1, "bad-arg\n"))
+            self.assertEqual(handled.returncode, 5)
+            self.assertEqual((list(sys.argv), os.environ.get("KEY")), (orig_argv, orig_key))
+
+    def test_self_signed_tls_reuses_cached_rsa_key(self):
+        cn = "unit-cache.invalid"
+        SUPPORT._TLS_CACHE.pop(cn, None)
+        SUPPORT.rsa_pem(2048)
+        real_run = subprocess.run
+        cmds = []
+
+        def record(cmd, *args, **kwargs):
+            cmds.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(SUPPORT.subprocess, "run", record):
+            cert_pem, key_pem = SUPPORT.self_signed_tls(cn)
+        SUPPORT._TLS_CACHE.pop(cn, None)
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("-key", cmds[0])
+        self.assertNotIn("-newkey", cmds[0])
+        self.assertEqual(key_pem, SUPPORT.rsa_pem(2048))
+        self.assertIn(b"BEGIN CERTIFICATE", cert_pem)
+
 
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)

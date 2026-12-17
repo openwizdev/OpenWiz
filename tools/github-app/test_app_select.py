@@ -262,6 +262,25 @@ class SelectorTests(unittest.TestCase):
             self.assert_refused(self.select(url, request("synthetic-owner/alpha")), calls, 1, "unavailable")
 
 
+class AuditHookTests(unittest.TestCase):
+    def test_in_process_selector_audit_catches_planted_key_open_and_urllib(self):
+        import urllib.request
+
+        mod = sys.modules[__name__]
+        self.assertTrue(hasattr(mod, "selector_audit"), "test_app_select must expose selector_audit")
+        with tempfile.TemporaryDirectory(prefix="openwiz-audit-unit-") as tmp:
+            root = Path(tmp)
+            log, key = root / "argv.jsonl", root / "private-key.pem"
+            key.write_text("synthetic\n", encoding="utf-8")
+            with mod.selector_audit(log):
+                key.read_text(encoding="utf-8")
+                urllib.request.Request("http://127.0.0.1/synthetic")
+                with mod.selector_audit(None):
+                    key.read_text(encoding="utf-8")
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows, [["SELECTOR", "open"], ["SELECTOR", "urllib.Request"]])
+
+
 if __name__ == "__main__":
     SUPPORT.rsa_pem(2048)
     SUPPORT.run_main(
