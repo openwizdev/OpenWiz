@@ -428,13 +428,13 @@ fn an_unclear_outcome_is_unknown_and_never_retried() {
     let update = argv("loop|update|loop_syn_1|--priority|3");
     let slow_list = || {
         let mut answer = list(&account());
-        answer["delay_ms"] = json!(600);
+        answer["delay_ms"] = json!(100);
         answer
     };
     let cases = [
         (
             "the write hangs",
-            Some("3000"),
+            Some("500"),
             vec![
                 slow_list(),
                 json!({"any_loop_write": "update", "hang": true}),

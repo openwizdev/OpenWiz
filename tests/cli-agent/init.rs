@@ -1,20 +1,25 @@
 use super::*;
 
 fn openwiz() -> PathBuf {
-    let built = Command::new(env!("CARGO"))
-        .args(["build", "-p", "openwiz-cli", "--bin", "openwiz", "--locked"])
-        .current_dir(ROOT)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .unwrap()
-        .join("debug/openwiz")
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let built = Command::new(env!("CARGO"))
+                .args(["build", "-p", "openwiz-cli", "--bin", "openwiz", "--locked"])
+                .current_dir(ROOT)
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .parent()
+                .unwrap()
+                .join("debug/openwiz")
+        })
+        .clone()
 }
 
 struct Installed {
@@ -223,112 +228,130 @@ fn fake_agent(installed: &Installed, name: &str, expected: &[&str], exit_code: i
 #[test]
 fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() {
     let catches = "catches: openwiz init omitting Logins, misclassifying exit codes or timeouts, printing unknown as signed in, dropping fix commands, leaking probe output, or changing JSON output";
-    let installed = Installed::new("logins-mixed", true);
     let leak = "syn-secret-account-token-0123456789";
-    fake_gh_with_auth_status(&installed, 0, leak);
-    fake_agent(&installed, "claude", &["auth", "status"], 1, leak);
-    fake_agent(&installed, "codex", &["login", "status"], 2, leak);
+    let _ = openwiz();
 
-    let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!text.contains(leak) && !stderr.contains(leak), "{text}");
-    assert!(text.lines().any(|l| l == "Logins:"), "{catches}\n{text}");
-    assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
-    assert!(
-        text.lines()
-            .any(|l| l == "  Claude Code: not signed in (run: claude auth login)"),
-        "{text}"
-    );
-    let codex_line = text
-        .lines()
-        .find(|l| l.starts_with("  Codex: "))
-        .unwrap_or_else(|| panic!("missing Codex login line:\n{text}"));
-    assert_eq!(codex_line, "  Codex: unknown");
-    assert!(!codex_line.contains("signed in"));
+    std::thread::scope(|scope| {
+        let mixed = scope.spawn(|| {
+            let installed = Installed::new("logins-mixed", true);
+            fake_gh_with_auth_status(&installed, 0, leak);
+            fake_agent(&installed, "claude", &["auth", "status"], 1, leak);
+            fake_agent(&installed, "codex", &["login", "status"], 2, leak);
 
-    let json_out = installed.run(&[
-        "init",
-        "--repository",
-        "synthetic-owner/synthetic-app",
-        "--json",
-    ]);
-    assert_eq!(json_out.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_eq!(report["schema"], "openwiz.setup-onboard.v1");
-    assert!(report.get("logins").is_none());
+            let out = installed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!text.contains(leak) && !stderr.contains(leak), "{text}");
+            assert!(text.lines().any(|l| l == "Logins:"), "{catches}\n{text}");
+            assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
+            assert!(
+                text.lines()
+                    .any(|l| l == "  Claude Code: not signed in (run: claude auth login)"),
+                "{text}"
+            );
+            let codex_line = text
+                .lines()
+                .find(|l| l.starts_with("  Codex: "))
+                .unwrap_or_else(|| panic!("missing Codex login line:\n{text}"));
+            assert_eq!(codex_line, "  Codex: unknown");
+            assert!(!codex_line.contains("signed in"));
 
-    let missing_gh_and_codex = Installed::new("logins-fixes", true);
-    fake_gh_with_auth_status(&missing_gh_and_codex, 1, leak);
-    fake_agent(
-        &missing_gh_and_codex,
-        "codex",
-        &["login", "status"],
-        1,
-        leak,
-    );
-    let out = missing_gh_and_codex.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
-    assert_eq!(out.status.code(), Some(0));
-    let text = String::from_utf8(out.stdout).unwrap();
-    let gh_line = text
-        .lines()
-        .find(|l| l.starts_with("  gh: "))
-        .unwrap_or_else(|| panic!("missing gh login line:\n{text}"));
-    assert_eq!(gh_line, "  gh: unknown", "{catches}\n{text}");
-    assert!(!gh_line.contains("signed in"));
-    assert!(
-        text.lines()
-            .any(|l| l == "  Codex: not signed in (run: codex login)"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("Claude Code:"),
-        "absent agent should not be listed:\n{text}"
-    );
+            let json_out = installed.run(&[
+                "init",
+                "--repository",
+                "synthetic-owner/synthetic-app",
+                "--json",
+            ]);
+            assert_eq!(json_out.status.code(), Some(0));
+            let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+            assert_eq!(report["schema"], "openwiz.setup-onboard.v1");
+            assert!(report.get("logins").is_none());
+        });
 
-    let killed = Installed::new("logins-signal", true);
-    fake_gh_with_auth_status(&killed, 0, leak);
-    write_exec(
-        &killed.root.join("bin/claude"),
-        "#!/usr/bin/python3 -I\nimport os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n",
-    );
-    let out = killed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
-    assert_eq!(out.status.code(), Some(0));
-    let text = String::from_utf8(out.stdout).unwrap();
-    let claude_line = text
-        .lines()
-        .find(|l| l.starts_with("  Claude Code: "))
-        .unwrap_or_else(|| panic!("missing Claude Code line:\n{text}"));
-    assert_eq!(claude_line, "  Claude Code: unknown");
-    assert!(!claude_line.contains("signed in"));
+        let fixes = scope.spawn(|| {
+            let missing_gh_and_codex = Installed::new("logins-fixes", true);
+            fake_gh_with_auth_status(&missing_gh_and_codex, 1, leak);
+            fake_agent(
+                &missing_gh_and_codex,
+                "codex",
+                &["login", "status"],
+                1,
+                leak,
+            );
+            let out = missing_gh_and_codex.run(&[
+                "init",
+                "--repository",
+                "synthetic-owner/synthetic-app",
+            ]);
+            assert_eq!(out.status.code(), Some(0));
+            let text = String::from_utf8(out.stdout).unwrap();
+            let gh_line = text
+                .lines()
+                .find(|l| l.starts_with("  gh: "))
+                .unwrap_or_else(|| panic!("missing gh login line:\n{text}"));
+            assert_eq!(gh_line, "  gh: unknown", "{catches}\n{text}");
+            assert!(!gh_line.contains("signed in"));
+            assert!(
+                text.lines()
+                    .any(|l| l == "  Codex: not signed in (run: codex login)"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("Claude Code:"),
+                "absent agent should not be listed:\n{text}"
+            );
+        });
 
-    let refused = Installed::new("logins-refused-timeout", true);
-    fake_gh_with_auth_status(&refused, 1, leak);
-    write_exec(
-        &refused.root.join("bin/codex"),
-        "#!/usr/bin/python3 -I\nimport time\ntime.sleep(30)\n",
-    );
-    let mut world: Value =
-        serde_json::from_slice(&fs::read(refused.root.join("world.json")).unwrap()).unwrap();
-    world["faults"] =
-        serde_json::json!([{"method": "GET", "path": "repos/", "mode": 401, "times": 1}]);
-    fs::write(refused.root.join("world.json"), world.to_string()).unwrap();
-    let out = refused.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
-    assert_eq!(out.status.code(), Some(5));
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        text.lines()
-            .any(|l| l == "  gh: not signed in (run: gh auth login)"),
-        "{text}"
-    );
-    assert!(text.lines().any(|l| l == "  Codex: unknown"), "{text}");
-    assert!(!text.contains(leak));
+        let killed = scope.spawn(|| {
+            let killed = Installed::new("logins-signal", true);
+            fake_gh_with_auth_status(&killed, 0, leak);
+            write_exec(
+                &killed.root.join("bin/claude"),
+                "#!/usr/bin/python3 -I\nimport os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n",
+            );
+            let out = killed.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+            assert_eq!(out.status.code(), Some(0));
+            let text = String::from_utf8(out.stdout).unwrap();
+            let claude_line = text
+                .lines()
+                .find(|l| l.starts_with("  Claude Code: "))
+                .unwrap_or_else(|| panic!("missing Claude Code line:\n{text}"));
+            assert_eq!(claude_line, "  Claude Code: unknown");
+            assert!(!claude_line.contains("signed in"));
+        });
+
+        let refused = Installed::new("logins-refused-timeout", true);
+        fake_gh_with_auth_status(&refused, 1, leak);
+        write_exec(
+            &refused.root.join("bin/codex"),
+            "#!/usr/bin/python3 -I\nimport time\ntime.sleep(30)\n",
+        );
+        let mut world: Value =
+            serde_json::from_slice(&fs::read(refused.root.join("world.json")).unwrap()).unwrap();
+        world["faults"] =
+            serde_json::json!([{"method": "GET", "path": "repos/", "mode": 401, "times": 1}]);
+        fs::write(refused.root.join("world.json"), world.to_string()).unwrap();
+        let out = refused.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+        assert_eq!(out.status.code(), Some(5));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "  gh: not signed in (run: gh auth login)"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "  Codex: unknown"), "{text}");
+        assert!(!text.contains(leak));
+
+        mixed.join().unwrap();
+        fixes.join().unwrap();
+        killed.join().unwrap();
+    });
 }
 
 const HOME_TOKEN_FIFO_CATCHES: &str = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
