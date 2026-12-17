@@ -186,7 +186,8 @@ def newest_released(changelog, note_names):
 
 
 ARM64_STALE_SKILL_REFUSAL = re.compile(
-    r'still turns ARM Linux away|install skill[^\n.]*(?:turns|refuses|rejects)[^\n.]*ARM'
+    r'still turns ARM Linux away|install skill[^\n.]*(?:turns|refuses|rejects)[^\n.]*'
+    r'\b(?:ARM64|aarch64|(?<!32[- ]bit )ARM Linux)\b'
     r'|install by following \[What happens, in order\]\(#what-happens-in-order\) below for now',
     re.I,
 )
