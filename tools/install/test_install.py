@@ -56,7 +56,7 @@ class Bundles(unittest.TestCase):
                                 'mode': '0700' if path == 'openwiz' or path.endswith('.sh') else '0600'}
                                for path, data in sorted(files.items())]}
         archive = self.base / f'archive-{self.counter}.tar.gz'
-        with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as tar:
+        with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT, compresslevel=1) as tar:
             for path, data in files.items():
                 info = tarfile.TarInfo(path)
                 info.size = len(data)
@@ -560,12 +560,81 @@ class LinuxArm(Bundles):
             installer.install_project_loops(link_project, ROOT / 'loops')
 
 
+class RunnerAndBundle(Bundles):
+    def test_worker_count_respects_cgroup_cpu_cap_and_covers_all_test_classes(self):
+        worker_count = globals().get('_worker_count')
+        groups = globals().get('_PARALLEL_GROUPS')
+        self.assertIsNotNone(worker_count, '_worker_count must be defined')
+        self.assertIsNotNone(groups, '_PARALLEL_GROUPS must be defined')
+        cases = (
+            ('100000 100000\n', 4, 5, 1),
+            ('50000 100000\n', 4, 5, 1),
+            ('200000 100000\n', 8, 5, 2),
+            ('max 100000\n', 16, 12, 8),
+            ('max 100000\n', 4, 3, 3),
+            ('200000 0\n', 4, 5, 4),
+            ('', 4, 5, 4),
+            ('bad\n', 4, 5, 4),
+        )
+        for idx, (text, cpus, tasks, expected) in enumerate(cases):
+            with self.subTest(cgroup=text.strip() or 'empty', cpus=cpus, tasks=tasks):
+                cg = self.base / f'cpu-{idx}.max'
+                cg.write_text(text, encoding='utf-8')
+                self.assertEqual(worker_count(tasks, cgroup_path=cg, cpu_count=cpus), expected)
+        self.assertEqual(worker_count(5, cgroup_path=self.base / 'missing', cpu_count=4), 4)
+        self.assertEqual(worker_count(5, cgroup_path=self.base / 'missing', cpu_count=1), 1)
+
+        mod = sys.modules[__name__]
+        expected_groups = sorted(
+            name for name, obj in vars(mod).items()
+            if isinstance(obj, type) and issubclass(obj, unittest.TestCase)
+            and any(attr.startswith('test_') for attr in dir(obj))
+        )
+        self.assertEqual(sorted(groups), expected_groups)
+
+    def test_bundle_produces_valid_deflate_tar_gz_at_fast_compresslevel(self):
+        payload = b'A' * 65536 + b'B' * 65536
+        manifest_path, archive_path, files = self.bundle(override={'openwiz': payload})
+        raw = archive_path.read_bytes()
+        self.assertEqual(raw[:3], b'\x1f\x8b\x08')
+        self.assertEqual(raw[8], 4)
+        self.assertLess(len(raw), len(payload))
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        self.assertEqual(manifest['archive_sha256'], sha(raw))
+        self.assertEqual(manifest['archive_bytes'], len(raw))
+        self.run_install((manifest_path, archive_path, files))
+        self.assertEqual((self.root / 'current/openwiz').read_bytes(), payload)
+        before = self.installed()
+        corrupt = self.bundle(source='2' * 40, override={'openwiz': payload})
+        corrupt[1].write_bytes(corrupt[1].read_bytes()[:-1] + bytes([corrupt[1].read_bytes()[-1] ^ 1]))
+        self.run_install(corrupt, ok=False)
+        self.assertEqual(self.installed(), before)
+
+
+_PARALLEL_GROUPS = ('InstalledCommand', 'Install', 'HarnessSkills', 'LinuxArm', 'RunnerAndBundle')
+
+
+def _worker_count(task_count, *, cgroup_path=Path('/sys/fs/cgroup/cpu.max'), cpu_count=None):
+    if task_count <= 0:
+        return 1
+    detected = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    try:
+        parts = Path(cgroup_path).read_text(encoding='utf-8').split()
+        if len(parts) >= 2 and parts[0] != 'max':
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                detected = min(detected, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    return max(1, min(detected, 8, task_count))
+
+
 def run_parallel():
-    groups = ('Install', 'HarnessSkills', 'InstalledCommand', 'LinuxArm')
+    groups = _PARALLEL_GROUPS
     env = dict(os.environ, OPENWIZ_SERIAL_TESTS='1')
     def run_group(group):
         return subprocess.run([sys.executable, '-I', __file__, group], env=env, capture_output=True, text=True)
-    with ThreadPoolExecutor(max_workers=min(len(groups), max(2, os.cpu_count() or 2))) as pool:
+    with ThreadPoolExecutor(max_workers=_worker_count(len(groups))) as pool:
         results = list(pool.map(run_group, groups))
     failed = 0
     for group, proc in zip(groups, results):
