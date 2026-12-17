@@ -570,7 +570,6 @@ class Check(unittest.TestCase):
         }
 
     def test_linked_refuses_negated_prose(self):
-        # catches: free-prose LINK.finditer attaching a denied ticket's owned paths/grants
         check = load_check()
         repo = 'example/project'
         closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
@@ -594,7 +593,6 @@ class Check(unittest.TestCase):
         self.verdict('linked-negated-prose-cli', s)
 
     def test_linked_ignores_hidden_html_comments_blockquotes_and_code_blocks(self):
-        # catches: invisible template/quoted examples granting another ticket's scope
         check = load_check()
         repo = 'example/project'
         closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
@@ -621,7 +619,6 @@ class Check(unittest.TestCase):
                 self.assertEqual(check.linked(repo, body, refs), expected)
 
     def test_linked_heading_with_trailing_multiline_html_comment_terminates_preamble(self):
-        # catches: early return on open multiline comment discarding a visible heading prefix
         check = load_check()
         repo = 'example/project'
         closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
@@ -645,7 +642,6 @@ class Check(unittest.TestCase):
         self.verdict('linked-heading-comment-cli', s)
 
     def test_linked_preserves_valid_standalone_preamble_part_of_and_closing_refs(self):
-        # catches: over-strict preamble parsing rejecting legitimate companion PR links
         check = load_check()
         repo = 'example/project'
         closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
@@ -660,12 +656,25 @@ class Check(unittest.TestCase):
              [], ([9001], [('owner/other', 9002)])),
             ('crlf-and-dedup', 'Part of #8888\r\nPart of #9001\r\n\r\n## Summary\r\nPart of #9999\r\n',
              closing, ([8888, 9001], [])),
+            ('bold-before-colon-and-body-html',
+             '**Part of**: #9001\n\n## Summary\n<details><summary>Log</summary>ok</details>',
+             [], ([9001], [])),
+            ('malformed-closing-nodes-skipped', '',
+             [None, {'number': True, 'repository': {'nameWithOwner': 'example/project'}},
+              {'number': 0, 'repository': {'nameWithOwner': 'example/project'}},
+              {'number': 9001, 'repository': 'bad-shape'},
+              {'number': 8888, 'repository': {'nameWithOwner': 'Example/Project'}}],
+             ([8888], [])),
             ('empty-and-none', '', [], ([], [])),
-            ('none-body', None, [], ([], [])),
+            ('none-body-and-closing', None, None, ([], [])),
         )
         for name, body, refs, expected in cases:
             with self.subTest(case=name, catches='over-strict preamble parsing rejecting legitimate companion links'):
-                self.assertEqual(check.linked(repo, body, refs), expected)
+                try:
+                    actual = check.linked(repo, body, refs)
+                except (AttributeError, TypeError) as exc:
+                    self.fail(f'linked() crashed on {name}: {exc}')
+                self.assertEqual(actual, expected)
         s = self._linked_cli_scenario(
             '<!-- template -->\nPart of #8888\nPart of owner/other#9002\n\n## Summary\nPart of #9001', [],
             ['tools/allowed/a.py'], 0,

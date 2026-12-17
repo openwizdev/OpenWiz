@@ -27,9 +27,28 @@ PROTECTED_BULLET_ANY = re.compile(r'^\s*(?:[-*+]|\d+\.)\s+')
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
-LINK = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\b:?\s+'
-                  r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b'
-                  r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#(\d+)\b)', re.I)
+STANDALONE_PART_OF = re.compile(
+    r'^[ ]{0,3}(?:\*\*Part of:?\*\*|\*\*Part of\*\*:|Part of:?)\s+'
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)'
+    r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*))'
+    r'(?:\s*\(([^()\n]*)\))?\.?[ \t]*$', re.I)
+STANDALONE_CLOSING = re.compile(
+    r'^[ ]{0,3}(?:\*\*(?:Close[sd]?|Fix(?:e[sd])?|Resolve[sd]?):?\*\*|'
+    r'\*\*(?:Close[sd]?|Fix(?:e[sd])?|Resolve[sd]?)\*\*:|'
+    r'(?:Close[sd]?|Fix(?:e[sd])?|Resolve[sd]?):?)\s+'
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)'
+    r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*))\.?[ \t]*$', re.I)
+STANDALONE_REFS = re.compile(
+    r'^[ ]{0,3}(?:\*\*Refs:?\*\*|\*\*Refs\*\*:|Refs:?)\s+'
+    r'(?:https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*'
+    r'|(?:[A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*)\.?[ \t]*$', re.I)
+FENCE_OPEN = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
+ATX_HEADING = re.compile(r'^[ ]{0,3}#{1,6}(?:[ \t]|$)')
+SETEXT_UNDERLINE = re.compile(r'^[ ]{0,3}(?:=+|-+)[ \t]*$')
+HTML_MARKUP = re.compile(r'<(?:[!?/]|[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))')
+TICKET_REF = re.compile(
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)\b'
+    r'|(?<![A-Za-z0-9_.-])([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*)\b)', re.I)
 FLEET = 'docs/agents/fleet.md'
 ITS_TESTS = re.compile(r',?\s+(?:and|plus)\s+its\s+tests'
                        r'(?:\s+in\s+`[A-Za-z0-9-]+/[A-Za-z0-9_.-]+`)?\s*(\(.*)?$', re.I)
@@ -452,15 +471,139 @@ def grant_paths(body, repo):
     return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
 
+def _scan_html_comments(line, in_comment):
+    pos, out, had = 0, [], in_comment
+    while pos < len(line):
+        if in_comment:
+            close_at = line.find('-->', pos)
+            nested_at = line.find('<!--', pos)
+            if nested_at != -1 and (close_at == -1 or nested_at < close_at):
+                return None
+            if close_at == -1:
+                break
+            in_comment = False
+            pos = close_at + 3
+        else:
+            open_at = line.find('<!--', pos)
+            stray_at = line.find('-->', pos)
+            if stray_at != -1 and (open_at == -1 or stray_at < open_at):
+                return None
+            if open_at == -1:
+                out.append(line[pos:])
+                break
+            out.append(line[pos:open_at])
+            had = True
+            in_comment = True
+            pos = open_at + 4
+    visible = ''.join(out)
+    if had and visible.strip():
+        return None
+    return (visible, had, in_comment)
+
+
+def _preamble_linked_refs(repo, lines):
+    fence = None
+    in_comment = False
+    records = []
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            char, length = fence
+            if re.match(r'^[ ]{0,3}' + re.escape(char) + r'{' + str(length) + r',}[ \t]*$', line):
+                fence = None
+            continue
+        if not in_comment and ATX_HEADING.match(line):
+            break
+        scanned = _scan_html_comments(line, in_comment)
+        if scanned is None:
+            return [], set()
+        visible, had_comment, in_comment = scanned
+        if had_comment:
+            records.append((idx, 'comment', None))
+            continue
+        fm = FENCE_OPEN.match(visible)
+        if fm and not (fm.group(1)[0] == '`' and '`' in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            records.append((idx, 'other', None))
+            continue
+        if HTML_MARKUP.search(visible):
+            return [], set()
+        if SETEXT_UNDERLINE.match(visible):
+            if records and records[-1][1] in ('link', 'part_of', 'closing', 'other'):
+                records.pop()
+                break
+            records.append((idx, 'other', None))
+            continue
+        if not visible.strip():
+            records.append((idx, 'blank', None))
+            continue
+        m = STANDALONE_PART_OF.match(visible)
+        if m:
+            note = m.group(5) or ''
+            if note and (TICKET_REF.search(note) or PROTECTED_F4_NEGATION.search(note)):
+                records.append((idx, 'other', None))
+            else:
+                r = m.group(1) or m.group(3) or repo
+                n = int(m.group(2) or m.group(4))
+                records.append((idx, 'part_of', (r, n)))
+            continue
+        cm = STANDALONE_CLOSING.match(visible)
+        if cm:
+            r = cm.group(1) or cm.group(3) or repo
+            n = int(cm.group(2) or cm.group(4))
+            records.append((idx, 'closing', (r, n)))
+        elif STANDALONE_REFS.match(visible):
+            records.append((idx, 'link', None))
+        else:
+            records.append((idx, 'other', None))
+    if fence is not None or in_comment:
+        return [], set()
+    allowed = {'blank', 'comment', 'link', 'part_of', 'closing'}
+    found_refs, decl_lines = [], set()
+    for pos, (idx, kind, ref) in enumerate(records):
+        if kind not in ('part_of', 'closing'):
+            continue
+        prev_ok = (pos == 0) or (records[pos - 1][1] in allowed)
+        next_ok = (pos + 1 == len(records)) or (records[pos + 1][1] in allowed)
+        if prev_ok and next_ok:
+            found_refs.append(ref)
+            decl_lines.add(idx)
+    return found_refs, decl_lines
+
+
 def linked(repo, body, closing):
+    target = repo.lower()
     mine, other = [], []
-    refs = [(n['repository']['nameWithOwner'], n['number']) for n in closing]
-    for m in LINK.finditer(body or ''):
-        refs.append((m.group(1) or m.group(3) or repo, int(m.group(2) or m.group(4))))
+    refs = []
+    for node in (closing if isinstance(closing, (list, tuple)) else ()):
+        if isinstance(node, dict) and type(node.get('number')) is int and node['number'] > 0:
+            repo_obj = node.get('repository')
+            nwo = repo_obj.get('nameWithOwner') if isinstance(repo_obj, dict) else None
+            if isinstance(nwo, str) and REPO_NAME.fullmatch(nwo):
+                refs.append((nwo, node['number']))
+    text = (body if isinstance(body, str) else '').replace('\r\n', '\n').replace('\r', '\n')
+    lines = text.split('\n')
+    body_refs, decl_lines = _preamble_linked_refs(repo, lines)
+    if body_refs:
+        negated = set()
+        for idx, line in enumerate(lines):
+            if idx in decl_lines or not PROTECTED_F4_NEGATION.search(line):
+                continue
+            for rm in TICKET_REF.finditer(line):
+                r = (rm.group(1) or rm.group(3) or repo).lower()
+                n = int(rm.group(2) or rm.group(4))
+                negated.add((r, n))
+        for r, n in body_refs:
+            if (r.lower(), n) not in negated:
+                refs.append((r, n))
     for r, n in refs:
-        (mine if r.lower() == repo else other).append((r, n))
-    seen = []
-    return [n for _, n in mine if not (n in seen or seen.append(n))], sorted(set(other))
+        (mine if r.lower() == target else other).append((r, n))
+    seen, other_seen, other_out = [], set(), []
+    for r, n in other:
+        key = (r.lower(), n)
+        if key not in other_seen:
+            other_seen.add(key)
+            other_out.append((r, n))
+    return [n for _, n in mine if not (n in seen or seen.append(n))], sorted(other_out, key=lambda x: (x[0].lower(), x[1]))
 
 
 def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown):
