@@ -1,39 +1,170 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::{cmp::Ordering, fmt};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Version(String);
 
 impl Version {
     pub fn parse(text: &str) -> Option<Self> {
-        Some(Self(text.into()))
+        let (minor, patch) = text.strip_prefix("0.")?.split_once('.')?;
+        let valid = |s: &str| {
+            !s.is_empty()
+                && (s == "0" || !s.starts_with('0'))
+                && s.bytes().all(|b| b.is_ascii_digit())
+        };
+        (valid(minor) && valid(patch)).then(|| Self(text.into()))
+    }
+
+    fn components(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.0.split('.').map(|digits| (digits.len(), digits))
     }
 }
 
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.components().cmp(other.components())
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct CheckReport(Value);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailureReason {
+    ReleaseRecordMissing,
+    ReleaseRecordInvalid,
+    ManifestInvalid,
+    ChecksumInvalid,
+    ReleaseUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum Reason {
+    #[serde(rename = "not-newer")]
+    NotNewer,
+    #[serde(untagged)]
+    Failure(FailureReason),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CheckReport {
+    current: Version,
+    latest: Option<Version>,
+    verified: bool,
+    reason: Option<Reason>,
+    changelog_line: Option<String>,
+}
 
 impl CheckReport {
-    pub fn verified(_: Version, _: Version, line: &str) -> Option<Self> {
-        Some(Self(Value::from(line)))
+    pub fn verified(current: Version, latest: Version, changelog_line: &str) -> Option<Self> {
+        if !valid_line(changelog_line) {
+            return None;
+        }
+        let reason = (latest <= current).then_some(Reason::NotNewer);
+        Some(Self {
+            current,
+            latest: Some(latest),
+            verified: true,
+            reason,
+            changelog_line: Some(changelog_line.into()),
+        })
     }
+
+    pub fn unverified(current: Version, latest: Option<Version>, reason: FailureReason) -> Self {
+        Self {
+            current,
+            latest,
+            verified: false,
+            reason: Some(Reason::Failure(reason)),
+            changelog_line: None,
+        }
+    }
+
     pub fn is_offer(&self) -> bool {
-        false
+        self.verified && self.reason.is_none()
     }
+
+    pub fn current(&self) -> &Version {
+        &self.current
+    }
+    pub fn latest(&self) -> Option<&Version> {
+        self.latest.as_ref()
+    }
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+    pub fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+    pub fn changelog_line(&self) -> Option<&str> {
+        self.changelog_line.as_deref()
+    }
+}
+
+fn valid_line(line: &str) -> bool {
+    !line.trim().is_empty() && !line.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
 }
 
 pub fn first_changelog_line(notes: &str) -> Option<&str> {
-    notes.lines().next()
+    for raw in notes.lines() {
+        if raw.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return None;
+        }
+        let line = raw.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        let text = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .unwrap_or(line)
+            .trim();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
 }
 
 pub fn parse_report(bytes: &[u8]) -> Option<CheckReport> {
-    serde_json::from_slice(bytes).ok().map(CheckReport)
+    let value = crate::json_once::parse(bytes, false).ok()?;
+    let fields = value.as_object()?;
+    if fields.len() != 5 {
+        return None;
+    }
+    let current = Version::parse(fields.get("current")?.as_str()?)?;
+    let latest = match fields.get("latest")? {
+        Value::Null => None,
+        version => Some(Version::parse(version.as_str()?)?),
+    };
+    let reason = fields.get("reason")?;
+    let line = fields.get("changelog_line")?;
+    if fields.get("verified")?.as_bool()? {
+        let report = CheckReport::verified(current, latest?, line.as_str()?)?;
+        let matches = match report.reason {
+            None => reason.is_null(),
+            Some(Reason::NotNewer) => reason == "not-newer",
+            Some(Reason::Failure(_)) => false,
+        };
+        matches.then_some(report)
+    } else {
+        if !line.is_null() || !reason.is_string() {
+            return None;
+        }
+        let failure = serde_json::from_value(reason.clone()).ok()?;
+        Some(CheckReport::unverified(current, latest, failure))
+    }
 }
 
 #[cfg(test)]
