@@ -88,18 +88,18 @@ pub fn openwiz_release() -> PathBuf {
                 .to_path_buf();
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
             let build = Command::new(cargo)
-                .args(["build", "--release", "--locked", "-p", "openwiz-tests"])
+                .args(["build", "--locked", "-p", "openwiz-tests"])
                 .args(["--example", "openwiz", "--target-dir"])
                 .arg(&target)
                 .current_dir(ROOT)
                 .output()
-                .expect("run cargo build --release");
+                .expect("run cargo build --example openwiz");
             assert!(
                 build.status.success(),
-                "cargo build --release failed:\n{}",
+                "cargo build --example openwiz failed:\n{}",
                 String::from_utf8_lossy(&build.stderr)
             );
-            target.join("release").join("examples").join("openwiz")
+            target.join("debug/examples/openwiz")
         })
         .clone()
 }
