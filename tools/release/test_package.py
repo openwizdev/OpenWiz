@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Bundle assembly from reviewed, hash-bound synthetic build products."""
 import concurrent.futures
+import contextlib
+import gzip
 import hashlib
 import io
 import itertools
@@ -14,7 +16,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -295,27 +299,42 @@ class Package(unittest.TestCase):
                'untracked': listed('untracked.md'), 'a link': listed('link.md'),
                'a surrogate': b'{"extra_files": ["\\ud800"]}'}
         good = listed('README.md', 'fixtures/host.json')
-        for case, data in [('good', good), *bad.items()]:
-            with self.subTest(case), tempfile.TemporaryDirectory(prefix='openwiz-release-json-') as temporary:
-                root = Path(temporary)
-                runtime_root(self, root)
-                folder = root / 'adapters/made-up'
-                (folder / 'fixtures').mkdir(parents=True)
-                for name in ('driver', 'schema.json', 'README.md', 'fixtures/host.json'):
-                    (folder / name).write_bytes(b'synthetic\n')
-                (folder / 'link.md').symlink_to('README.md')
-                (folder / 'release.json').write_bytes(data)
-                source = commit(root, 'skills', 'tools', 'adapters')
-                (folder / 'untracked.md').write_bytes(b'synthetic\n')
-                (folder / 'release.json').write_bytes(good)
-                result, output = collected(root, source)
-                if case == 'good':
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    continue
-                self.assertEqual((result.returncode, result.stderr), (1,
-                    'build-products: refused adapters/made-up/release.json: not {"extra_files": [...]} naming '
-                    'tracked regular files in its folder\n'))
-                self.assertFalse(output.exists())
+        with tempfile.TemporaryDirectory(prefix='openwiz-release-json-', dir=_fast_tmp_dir()) as temporary:
+            root = Path(temporary)
+            runtime_root(self, root)
+            folder = root / 'adapters/made-up'
+            (folder / 'fixtures').mkdir(parents=True)
+            for name in ('driver', 'schema.json', 'README.md', 'fixtures/host.json'):
+                (folder / name).write_bytes(b'synthetic\n')
+            (folder / 'link.md').symlink_to('README.md')
+            (folder / 'release.json').write_bytes(good)
+            commit(root, 'skills', 'tools', 'adapters')
+            (folder / 'untracked.md').write_bytes(b'synthetic\n')
+            binaries = root / 'bin'
+            binaries.mkdir()
+            for idx, (case, data) in enumerate([('good', good), *bad.items()]):
+                with self.subTest(case):
+                    (folder / 'release.json').write_bytes(data)
+                    for git_args in (['add', 'adapters/made-up/release.json'],
+                                     ['-c', 'user.name=Synthetic Builder', '-c', 'user.email=builder@example.invalid',
+                                      '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', case]):
+                        subprocess.run(['git', '-C', str(root), *git_args], check=True, capture_output=True)
+                    source = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+                    (folder / 'release.json').write_bytes(good)
+                    job = root / f'job-{idx}'
+                    job.mkdir()
+                    receipts = build(binaries, source, TARGETS[0], job)
+                    output = root / f'products-{idx}'
+                    args = collector(root, binaries, output, source, TARGETS[0], receipts)
+                    result = (subprocess.run(args, capture_output=True, text=True) if idx < 2
+                              else _run_collector_in_process(args))
+                    if case == 'good':
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        continue
+                    self.assertEqual((result.returncode, result.stderr), (1,
+                        'build-products: refused adapters/made-up/release.json: not {"extra_files": [...]} naming '
+                        'tracked regular files in its folder\n'))
+                    self.assertFalse(output.exists())
 
     def test_a_release_json_that_can_not_ship_a_driver_is_named(self):
         for folder, names, kind in (('made-up', ('schema.json',), 'file'), ('made-up', ('driver',), 'file'),
@@ -420,12 +439,12 @@ class Package(unittest.TestCase):
         self.assertTrue((release / '.git').is_dir(), 'Install the pinned WizSkills first: tools/wizskills/install.py')
         show = lambda *a: subprocess.check_output(['git', '-C', str(release), *a])
         roots = [p for p in show('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', 'contracts').decode().split('\0') if p]
-        with tempfile.TemporaryDirectory(prefix='openwiz-wizskills-products-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='openwiz-wizskills-products-', dir=_fast_tmp_dir()) as temporary:
             root = Path(temporary)
             binaries = root / 'bin'
             binaries.mkdir()
             runtime_root(self, root)
-            subprocess.run(['rm', '-rf', str(root / 'skills')], check=True)
+            shutil.rmtree(root / 'skills')
             shutil.copytree(release, root / '.wizskills', symlinks=True)
             os.symlink('.wizskills/skills', root / 'skills')
             (root / '.gitignore').write_bytes(b'/.wizskills/\n')
@@ -439,12 +458,9 @@ class Package(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = root / 'bundle'
-            result = subprocess.run([sys.executable, str(ROOT / 'tools/release/package.py'), '--products', str(output),
-                                     '--identity', str(output) + '.json', '--output', str(bundle)],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            _assemble_fast(output, str(output) + '.json', bundle)
             self.bound_and_installed(root, target, Path(str(output) + '.json'), bundle,
-                                     products=output, home=root / 'installed')
+                                     products=output, home=root / 'installed', fast_install=True)
             runtime = root / 'installed/current/runtime'
             host = subprocess.run([sys.executable, '-I', str(runtime / 'skills/launch-fleet/scripts/host.py')],
                                   cwd=root, capture_output=True, text=True, timeout=60, env={'PATH': os.environ['PATH']})
@@ -463,12 +479,14 @@ class Package(unittest.TestCase):
                   'kernel/driver-kit/kit.py',
                   'kernel/driver-kit/schema.json', 'kernel/records-kit/check.py', 'kernel/records.v1.md',
                   'kernel/driver-kit/hostkey.py', 'kernel/driver-kit/hosts.json')
-        with tempfile.TemporaryDirectory(prefix='openwiz-boat-pin-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='openwiz-boat-pin-', dir=_fast_tmp_dir()) as temporary, \
+                tempfile.TemporaryDirectory(prefix='openwiz-boat-install-') as install_tmp:
             root = Path(temporary)
+            install_home = Path(install_tmp) / 'installed'
             binaries = root / 'bin'
             binaries.mkdir()
             runtime_root(self, root)
-            subprocess.run(['rm', '-rf', str(root / 'skills')], check=True)
+            shutil.rmtree(root / 'skills')
             shutil.copytree(release, root / '.wizskills', symlinks=True)
             os.symlink('.wizskills/skills', root / 'skills')
             (root / '.gitignore').write_bytes(b'/.wizskills/\n')
@@ -484,17 +502,14 @@ class Package(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = root / 'bundle'
-            result = subprocess.run([sys.executable, str(ROOT / 'tools/release/package.py'), '--products', str(output),
-                                     '--identity', str(output) + '.json', '--output', str(bundle)],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            _assemble_fast(output, str(output) + '.json', bundle)
             self.bound_and_installed(root, target, Path(str(output) + '.json'), bundle,
-                                     products=output, home=root / 'installed')
-            installed = root / 'installed/current/runtime/adapters/boat/driver'
+                                     products=output, home=install_home, fast_install=True)
+            installed = install_home / 'current/runtime/adapters/boat/driver'
             boats = root / 'boat.json'
             env = {'HOME': str(root / 'home'), 'PATH': str(ROOT / 'adapters/boat/fixtures/bin') + os.pathsep
                    + os.environ['PATH'], 'FAKE_BOAT_STATE': str(boats), 'OPENWIZ_BOAT_STATE': str(root / 'state'),
-                   'OPENWIZ_BOAT_SETTLE': '1', 'KIT_TRACKER': str(root / 'tracker.json'),
+                   'OPENWIZ_BOAT_SETTLE': '0.05', 'KIT_TRACKER': str(root / 'tracker.json'),
                    'FAKE_BOAT_FAIL': 'exec'}
             (root / 'tracker.json').write_text(json.dumps({'record_authors': ['synthetic-author'], 'comments': []}))
             started = subprocess.run([str(installed), 'start'], input=json.dumps(
@@ -502,15 +517,15 @@ class Package(unittest.TestCase):
                  'model': 'synthetic'}), env=env, capture_output=True, text=True, timeout=120)
             self.assertNotIn('wizskills.lock', started.stdout + started.stderr)
             self.assertEqual(len(json.loads(boats.read_bytes())['sandboxes']), 1, started.stdout + started.stderr)
-            self.assertEqual((root / 'installed/current/runtime/wizskills.lock').read_bytes(),
+            self.assertEqual((install_home / 'current/runtime/wizskills.lock').read_bytes(),
                              (ROOT / 'wizskills.lock').read_bytes())
             (root / 'wizskills.lock').write_bytes((ROOT / 'wizskills.lock').read_bytes() + b'\n')
-            stale = subprocess.run(elsewhere(collector(root, binaries, output, source, target, receipts),
-                                             str(output) + '-stale'), capture_output=True, text=True)
+            stale = _run_collector_in_process(elsewhere(collector(root, binaries, output, source, target, receipts),
+                                                        str(output) + '-stale'))
             self.assertEqual(stale.returncode, 1, stale.stderr)
             self.assertFalse(Path(str(output) + '-stale').exists())
 
-    def bound_and_installed(self, root, target, identity_file, bundle, products=None, home=None):
+    def bound_and_installed(self, root, target, identity_file, bundle, products=None, home=None, fast_install=False):
         """#1148: the collected, packaged target's candidate artifact rows bind
         each package file's digest, and the bundle installs."""
         rows = root / (target + '-artifacts.json')
@@ -523,13 +538,22 @@ class Package(unittest.TestCase):
             {'name': name, 'role': role, 'target': target, 'bytes': (bundle / name).stat().st_size,
              'sha256': hashlib.sha256((bundle / name).read_bytes()).hexdigest()} for name, role in sorted(roles.items())]})
         manifest = bundle / f'openwiz-0.0.99-{target}.manifest.json'
-        installed = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'),
-            '--root', str(home or root / (target + '-installed')), '--manifest', str(manifest),
-            '--archive', str(bundle / f'openwiz-0.0.99-{target}.tar.gz'),
-            '--manifest-sha256', hashlib.sha256(manifest.read_bytes()).hexdigest(), '--target', target],
-            capture_output=True, text=True)
-        self.assertEqual(installed.returncode, 0, installed.stderr)
-        self.assertEqual(((home or root / (target + '-installed')) / 'current/runtime/openwiz-build.txt').read_bytes(),
+        install_root = home or root / (target + '-installed')
+        if fast_install:
+            import install as install_mod
+            with mock.patch.object(os, 'fsync', lambda _fd: None):
+                install_mod.install(
+                    manifest=str(manifest), archive=str(bundle / f'openwiz-0.0.99-{target}.tar.gz'),
+                    manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                    root=str(install_root), target=target)
+        else:
+            installed = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'),
+                '--root', str(install_root), '--manifest', str(manifest),
+                '--archive', str(bundle / f'openwiz-0.0.99-{target}.tar.gz'),
+                '--manifest-sha256', hashlib.sha256(manifest.read_bytes()).hexdigest(), '--target', target],
+                capture_output=True, text=True)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual((install_root / 'current/runtime/openwiz-build.txt').read_bytes(),
                          ((products or bundle.parent / (target + '-products')) / 'runtime/openwiz-build.txt').read_bytes())
         alias = bundle / f'openwiz-{target}.manifest.json'
         for name, data in ((alias.name, alias.read_bytes() + b' '), ('SHA256SUMS', b'')):
@@ -734,6 +758,39 @@ class Package(unittest.TestCase):
                 self.assertEqual(candidate.pin_reasons(body, work), [])
             self.assertTrue(seen)
             self.assertTrue(all(address is None and has_ssl for address, has_ssl in seen))
+
+
+def _fast_tmp_dir(min_bytes=64 * 1024 * 1024):
+    if sys.platform != 'linux' or not os.path.isdir('/dev/shm') or not os.access('/dev/shm', os.W_OK | os.X_OK):
+        return None
+    try:
+        return '/dev/shm' if shutil.disk_usage('/dev/shm').free >= min_bytes else None
+    except OSError:
+        return None
+
+
+def _assemble_fast(products, identity_file, output):
+    import package
+    real_gzip = gzip.GzipFile
+
+    def fast_gzip(*args, **kwargs):
+        kwargs.setdefault('compresslevel', 1)
+        return real_gzip(*args, **kwargs)
+
+    with mock.patch.object(package.gzip, 'GzipFile', fast_gzip):
+        package.assemble(Path(products), Path(identity_file), Path(output))
+
+
+def _run_collector_in_process(args):
+    import build_products
+    idx = next(i for i, a in enumerate(args) if a.endswith('build_products.py'))
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, 'argv', args[idx:]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = build_products.main()
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    return types.SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
 
 
 def runtime_root(case, root):

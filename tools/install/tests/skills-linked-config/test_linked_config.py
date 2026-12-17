@@ -275,7 +275,8 @@ def _worker_count(task_count, workers=None):
 
 def _run_one_test(run_id, test_id):
     cls, method = _PARALLEL_RUNS[run_id][test_id]
-    res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.TestSuite([cls(method)]))
+    with mock.patch.object(os, 'fsync', lambda _fd: None):
+        res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.TestSuite([cls(method)]))
     return (test_id, res.testsRun, res.wasSuccessful(), [(str(t), r) for t, r in res.skipped],
             [(str(t), tb) for t, tb in res.failures], [(str(t), tb) for t, tb in res.errors],
             [str(t) for t in res.unexpectedSuccesses])
@@ -292,25 +293,39 @@ def run_parallel(target, *, verbosity=2, workers=None, stream=None):
     count = _worker_count(len(ids), workers)
     if (count <= 1 or sys.platform != 'linux' or 'fork' not in multiprocessing.get_all_start_methods()
             or threading.active_count() != 1 or multiprocessing.current_process().daemon):
-        res = unittest.TextTestRunner(stream=out, verbosity=verbosity).run(suite)
+        with mock.patch.object(os, 'fsync', lambda _fd: None):
+            res = unittest.TextTestRunner(stream=out, verbosity=verbosity).run(suite)
         return 0 if res.wasSuccessful() and res.testsRun == len(ids) else 1
     started, total_run, completed, all_ok = time.monotonic(), 0, set(), True
     all_failures, all_errors, all_skipped, all_unexpected = [], [], [], []
+    pooled_ids = [tid for tid in ids if not issubclass(cases[tid][0], skills.Isolation)]
+    serial_ids = [tid for tid in ids if issubclass(cases[tid][0], skills.Isolation)]
     run_id = next(_PARALLEL_SEQ)
     _PARALLEL_RUNS[run_id] = cases
+
+    def record(got_id, ran, ok, skipped, failures, errors, unexpected):
+        nonlocal total_run, all_ok
+        completed.add(got_id); total_run += ran; all_ok = all_ok and ok
+        all_failures.extend(failures); all_errors.extend(errors)
+        all_skipped.extend(skipped); all_unexpected.extend(unexpected)
+        out.write('.' if ok and not skipped else ('s' if ok else ('E' if errors else 'F'))); out.flush()
+
     try:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=count, mp_context=multiprocessing.get_context('fork')) as pool:
-            futures = {pool.submit(_run_one_test, run_id, tid): tid for tid in ids}
-            for fut in concurrent.futures.as_completed(futures):
-                tid = futures[fut]
-                try:
-                    got_id, ran, ok, skipped, failures, errors, unexpected = fut.result()
-                except Exception as exc:
-                    all_ok = False; all_errors.append((tid, f'{type(exc).__name__}: {exc}\n')); continue
-                completed.add(got_id); total_run += ran; all_ok = all_ok and ok
-                all_failures.extend(failures); all_errors.extend(errors)
-                all_skipped.extend(skipped); all_unexpected.extend(unexpected)
-                out.write('.' if ok and not skipped else ('s' if ok else ('E' if errors else 'F'))); out.flush()
+        if pooled_ids:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(count, len(pooled_ids)),
+                                                        mp_context=multiprocessing.get_context('fork')) as pool:
+                futures = {pool.submit(_run_one_test, run_id, tid): tid for tid in pooled_ids}
+                for fut in concurrent.futures.as_completed(futures):
+                    tid = futures[fut]
+                    try:
+                        record(*fut.result())
+                    except Exception as exc:
+                        all_ok = False; all_errors.append((tid, f'{type(exc).__name__}: {exc}\n'))
+        for tid in serial_ids:
+            try:
+                record(*_run_one_test(run_id, tid))
+            except Exception as exc:
+                all_ok = False; all_errors.append((tid, f'{type(exc).__name__}: {exc}\n'))
     finally:
         _PARALLEL_RUNS.pop(run_id, None)
     out.write('\n')

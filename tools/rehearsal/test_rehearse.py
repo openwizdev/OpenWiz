@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import atexit
 import concurrent.futures
 import contextlib
 import hashlib
@@ -43,6 +44,55 @@ sys.path.insert(0, str(HERE))
 import rehearse
 
 
+_EXEC_SHM = ...
+_GOOD_PACKAGE = None
+_GOOD_PACKAGE_PID = None
+
+
+def _exec_shm_dir(min_bytes=768 * 1024 * 1024):
+    global _EXEC_SHM
+    if _EXEC_SHM is not ...:
+        return _EXEC_SHM
+    _EXEC_SHM = None
+    if sys.platform != 'linux' or not os.path.isdir('/dev/shm') or not os.access('/dev/shm', os.W_OK | os.X_OK):
+        return None
+    try:
+        if shutil.disk_usage('/dev/shm').free < min_bytes:
+            return None
+        with tempfile.TemporaryDirectory(prefix='rehearse-shm-probe-', dir='/dev/shm') as probe_dir:
+            probe = Path(probe_dir) / 'probe.sh'
+            probe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            probe.chmod(0o700)
+            if subprocess.run([str(probe)], capture_output=True, timeout=10).returncode == 0:
+                _EXEC_SHM = '/dev/shm'
+    except (OSError, subprocess.SubprocessError):
+        _EXEC_SHM = None
+    return _EXEC_SHM
+
+
+def _cleanup_good_package():
+    global _GOOD_PACKAGE, _GOOD_PACKAGE_PID
+    if _GOOD_PACKAGE is not None and _GOOD_PACKAGE_PID == os.getpid():
+        shutil.rmtree(_GOOD_PACKAGE[0], ignore_errors=True)
+        _GOOD_PACKAGE = None
+        _GOOD_PACKAGE_PID = None
+
+
+atexit.register(_cleanup_good_package)
+
+
+def _good_package():
+    global _GOOD_PACKAGE, _GOOD_PACKAGE_PID
+    if _GOOD_PACKAGE is None:
+        root = Path(tempfile.mkdtemp(prefix='rehearse-good-pkg-', dir=_exec_shm_dir())).resolve()
+        skills = root / 'skills'
+        shutil.copytree(SKILLS, skills, symlinks=False)
+        archive = release.build(root / 'run', skills, source=SOURCE, target=TARGET)
+        _GOOD_PACKAGE = (root, skills, archive)
+        _GOOD_PACKAGE_PID = os.getpid()
+    return _GOOD_PACKAGE
+
+
 def caller_env():
     return {k: v for k, v in os.environ.items() if not rehearse.SECRET.fullmatch(k)}
 
@@ -51,20 +101,36 @@ def caller_env():
 class Rehearse(unittest.TestCase):
     def setUp(self):
         self.assertTrue((SKILLS / 'install/SKILL.md').is_file(), 'run tools/wizskills/install.py first')
-        self.work = Path(tempfile.mkdtemp(prefix='rehearse-test-')).resolve()
+        self.work = Path(tempfile.mkdtemp(prefix='rehearse-test-', dir=_exec_shm_dir())).resolve()
         self.addCleanup(shutil.rmtree, self.work, True)
 
     def rehearse(self, planted=None, env=None):
-        skills = self.work / 'skills'
-        shutil.copytree(SKILLS, skills, symlinks=False)
-        if planted == 'dry-run-writes':
-            release.plant_skill(skills)
-        archive = release.build(self.work / 'run', skills, source=SOURCE, target=TARGET, planted=planted)
+        if planted is None:
+            _, skills, archive = _good_package()
+        elif planted == 'flipped-archive-byte':
+            _, skills, good_archive = _good_package()
+            packages = self.work / 'packages'
+            shutil.copytree(good_archive.parent, packages)
+            archive = packages / good_archive.name
+            data = bytearray(archive.read_bytes())
+            data[len(data) // 2] ^= 1
+            archive.write_bytes(bytes(data))
+        else:
+            skills = self.work / 'skills'
+            shutil.copytree(SKILLS, skills, symlinks=False)
+            if planted == 'dry-run-writes':
+                release.plant_skill(skills)
+            archive = release.build(self.work / 'run', skills, source=SOURCE, target=TARGET, planted=planted)
         output = self.work / 'rehearsal.json'
+        run_env = caller_env() if env is None else dict(env)
+        if _exec_shm_dir() is not None:
+            tmp = self.work / 'tmp'
+            tmp.mkdir(exist_ok=True)
+            run_env['TMPDIR'] = str(tmp)
         done = subprocess.run([sys.executable, '-I', str(RUNNER), '--assets', str(archive.parent),
                                '--target', TARGET, '--version', '0.0.99', '--source', SOURCE,
                                '--checkout', str(ROOT), '--skills', str(skills), '--output', str(output)],
-                              capture_output=True, text=True, env=caller_env() if env is None else env, timeout=600)
+                              capture_output=True, text=True, env=run_env, timeout=600)
         receipt = json.loads(output.read_text()) if output.exists() else None
         return done, receipt, archive
 
@@ -102,9 +168,7 @@ class Rehearse(unittest.TestCase):
         tools.mkdir()
         (tools / 'boat').write_text('#!/bin/sh\nexit 0\n')
         (tools / 'boat').chmod(0o755)
-        skills = self.work / 'skills'
-        shutil.copytree(SKILLS, skills, symlinks=False)
-        archive = release.build(self.work / 'run', skills, source=SOURCE, target=TARGET)
+        _, skills, archive = _good_package()
         output = self.work / 'rehearsal.json'
         err = io.StringIO()
         with mock.patch.object(rehearse, 'ALLOWED', rehearse.ALLOWED + ('boat',)), \
@@ -167,6 +231,15 @@ class ParallelRunner(unittest.TestCase):
 
 
 _PARALLEL_RUNS, _PARALLEL_SEQ = {}, itertools.count(1)
+_SLOW_FIRST = (
+    'test_good_package_passes_every_step',
+    'test_planted_break_dry_run_writes',
+    'test_planted_break_setup_needs_cloudroom',
+    'test_planted_break_other_commit_identity',
+    'test_planted_break_other_version_manifest',
+    'test_planted_break_calls_cargo',
+)
+_SLOW_RANK = {name: index for index, name in enumerate(_SLOW_FIRST)}
 
 
 def _iter_tests(suite):
@@ -199,7 +272,8 @@ def _run_one_test(run_id, test_id):
 def run_parallel(target, *, verbosity=2, workers=None, stream=None):
     out = stream if stream is not None else sys.stderr
     suite = target if isinstance(target, unittest.TestSuite) else unittest.defaultTestLoader.loadTestsFromModule(target)
-    cases = {t.id(): (type(t), t._testMethodName) for t in sorted(_iter_tests(suite), key=lambda x: x.id())}
+    tests = sorted(_iter_tests(suite), key=lambda x: (_SLOW_RANK.get(x._testMethodName, len(_SLOW_FIRST)), x.id()))
+    cases = {t.id(): (type(t), t._testMethodName) for t in tests}
     ids = list(cases)
     if not ids:
         out.write('Ran 0 tests in 0.000s\n\nOK\n')
@@ -209,6 +283,8 @@ def run_parallel(target, *, verbosity=2, workers=None, stream=None):
             or threading.active_count() != 1 or multiprocessing.current_process().daemon):
         res = unittest.TextTestRunner(stream=out, verbosity=verbosity).run(suite)
         return 0 if res.wasSuccessful() and res.testsRun == len(ids) else 1
+    if TARGET and (SKILLS / 'install/SKILL.md').is_file() and any(issubclass(cls, Rehearse) for cls, _ in cases.values()):
+        _good_package()
     started, total_run, completed, all_ok = time.monotonic(), 0, set(), True
     all_failures, all_errors, all_skipped, all_unexpected = [], [], [], []
     run_id = next(_PARALLEL_SEQ)
