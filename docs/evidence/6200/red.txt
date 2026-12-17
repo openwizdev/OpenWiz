@@ -49,3 +49,25 @@ failures:
 test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.00s
 
 error: test failed, to rerun pass `-p openwiz-core --lib`
+
+cargo test --locked -p openwiz-core --lib update::tests::first_sentence
+running 1 test
+test update::tests::first_sentence_keeps_version_dots ... FAILED
+
+failures:
+
+---- update::tests::first_sentence_keeps_version_dots stdout ----
+
+thread 'update::tests::first_sentence_keeps_version_dots' panicked at crates/core/src/update.rs:242:9:
+assertion `left == right` failed
+  left: Some("Fixed setup in 0.1.10. More details.")
+ right: Some("Fixed setup in 0.1.10.")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    update::tests::first_sentence_keeps_version_dots
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p openwiz-core --lib`

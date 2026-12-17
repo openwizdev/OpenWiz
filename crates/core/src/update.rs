@@ -237,6 +237,12 @@ mod tests {
     }
 
     #[test]
+    fn first_sentence_keeps_version_dots() {
+        let notes = "## Changes\n- Fixed setup in 0.1.10. More details.";
+        assert_eq!(first_changelog_line(notes), Some("Fixed setup in 0.1.10."));
+    }
+
+    #[test]
     fn strict_report_shape_and_reasons() {
         let good: Value = serde_json::from_slice(fixture!("verified")).unwrap();
         let failed: Value = serde_json::from_slice(fixture!("bad-checksum")).unwrap();
