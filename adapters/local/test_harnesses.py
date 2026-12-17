@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor
-import contextlib, importlib.machinery, importlib.util, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, contextlib, importlib.machinery, importlib.util, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 sys.dont_write_bytecode = True
 USAGE = '''usage: test_harnesses.py            the planted rows, then every row in adapters/local/harnesses/
@@ -196,6 +196,25 @@ def effort_cell(said):
     return '`%s <level>`, for %s' % (flags[0][0], ' and '.join([', '.join(words[:-1])] * (len(words) > 1) + words[-1:]))
 
 
+_stubs = None
+_stubs_lock = threading.Lock()
+
+
+def shared_stubs():
+    global _stubs
+    with _stubs_lock:
+        if _stubs is not None:
+            return _stubs
+        stubs = tempfile.mkdtemp(prefix='row-stubs-')
+        atexit.register(shutil.rmtree, stubs, ignore_errors=True)
+        for stub in STUBS:
+            with open(os.path.join(stubs, stub), 'w') as f:
+                f.write('#!/bin/sh\necho "stub: %s is a no-op stub; no real agent CLI runs here" >&2\nexit 1\n' % stub)
+            os.chmod(os.path.join(stubs, stub), 0o700)
+        _stubs = stubs
+        return stubs
+
+
 class ThrowawayMachine:
 
     def __init__(self, rows, name, program=None, fake=None, mode=None, names=(), clone_says=None):
@@ -211,10 +230,9 @@ class ThrowawayMachine:
         stubs, binary, repo = (os.path.join(self.folder, d) for d in ('stubs', 'bin', 'repos/example/site/docs/agents'))
         for d in (stubs, binary, repo):
             os.makedirs(d, mode=0o700)
+        shared = shared_stubs()
         for stub in STUBS:
-            with open(os.path.join(stubs, stub), 'w') as f:
-                f.write('#!/bin/sh\necho "stub: %s is a no-op stub; no real agent CLI runs here" >&2\nexit 1\n' % stub)
-            os.chmod(os.path.join(stubs, stub), 0o700)
+            os.symlink(os.path.join(shared, stub), os.path.join(stubs, stub))
         if program:
             with open(os.path.join(binary, program), 'w') as f:
                 f.write('#!%s -I\n' % sys.executable + CALLS % (self.folder, fake))
@@ -424,7 +442,7 @@ def check_turns(env, row):
         raise Fail('daemon', 'the fake started a background process, but the row declares none')
     if row['daemon'] != 'none' and not daemons:
         raise Fail('daemon', 'the row declares a background process, but its fake started none')
-    if not until(lambda: all(since(pid) != at for pid, at in daemons)):
+    if not until(lambda: all(since(pid) != at for pid, at in daemons), wait=1):
         raise Fail('daemon', 'the background process the row declares still runs after stop')
 
 
@@ -467,7 +485,7 @@ def check_commands(env, row):
 def check_signed_out(env, row):
     if not row.get('signed_out'):
         return
-    code, out = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='2')
+    code, out = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='1')
     if not (code == 1 and kit.invalid(out, ERROR) is None and 'the harness is not signed in' in out['error'] and
             row['login_command'] in out['next']):
         raise Fail('signed_out', "a signed-out first turn did not fail start with 'the harness is not signed in' "
@@ -480,7 +498,7 @@ def check_login_env(env, row):
     # PRIVACY: a canary value under the row's login_env must reach the CLI only through the environment it inherits.
     name, value = row['login_env'], 'synthetic-canary-0000-2918'
     want = 'sign in with %s, or set %s for %s yourself, then start again' % (row['login_command'], name, row['program'])
-    code, said = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='2', **{name: value})
+    code, said = env.start(FAKE_CLI_SIGNED_OUT='1', OPENWIZ_LOCAL_SETTLE='1', **{name: value})
     if not (said.get('next') == want or said.get('next', '').startswith(want + '; ')):
         raise Fail('login_env', 'a signed-out first turn\'s next does not name both sign-in routes: ' + want)
     before = len(env.records())
@@ -544,7 +562,15 @@ def test_row_failure_detail(returncode, stdout, stderr, limit=400):
     return 'it failed (exit %d): %s' % (returncode, excerpt)
 
 
-def check(rows, name):
+def check_script(folder):
+    test = os.path.join(folder, 'test_row.py')
+    if os.path.exists(test):
+        p = subprocess.run([sys.executable, '-I', test], cwd=folder, capture_output=True, text=True, timeout=600)
+        if p.returncode:
+            raise Fail('test_row.py', test_row_failure_detail(p.returncode, p.stdout, p.stderr))
+
+
+def check(rows, name, include_script=True):
     try:
         folder, row = check_row(rows, name)
         fake = check_folder(folder, row)
@@ -560,11 +586,8 @@ def check(rows, name):
             check_commands(env, row)
             check_signed_out(env, row)
             check_effort(env, row)
-        test = os.path.join(folder, 'test_row.py')
-        if os.path.exists(test):
-            p = subprocess.run([sys.executable, '-I', test], cwd=folder, capture_output=True, text=True, timeout=600)
-            if p.returncode:
-                raise Fail('test_row.py', test_row_failure_detail(p.returncode, p.stdout, p.stderr))
+        if include_script:
+            check_script(folder)
         return 'pass %s: %s' % (name, GOOD)
     except Fail as e:
         return 'fail %s: %s' % (name, ': '.join(x for x in e.args if x))
@@ -931,43 +954,44 @@ def test_row_failures_surface_output(planted):
     return all(want(got) for got, want in checks)
 
 
-def slow_woken_row_tests_wait_before_stop(planted):
-    specs = (
-        ('goose', "if '--resume' in sys.argv:\n    time.sleep(0.25)\n"),
-        ('oz', "if '--conversation' in sys.argv:\n    time.sleep(0.25)\n"),
-        ('sculpt', "if len(sys.argv) > 2 and sys.argv[2] == 'send':\n    time.sleep(0.25)\n"),
-    )
-    for name, delay in specs:
-        src = os.path.join(ROWS, name)
-        with tempfile.TemporaryDirectory(prefix='slow-row-') as root:
-            with open(os.path.join(root, 'test_harnesses.py'), 'w') as f:
-                f.write("import importlib.machinery, importlib.util, sys\n"
-                        "_s = importlib.util.spec_from_loader('test_harnesses', "
-                        "importlib.machinery.SourceFileLoader('test_harnesses', %r))\n"
-                        "_m = importlib.util.module_from_spec(_s)\n"
-                        "sys.modules[__name__] = _m\n"
-                        "_s.loader.exec_module(_m)\n" % os.path.join(HERE, 'test_harnesses.py'))
-            os.symlink(FIXTURES, os.path.join(root, 'fixtures'))
-            harnesses = os.path.join(root, 'harnesses')
-            os.mkdir(harnesses)
-            dst = os.path.join(harnesses, name)
-            shutil.copytree(src, dst)
-            fake = os.path.join(dst, 'fake')
-            with open(fake) as f:
-                source = f.read()
-            delayed = source.replace('import fake_cli', 'import time, fake_cli\n' + delay, 1)
-            if delayed == source:
-                return False
-            with open(fake, 'w') as f:
-                f.write(delayed)
-            p = subprocess.run([sys.executable, '-I', os.path.join(dst, 'test_row.py')], cwd=dst,
-                               capture_output=True, text=True, timeout=60)
-            if p.returncode != 0:
-                return False
+SLOW_WOKEN = (
+    ('goose', "if '--resume' in sys.argv:\n    time.sleep(0.25)\n"),
+    ('oz', "if '--conversation' in sys.argv:\n    time.sleep(0.25)\n"),
+    ('sculpt', "if len(sys.argv) > 2 and sys.argv[2] == 'send':\n    time.sleep(0.25)\n"),
+)
+
+
+def slow_woken_row_tests_wait_before_stop(name, delay):
+    src = os.path.join(ROWS, name)
+    with tempfile.TemporaryDirectory(prefix='slow-row-') as root:
+        with open(os.path.join(root, 'test_harnesses.py'), 'w') as f:
+            f.write("import importlib.machinery, importlib.util, sys\n"
+                    "_s = importlib.util.spec_from_loader('test_harnesses', "
+                    "importlib.machinery.SourceFileLoader('test_harnesses', %r))\n"
+                    "_m = importlib.util.module_from_spec(_s)\n"
+                    "sys.modules[__name__] = _m\n"
+                    "_s.loader.exec_module(_m)\n" % os.path.join(HERE, 'test_harnesses.py'))
+        os.symlink(FIXTURES, os.path.join(root, 'fixtures'))
+        harnesses = os.path.join(root, 'harnesses')
+        os.mkdir(harnesses)
+        dst = os.path.join(harnesses, name)
+        shutil.copytree(src, dst)
+        fake = os.path.join(dst, 'fake')
+        with open(fake) as f:
+            source = f.read()
+        delayed = source.replace('import fake_cli', 'import time, fake_cli\n' + delay, 1)
+        if delayed == source:
+            return False
+        with open(fake, 'w') as f:
+            f.write(delayed)
+        p = subprocess.run([sys.executable, '-I', os.path.join(dst, 'test_row.py')], cwd=dst,
+                           capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            return False
     return True
 
 
-def check_driver(rows, pool):
+def driver_checks():
     checks = [("a broken row's D3 error names its row file and fits the error schema: a row folder with no row.json, "
               "a harness that is not a string, and a 60-character harness with a missing field",
               broken_rows_name_their_file),
@@ -1006,27 +1030,18 @@ def check_driver(rows, pool):
     if os.path.isdir('/proc/self'):
         checks.append(("a row's env and effort setting reach only the harness, never the turn's supervisor",
                       supervisor_keeps_the_drivers_environment))
-    patch_driver = {precheck_that_cannot_run_is_refused, row_commands_keep_the_drivers_environment,
-                    row_command_ended_when_its_watch_fails}
+    return checks
 
-    def run(test):
-        try:
-            return test(rows)
-        except Exception:
-            return False
 
-    independent = [test for _, test in checks if test not in patch_driver]
-    wakes = pool.submit(check_wakes, rows)
-    results = dict(zip(independent, pool.map(run, independent)))
+PATCH_DRIVER = {precheck_that_cannot_run_is_refused, row_commands_keep_the_drivers_environment,
+                row_command_ended_when_its_watch_fails}
+
+
+def run_driver(test, *args):
     try:
-        extra = wakes.result()
+        return test(*args)
     except Exception:
-        extra = [('wake checks raised an exception', False)]
-    for _, test in checks:
-        if test in patch_driver:
-            results[test] = run(test)
-    found = [(what, results[test]) for what, test in checks] + extra
-    return ['%s driver: %s' % ('pass' if ok else 'fail', what) for what, ok in found]
+        return False
 
 
 def check_wakes(rows):
@@ -1052,23 +1067,46 @@ def check_wakes(rows):
     return found
 
 
-def check_rows(pool, rows, names):
-    def run(name):
-        try:
-            return check(rows, name)
-        except Exception:
-            return 'fail %s: check raised an exception' % name
+def run_row(rows, name, include_script=True):
+    try:
+        return check(rows, name, include_script)
+    except Exception:
+        return 'fail %s: check raised an exception' % name
 
-    return pool.map(run, names)
+
+def row_result(name, core, script):
+    line = core.result()
+    try:
+        script.result()
+    except Fail as e:
+        if line.startswith('pass '):
+            return 'fail %s: %s' % (name, ': '.join(e.args))
+    except Exception:
+        if line.startswith('pass '):
+            return 'fail %s: check raised an exception' % name
+    return line
 
 
 def folders(rows):
     return sorted(d for d in os.listdir(rows) if os.path.isdir(os.path.join(rows, d))) if os.path.isdir(rows) else []
 
 
+def _available_cpus():
+    detected = os.cpu_count() or 1
+    try:
+        with open('/sys/fs/cgroup/cpu.max') as limit:
+            quota, period = limit.read().split()[:2]
+        if quota != 'max' and int(period) > 0:
+            detected = min(detected, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return detected
+
+
 def main(argv):
     options = dict(zip(argv[::2], argv[1::2]))
-    default = min(4, max(1, os.cpu_count() or 1))
+    cpus = _available_cpus()
+    default = min(4, cpus)
     jobs = options.get('--jobs', os.environ.get('OPENWIZ_HARNESS_JOBS', str(default)))
     try:
         workers = int(jobs) if jobs.isascii() and jobs.isdecimal() else 0
@@ -1077,10 +1115,10 @@ def main(argv):
     if len(options) * 2 != len(argv) or options.keys() - {'--rows', '--jobs'} or workers < 1:
         print(USAGE, file=sys.stderr)
         return 2
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=min(workers, cpus)) as pool:
         if '--rows' in options:
             rows = options['--rows']
-            lines = list(check_rows(pool, os.path.abspath(rows), folders(rows)))
+            lines = list(pool.map(lambda name: run_row(os.path.abspath(rows), name), folders(rows)))
             print('\n'.join(lines))
             return 1 if any(x.startswith('fail ') for x in lines) else 0
         return check_all(pool)
@@ -1092,17 +1130,39 @@ def check_all(pool):
         print('unexpected: fixtures/rows holds other rows than the planted ones')
         ok = False
     names = sorted(PLANTED)
-    for name, got in zip(names, check_rows(pool, planted, names)):
+    rows = folders(ROWS)
+    checks = driver_checks()
+    results = {test: run_driver(test, planted) for _, test in checks if test in PATCH_DRIVER}
+
+    slow = [pool.submit(run_driver, slow_woken_row_tests_wait_before_stop, *spec) for spec in SLOW_WOKEN]
+    heavy = {'sculpt', 'crush', 'vibe', 'qwen', 'kimi', 'kiro-cli', 'goose', 'oz'}
+    scripts = {name: pool.submit(check_script, os.path.join(ROWS, name))
+               for name in sorted(rows, key=lambda n: n not in heavy)}
+    wakes = pool.submit(check_wakes, planted)
+    cores = {name: pool.submit(run_row, ROWS, name, False) for name in rows}
+    independent = {test: pool.submit(run_driver, test, planted) for _, test in checks
+                   if test not in PATCH_DRIVER and test is not slow_woken_row_tests_wait_before_stop}
+    planted_rows = {name: pool.submit(run_row, planted, name)
+                    for name in sorted(names, key=lambda n: n != 'daemon-survives' and not PLANTED[n].startswith('pass '))}
+
+    for name in names:
+        got = planted_rows[name].result()
         print(got)
         if got != PLANTED[name]:
             print('unexpected: planted row %s should give: %s' % (name, PLANTED[name]))
             ok = False
-    for line in check_driver(planted, pool):
-        print(line)
-        ok = ok and line.startswith('pass ')
-    rows = folders(ROWS)
+    results.update((test, future.result()) for test, future in independent.items())
+    results[slow_woken_row_tests_wait_before_stop] = all([future.result() for future in slow])
+    try:
+        extra = wakes.result()
+    except Exception:
+        extra = [('wake checks raised an exception', False)]
+    for what, passed in [(what, results[test]) for what, test in checks] + extra:
+        print('%s driver: %s' % ('pass' if passed else 'fail', what))
+        ok = ok and passed
     print('rows in adapters/local/harnesses: %s' % (', '.join(rows) or 'none yet'))
-    for line in check_rows(pool, ROWS, rows):
+    for name in rows:
+        line = row_result(name, cores[name], scripts[name])
         print(line)
         ok = ok and line.startswith('pass ')
     return 0 if ok else 1
