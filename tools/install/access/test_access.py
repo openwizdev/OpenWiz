@@ -33,6 +33,13 @@ class Access(unittest.TestCase):
         self.provider.owner_report = lambda: {'schema': 'openwiz.setup.v1', 'operations': access.store.Store(str(self.state)).read()['operations']}
         self.save()
 
+    def test_default_credentials_reuse_signatures_only(self):
+        with patch("builtins.pow", wraps=pow) as sign:
+            again = credentials()
+        self.assertEqual(sign.call_count, 0)
+        self.assertEqual(again, self.secrets)
+        self.assertIsNot(again, self.secrets)
+
     def tearDown(self):
         self.temp.cleanup()
 
