@@ -406,6 +406,69 @@ fn market_search_accepts_producer_shape_maps_harnesses_and_detects_github_proofs
         );
     }
 
+    // Package driver IDs can differ from the executable the adapter looks up.
+    let drivers = sandbox.0.join("driver bin");
+    fs::create_dir(&drivers).unwrap();
+    let driver_probe = FakeProbe {
+        path_env: drivers.clone().into_os_string(),
+        gh_auth: GithubAuth::Yes,
+        gh_calls: AtomicUsize::new(0),
+    };
+    let mut mismatches = Vec::new();
+    for installed in [true, false] {
+        for exe in ["sprite", "gh"] {
+            let path = drivers.join(exe);
+            if installed {
+                place::place_script(&path, "#!/bin/sh\nexit 1\n");
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        for (id, driver, command) in [
+            ("fly-sprites", "sprites", "sprite"),
+            ("codespaces", "codespaces", "gh"),
+        ] {
+            let mut listing = json!({
+                "id": id, "name": id, "summary": "Sandbox driver.",
+                "tags": ["driver"], "url": "https://example.invalid/driver",
+                "plugs_into": "OpenWiz driver v1", "publisher": "synthetic-owner",
+                "stage": "available", "status": "listed"
+            });
+            for packaged in [false, true] {
+                if packaged {
+                    listing["package"] = json!({"driver": driver});
+                }
+                let mut index: Value = serde_json::from_str(&producer_index).unwrap();
+                index["listings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(listing.clone());
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                assert_eq!(
+                    market::run_with(
+                        &os_args(&["search", id, "--json"]),
+                        &FakeSource::ok(&index.to_string()),
+                        &driver_probe,
+                        &mut out,
+                        &mut err,
+                    ),
+                    0
+                );
+                let doc: Value = serde_json::from_slice(&out).unwrap();
+                let hit = &doc["hits"][0];
+                assert_eq!(hit["id"], id);
+                let fit = &hit["local_fit"];
+                let expected = if installed { "yes" } else { "no" };
+                if fit["command"] != command || fit["on_path"] != expected {
+                    mismatches.push(format!(
+                        "{id} packaged={packaged} expected {command} {expected}, got {fit}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
     for bad_need in ["lint\n", "\tlint", "lint\r", "li\x00nt"] {
         assert!(
             market::parse(&os_args(&["search", bad_need])).is_err(),
