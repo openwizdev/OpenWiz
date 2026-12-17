@@ -1,0 +1,14 @@
+.F
+======================================================================
+FAIL: test_report (__main__.Contract.test_report)
+catches: a missing contract or one admitting the broken report alongside real rows.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "test_fixtures.py", line 27, in test_report
+    self.assertTrue(schema.is_file(), f"No schema to reject {broken}")
+AssertionError: False is not true : No schema to reject {'schema': 'openwiz.status.v1', 'read': {'state': 'incomplete'}, 'page': {'offset': 0, 'limit': 10, 'total': 'unknown'}, 'specs': []}
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=1)
