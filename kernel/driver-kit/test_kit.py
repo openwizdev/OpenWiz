@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1340,14 +1341,32 @@ class Kit(unittest.TestCase):
                                  r'then start a new run$')
         self.assertEqual(len(active), 1)
 
+    def no_proc_probe(self, driver, **kwargs):
+        python = os.path.join(self.folder, 'python3')
+        observed = os.path.join(self.folder, 'probe-delay')
+        with open(python, 'w') as f:
+            f.write('#!/bin/sh\n'
+                    'if [ "$1" = %s ]; then\n'
+                    '    sleep "${KIT_PROBE_DELAY:-0}" || exit 1\n'
+                    '    printf "%%s" "$KIT_PROBE_DELAY" > %s || exit 1\n'
+                    'fi\n'
+                    'exec %s "$@"\n' % (shlex.quote(os.path.join(FIXTURES, 'fake-harness')),
+                                        shlex.quote(observed), shlex.quote(os.path.join(NO_PROC, 'python3'))))
+        os.chmod(python, 0o700)
+        result = self.kit(driver, os.path.join(NO_PROC, 'python3'),
+                          PATH=os.pathsep.join((self.folder, NO_PROC, self.env['PATH'])),
+                          NO_PROC_PYTHON=sys.executable, **kwargs)
+        with open(observed) as f:
+            self.assertEqual(f.read(), '0.75', 'the no-proc harness needs time for ps to sample its command line')
+        return result
+
     def test_without_proc_as_on_macos_effort_on_a_command_line_is_seen(self):
         for name in ('effort', 'planted/effort-dropped'):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
                 lines = [x % EFFORT_WHY.get(name, '') if x.startswith('fail start') else x for x in EFFORT[name]]
-                code, out, err = self.kit(os.path.join(FIXTURES, name, 'driver'), os.path.join(NO_PROC, 'python3'),
-                                          PATH=NO_PROC + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)
+                code, out, err = self.no_proc_probe(os.path.join(FIXTURES, name, 'driver'))
                 self.assertEqual((code, out), (int(name != 'effort'), lines), err)
 
     def test_the_effort_flag_names_the_value_the_kit_sends(self):
@@ -1545,9 +1564,8 @@ class Kit(unittest.TestCase):
             with self.subTest(label):
                 self.tearDown()
                 self.setUp()
-                env = dict(extra_env, PATH=NO_PROC + os.pathsep + self.env['PATH'], NO_PROC_PYTHON=sys.executable)
                 wait = '2' if label == 'stop-leaves-run' else '8'
-                code, out, err = self.kit(driver, os.path.join(NO_PROC, 'python3'), wait=wait, **env)
+                code, out, err = self.no_proc_probe(driver, wait=wait, **extra_env)
                 self.assertEqual((code, out), want, err)
 
     def test_without_proc_as_on_macos_a_driver_whose_run_stays_in_the_kits_group_passes_all_five(self):
