@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,10 +29,8 @@ CANT = ("this host can't set effort: remove the effort for this harness in your 
 PR_SET_CHILD_SUBREAPER = 36
 CHILD_ENV_ALLOWED = {'HOME', 'PATH', 'LANG', 'LC_ALL', 'OPENWIZ_RUN', 'OPENWIZ_KIT_RUN'}
 
-
-def setUpModule():
-    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), 'the tests cannot keep the processes they start as their own')
+if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), 'the tests cannot keep the processes they start as their own')
 
 
 def children(pid):
@@ -209,13 +208,14 @@ class Hermes(unittest.TestCase):
             'pass token: no login or token passed through the driver']), p.stderr)
 
     def test_wake_resumes_the_session_its_start_reported(self):
-        for harness, skill in (('claude', 'claude-code'), ('codex', 'codex')):
+        for index, (harness, skill) in enumerate((('claude', 'claude-code'), ('codex', 'codex'))):
             with self.subTest(harness=harness):
                 code, out = self.driver('start', dict(REQUEST, harness=harness))
                 self.assertEqual(code, 0, out)
+                self.assertTrue(self.until(lambda: len(self.logged()) == 2 * index + 1), 'the first turn never began')
                 self.assertTrue(self.until(lambda: not self.alive(self.logged()[-1][0])), 'the first turn never ended')
                 self.assertEqual(self.driver('wake', out), (0, dict(out, woke=True)))
-                self.assertTrue(self.until(lambda: len(self.logged()) % 2 == 0), 'the wake started no turn')
+                self.assertTrue(self.until(lambda: len(self.logged()) == 2 * index + 2), 'the wake started no turn')
                 first, woken = self.logged()[-2:]
                 self.assertEqual((first[3], woken[3], woken[2]), ('first', 'woken', first[2]))
                 self.assertEqual(woken[4][woken[4].index('--resume') + 1], first[2])
@@ -293,11 +293,8 @@ class Hermes(unittest.TestCase):
                     owned.update(text.split())
                     return io.StringIO(text)
             return f
-        globals()['open'] = recording
-        try:
+        with unittest.mock.patch.dict(sys.modules[__name__].__dict__, {'open': recording}):
             found = self.ours()
-        finally:
-            del globals()['open']
         self.assertEqual(strays, [], 'cleanup read a process before it knew the process was ours')
         self.assertTrue({self.logged()[0][0], self.logged()[0][1]} <= set(found), 'cleanup missed the held turn')
 
