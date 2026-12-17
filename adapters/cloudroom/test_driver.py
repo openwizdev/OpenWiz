@@ -4,11 +4,15 @@ route the fleet's GitHub events use, and the refusals that keep a run from being
 
 Run: python3 -I adapters/cloudroom/test_driver.py   (Linux: the kit watches /proc)
 """
+from contextlib import ExitStack
+import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import signal
@@ -17,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,6 +35,8 @@ _spec = importlib.util.spec_from_loader('cloudroom_driver', importlib.machinery.
                                                                                                 DRIVER))
 driver = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(driver)
+SCHEMA = kit.load_schema()
+ROOM_CLI_PATH = os.path.join(HERE, 'fixtures', 'room-cli')
 
 TOKEN = 'gh' + 'p_' + 'Synthetic0Kit0Value' * 2 + '00'  # a token's shape, built here so no file holds one
 PROJECT, PARENT = 'prj_syn_0001', 'thr_syn_parent'
@@ -39,8 +46,28 @@ CANT = ("this host can't set effort: remove the effort for this harness in your 
 START = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': 'claude', 'model': 'Opus 5.5'}
 
 
+def _invoke(args, env, main, stdin=''):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with patch.dict(os.environ, env, clear=True), patch.multiple(
+            sys, argv=list(args), stdin=io.StringIO(stdin), stdout=stdout, stderr=stderr):
+        try:
+            main()
+            code = 0
+        except SystemExit as e:
+            code = e.code if e.code is not None else 0
+            if not isinstance(code, int):
+                print(code, file=stderr)
+                code = 1
+    return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
+
+
+def _run_room_cli_inproc(args, env):
+    return _invoke(args, env, lambda: runpy.run_path(ROOM_CLI_PATH, run_name='__main__'))
+
+
 class Driver(unittest.TestCase):
     def setUp(self):
+        self._may_have_procs = False
         self.folder, self.mark = tempfile.mkdtemp(), secrets.token_hex(8)
         self.log = os.path.join(self.folder, 'room.log')
         tracker = os.path.join(self.folder, 'tracker.json')
@@ -52,6 +79,15 @@ class Driver(unittest.TestCase):
                                                   os.path.join(KIT, 'fixtures')))
 
     def tearDown(self):
+        if not self._may_have_procs:
+            try:
+                with open(self.log + '.threads') as f:
+                    if not any(row['turns'] for row in json.load(f).values()):
+                        return
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
         for pid in filter(str.isdigit, os.listdir('/proc')):
             try:
                 with open('/proc/%s/environ' % pid, 'rb') as f:
@@ -64,15 +100,57 @@ class Driver(unittest.TestCase):
         self.tearDown()
         self.setUp()
 
-    def call(self, cmd, request, **env):
+    def call(self, cmd, request, *, real=False, **env):
         env = dict(self.env, **env)
         test_kit.no_real_harness(env['PATH'])
-        p = subprocess.run([sys.executable, DRIVER, cmd], input=json.dumps(request), env=env, capture_output=True,
-                           text=True, timeout=60)
+        if real or signal.getitimer(signal.ITIMER_REAL)[0]:
+            self._may_have_procs = True
+            p = subprocess.run([sys.executable, DRIVER, cmd], input=json.dumps(request), env=env, capture_output=True,
+                               text=True, timeout=60)
+        else:
+            p = self._call_inproc(cmd, request, env)
         out = json.loads(p.stdout)
-        schema = kit.load_schema()
-        self.assertIsNone(kit.invalid(out, schema['commands'][cmd]['output'] if p.returncode == 0 else schema['error']))
+        self.assertIsNone(kit.invalid(out, SCHEMA['commands'][cmd]['output'] if p.returncode == 0 else SCHEMA['error']))
         return p.returncode, out
+
+    def _call_inproc(self, cmd, request, env):
+        real_run, real_open = subprocess.run, os.open
+
+        def run(args, **kwargs):
+            if args[0] == 'room-cli':
+                path = shutil.which('room-cli', path=env['PATH'])
+                if path is None:
+                    raise FileNotFoundError('room-cli')
+                if os.path.realpath(path) == ROOM_CLI_PATH and 'FAKE_ROOM_HOLD' not in env:
+                    return _run_room_cli_inproc(args, env)
+            return real_run(args, **kwargs)
+
+        def tracked_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if flags & os.O_ACCMODE == os.O_RDONLY and os.fsdecode(path).endswith('.lock'):
+                stack.callback(os.close, fd)
+            return fd
+
+        expired = False
+
+        def timeout(*_):
+            nonlocal expired
+            expired = True
+            raise TimeoutError('driver call exceeded 60 seconds')
+
+        if isinstance(request, dict) and request.get('harness') == 'fake-harness':
+            self._may_have_procs = True
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(driver.subprocess, 'run', run))
+            stack.enter_context(patch.object(driver.os, 'open', tracked_open))
+            stack.enter_context(patch.multiple(driver, STATE=env['OPENWIZ_CLOUDROOM_STATE'],
+                                               credential_check=lambda: kit.holds_credential))
+            stack.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, timeout))
+            stack.callback(signal.alarm, 0)
+            signal.alarm(60)
+            p = _invoke([DRIVER, cmd], env, driver.main, json.dumps(request))
+        self.assertFalse(expired, 'driver call exceeded 60 seconds')
+        return p
 
     def calls(self):
         if not os.path.exists(self.log):
@@ -88,6 +166,7 @@ class Driver(unittest.TestCase):
                 self.kit(dict(self.env, FAKE_ROOM_HOST=host))
 
     def kit(self, env):
+        self._may_have_procs = True
         test_kit.no_real_harness(env['PATH'])
         p = subprocess.run([sys.executable, '-I', os.path.join(KIT, 'kit.py'), '--driver', DRIVER, '--repo',
                             'example/site', '--ticket', '7', '--harness', 'fake-harness', '--model', 'Synthetic 1',
@@ -178,7 +257,9 @@ class Driver(unittest.TestCase):
                             ('medium', {'FAKE_ROOM_MODELS': 'Synthetic plain table'}), ('Medium', {})):
             with self.subTest(effort=effort, env=env):
                 self.fresh()
-                code, out = self.call('start', dict(START, effort=effort), **env)
+                with patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as launches:
+                    code, out = self.call('start', dict(START, effort=effort), **env)
+                self.assertEqual(launches.call_count, 0, 'a refused lookup started a subprocess')
                 self.assertEqual(code, 1, out)
                 self.assertNotIn('Synthetic', json.dumps(out))
                 self.assertNotEqual(out['next'], CANT)
@@ -547,7 +628,9 @@ class Driver(unittest.TestCase):
     def test_a_stop_waits_for_a_wake_in_progress(self):
         # catches: a stop that archives the thread while a wake is still delivering to it, so the wake answers
         # woke for a run that has ended (the per-run lock).
-        code, out = self.call('start', START)
+        self._may_have_procs = True
+        code, out = self.call('start', START, real=True)
+        self.assertEqual(code, 0, out)
         hold = os.path.join(self.folder, 'hold')
         wake = subprocess.Popen([sys.executable, DRIVER, 'wake'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                 env=dict(self.env, FAKE_ROOM_HOLD=hold))
@@ -557,16 +640,23 @@ class Driver(unittest.TestCase):
             if os.path.exists(hold + '.held'):
                 break
             time.sleep(0.01)
+        with open(os.path.join(self.env['OPENWIZ_CLOUDROOM_STATE'], out['run'] + '.lock')) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = False
+            except BlockingIOError:
+                locked = True
         stop = subprocess.Popen([sys.executable, DRIVER, 'stop'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                 env=self.env)
         stop.stdin.write(json.dumps(out).encode())
         stop.stdin.close()
         try:  # without a lock the stop finishes now; with one it waits for the wake
-            stop.wait(3)
+            stop.wait(0.3)
         except subprocess.TimeoutExpired:
             pass
         open(hold, 'w').close()
         self.assertEqual([wake.wait(30), stop.wait(30)], [0, 0])
+        self.assertTrue(locked, 'wake did not hold the run lock during tell')
         self.assertEqual([c[1] for c in self.calls()], ['spawn', 'tell', 'told', 'archive'])
 
     def test_a_stop_that_could_not_save_keeps_the_run_unwakeable_once_writes_recover(self):
@@ -577,6 +667,11 @@ class Driver(unittest.TestCase):
         state = self.env['OPENWIZ_CLOUDROOM_STATE']
         code, out = self.call('start', START)
         self.assertEqual(code, 0, out)
+        other_code, other = self.call('start', START)
+        self.assertEqual(other_code, 0, other)
+        other_path = os.path.join(state, other['run'] + '.json')
+        with open(other_path, 'rb') as record:
+            before = record.read()
         os.chmod(state, 0o500)
         try:
             code, err = self.call('stop', out, FAKE_ROOM_REFUSE='archive')
@@ -588,6 +683,8 @@ class Driver(unittest.TestCase):
         self.assertNotIn('tell', [c[1] for c in self.calls()])
         self.assertEqual(self.call('stop', out), (0, dict(out, stopped=True)))
         self.assertEqual(self.calls()[-1], ['thread', 'archive', 'thr_syn_0001'])
+        with open(other_path, 'rb') as record:
+            self.assertEqual(record.read(), before)
 
     def test_a_stop_that_could_write_nothing_still_keeps_the_run_unwakeable(self):
         # catches: a stop whose state folder AND lock file both refuse writes, with the archive refused, leaving
