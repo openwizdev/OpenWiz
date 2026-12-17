@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
-from pathlib import Path
 import re
 import runpy
 import shutil
@@ -12,7 +13,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from functools import lru_cache
+from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -105,8 +109,27 @@ def run_gh(command, *, env, capture_output, text, stdin, timeout):
     return capture(command, env, fixture)
 
 
+@lru_cache(maxsize=1)
+def proof_module():
+    spec = importlib.util.spec_from_file_location('proof_under_test', TOOL)
+    proof = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, 'dont_write_bytecode', True):
+        spec.loader.exec_module(proof)
+    return proof
+
+
+def durable(test):
+    """Keep real filesystem barriers for persistence and recovery proofs."""
+    test.durable = True
+    return test
+
+
 class Proof(unittest.TestCase):
     def setUp(self):
+        if not getattr(getattr(self, self._testMethodName, None), 'durable', False):
+            sync = mock.patch('os.fsync', lambda fd: None)
+            sync.start()
+            self.addCleanup(sync.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix='proof-test-'))
         self.fake = self.tmp / 'fake'
         self.fake.mkdir()
@@ -138,11 +161,8 @@ class Proof(unittest.TestCase):
     def dispatch(self, command, env, via_subprocess=False):
         if via_subprocess or any(self.fake.glob('*.sleep')):
             return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
-        spec = importlib.util.spec_from_file_location('proof_under_test', TOOL)
-        proof = importlib.util.module_from_spec(spec)
-        with mock.patch.object(sys, 'dont_write_bytecode', True), mock.patch.object(subprocess, 'run', run_gh):
-            spec.loader.exec_module(proof)
-            return capture(command[3:], env, proof.main)
+        with mock.patch.object(subprocess, 'run', run_gh):
+            return capture(command[3:], env, proof_module().main)
 
     def calls(self):
         log = self.fake / 'log.jsonl'
@@ -314,6 +334,7 @@ class Proof(unittest.TestCase):
             self.assertNotIn(word, source)
         self.assertEqual(source.count("['gh', 'api', 'graphql'"), 1)
 
+    @durable
     def test_failed_read_keeps_existing_cards_and_other_files(self):
         self.standard()
         self.assertEqual(self.run_tool().returncode, 0)
@@ -504,6 +525,7 @@ class Proof(unittest.TestCase):
                 self.assertEqual('fleet merges: 1\n' in self.cards()[0], status.parse(body) is not None)
         self.assertIsNone(status.parse(NOTE.replace('step: opened', 'step: > opened')))
 
+    @durable
     def test_a_failed_second_write_keeps_the_saved_pair(self):
         self.standard()
         self.assertEqual(self.run_tool().returncode, 0)
@@ -550,6 +572,7 @@ class Proof(unittest.TestCase):
         self.assertIn('fleet merges: 1\n', self.cards()[1])
         self.assertEqual((folder / 'notes.txt').read_text(), 'mine')
 
+    @durable
     def test_an_interrupted_refresh_keeps_the_saved_pair(self):
         folder = self.state / 'setup' / 'proof'
         spec = importlib.util.spec_from_file_location('proof_under_test', TOOL)
@@ -598,6 +621,7 @@ class Proof(unittest.TestCase):
                 self.assertIn('fleet merges: 1\n', self.cards()[1])
                 self.assertEqual(sorted(p.name for p in folder.iterdir()), ['card.txt', 'notes.txt', 'redacted.txt'])
 
+    @durable
     def test_an_interrupt_after_the_pair_is_published_reports_it_saved(self):
         folder = self.state / 'setup' / 'proof'
         spec = importlib.util.spec_from_file_location('proof_under_test', TOOL)
@@ -824,5 +848,54 @@ def app_pr(number, day, approver=APP, noter=APP):
     return pr
 
 
+def worker_count():
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if quota != 'max':
+            available = min(available, int(quota) // int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(available, 8, int(os.environ.get('OPENWIZ_TEST_WORKERS') or 8)))
+
+
+def _case_ids(suite):
+    for case in suite:
+        if isinstance(case, unittest.TestSuite):
+            yield from _case_ids(case)
+        else:
+            yield case.id()
+
+
+def run_case(name):
+    suite = unittest.defaultTestLoader.loadTestsFromName(name)
+    log = io.StringIO()
+    result = unittest.TextTestRunner(stream=log).run(suite)
+    return result.testsRun == 1 and result.wasSuccessful() and not result.skipped, log.getvalue()
+
+
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = list(_case_ids(suite))
+    if not names or len(names) != len(set(names)):
+        raise RuntimeError('empty or duplicate test plan')
+    names.sort(key=lambda name: '.test_missing_gh_and_timeouts' not in name)
+    started = time.monotonic()
+    failures = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(names), worker_count()),
+                                                mp_context=multiprocessing.get_context('fork')) as pool:
+        for name, (ok, log) in zip(names, pool.map(run_case, names)):
+            if not ok:
+                failures.append((name, log))
+            print('.' if ok else 'F', end='', file=sys.stderr, flush=True)
+    for name, log in failures:
+        print(f'\n{name}\n{log}', file=sys.stderr)
+    print(f'\nRan {len(names)} tests in {time.monotonic() - started:.3f}s\n', file=sys.stderr)
+    print(f'FAILED (failures={len(failures)})' if failures else 'OK', file=sys.stderr)
+    return int(bool(failures))
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and sys.platform == 'linux' and 'fork' in multiprocessing.get_all_start_methods():
+        sys.exit(run_parallel())
     unittest.main()
