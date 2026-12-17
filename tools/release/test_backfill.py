@@ -108,14 +108,18 @@ _BACKFILL_LOCK, _BACKFILL_TEMPLATES = threading.Lock(), {}
 _REAL_GIT = shutil.which("git", path=os.defpath + ":/usr/bin:/usr/local/bin")
 
 
-def _root_stamp(root):
-    def repo_stamp(repo):
-        return {rel: (st.st_mode, st.st_size, st.st_mtime_ns)
-                for p in repo.rglob("*")
-                for rel in (p.relative_to(repo).as_posix(),)
-                if rel != ".git" and (not rel.startswith(".git/") or rel.startswith((".git/HEAD", ".git/refs", ".git/packed-refs")))
-                for st in (p.lstat(),)}
-    return (frozenset(p.name for p in root.iterdir()), repo_stamp(root / "public"), repo_stamp(root / "source"))
+def _entry_sig(p):
+    st = p.lstat()
+    return (st.st_mode, os.readlink(p) if p.is_symlink() else (digest(p.read_bytes()) if p.is_file() else None))
+
+
+def _state_stamp(root):
+    repo_stamp = lambda repo: {rel: _entry_sig(p) for p in repo.rglob("*")
+                               for rel in (p.relative_to(repo).as_posix(),)
+                               if rel != ".git" and (not rel.startswith(".git/") or rel.startswith((".git/HEAD", ".git/refs", ".git/packed-refs")))}
+    return (repo_stamp(root / "public"), repo_stamp(root / "source"),
+            tuple(_entry_sig(root / rel) if (root / rel).exists() or (root / rel).is_symlink() else None
+                  for rel in ("plan.json", "fixture-tools/privacy-check/check.py")))
 
 
 def _backfill_template(kind):
@@ -161,29 +165,29 @@ class Backfill(base.ReleaseCheck):
         self.base, self.data, self.real_git = tpl["base"], json.loads(tpl["plan_json"]), _REAL_GIT
         self.env = dict(os.environ, **test_entry._GIT_ENV, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         RELEASE_CALLS=str(self.root / "calls.jsonl"))
-        self._stamp = _root_stamp(self.root)
+        self._stamp = _state_stamp(self.root)
 
     def _restore_pristine(self, kind):
-        if base._active_cli() != base._DEFAULT_CLI or self._stamp is None or _root_stamp(self.root) != self._stamp:
+        if base._active_cli() != base._DEFAULT_CLI or self._stamp is None or _state_stamp(self.root) != self._stamp:
             return None
         tpl = _backfill_template(kind)
-        shutil.rmtree(self.repo)
-        shutil.rmtree(self.public)
-        shutil.copytree(tpl["root"], self.root, symlinks=True, dirs_exist_ok=True)
+        shutil.rmtree(self.repo); shutil.rmtree(self.public)
+        shutil.copytree(tpl["root"] / "source", self.repo, symlinks=True)
+        shutil.copytree(tpl["root"] / "public", self.public, symlinks=True)
+        self.plan.write_text(tpl["plan_json"])
+        shutil.copy2(tpl["root"] / "fixture-tools/privacy-check/check.py",
+                     self.cli.parent.parent / "privacy-check/check.py")
         self.data = json.loads(tpl["plan_json"])
         self._stamp = None
         return tpl
 
     def _amend_plan(self, *paths):
-        self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "--amend", "-qm", "Synthetic fixture")
+        self.git(self.repo, "add", "-A"); self.git(self.repo, "commit", "--amend", "-qm", "Synthetic fixture")
         by_path = {f["path"]: f for f in self.data["files"]}
         for rel in paths:
             p = self.repo / rel
-            if p.is_file():
-                by_path[rel] = {"path": rel, "source": rel, "sha256": digest(p.read_bytes())}
-            else:
-                by_path.pop(rel, None)
+            if p.is_file(): by_path[rel] = {"path": rel, "source": rel, "sha256": digest(p.read_bytes())}
+            else: by_path.pop(rel, None)
         self.data["files"] = [by_path[k] for k in sorted(by_path)]
         self.save_plan()
 
@@ -804,26 +808,18 @@ class Backfill(base.ReleaseCheck):
         self._build_publish_history(changelog, extra)
 
     def published(self, ref=None):
-        ref = ref or self.head
-        entries = []
-        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", ref],
+        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", ref or self.head],
                              capture_output=True, check=True).stdout
-        for row in out.split(b"\0"):
-            if row:
-                meta, path = row.split(b"\t", 1)
-                mode, _, oid = meta.split()
-                entries.append((path.decode(), mode.decode(), oid))
-        if not entries:
-            return {}
+        entries = [(path.decode(), mode.decode(), oid) for row in out.split(b"\0") if row
+                   for meta, path in (row.split(b"\t", 1),) for mode, _, oid in (meta.split(),)]
+        if not entries: return {}
         batch = subprocess.run([self.real_git, "-C", self.public, "cat-file", "--batch"],
                                input=b"".join(oid + b"\n" for _, _, oid in entries),
                                capture_output=True, check=True).stdout
         rows, pos = {}, 0
         for path, mode, _ in entries:
-            nl = batch.index(b"\n", pos)
-            size = int(batch[pos:nl].split()[2])
-            rows[path] = (mode, batch[nl + 1:nl + 1 + size])
-            pos = nl + 2 + size
+            nl = batch.index(b"\n", pos); size = int(batch[pos:nl].split()[2])
+            rows[path] = (mode, batch[nl + 1:nl + 1 + size]); pos = nl + 2 + size
         return rows
 
     def historical_plan(self):
@@ -1209,31 +1205,22 @@ class Backfill(base.ReleaseCheck):
         batched = self.published()
         out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", self.head],
                              capture_output=True, check=True).stdout
-        direct = {}
-        for row in out.split(b"\0"):
-            if row:
-                meta, path = row.split(b"\t", 1)
-                mode, _, oid = meta.split()
-                blob = subprocess.run([self.real_git, "-C", self.public, "cat-file", "blob", oid],
-                                      capture_output=True, check=True).stdout
-                direct[path.decode()] = (mode.decode(), blob)
-        self.assertEqual(batched, direct)
-        self.assertEqual(batched[ALIAS][0], "120000")
-        self.assertEqual(batched["skills/alpha/scripts/run.sh"][0], "100755")
+        direct = {path.decode(): (mode.decode(), subprocess.run(
+            [self.real_git, "-C", self.public, "cat-file", "blob", oid], capture_output=True, check=True).stdout)
+            for row in out.split(b"\0") if row for meta, path in (row.split(b"\t", 1),)
+            for mode, _, oid in (meta.split(),)}
+        self.assertEqual((batched, batched[ALIAS][0], batched["skills/alpha/scripts/run.sh"][0]),
+                         (direct, "120000", "100755"))
 
         def run_isolated(mutate):
             case = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
             case.setUp()
             try:
                 if mutate:
-                    marker = case.root / "extra-marker.txt"
-                    marker.write_text("keep\n")
-                    case.regression_successors()
-                    self.assertTrue(marker.is_file())
-                    (case.repo / "README.md").write_text("mutated\n")
-                    return 0
-                case.product_source()
-                return case.check().returncode
+                    marker = case.root / "extra-marker.txt"; marker.write_text("keep\n")
+                    case.regression_successors(); self.assertTrue(marker.is_file())
+                    (case.repo / "README.md").write_text("mutated\n"); return 0
+                case.product_source(); return case.check().returncode
             finally:
                 case.doCleanups()
 
@@ -1242,29 +1229,29 @@ class Backfill(base.ReleaseCheck):
             self.assertEqual((f1.result(), f2.result()), (0, 0))
 
     def test_backfill_restore_preserves_unrelated_inputs_and_falls_back_on_replaced_edits(self):
-        for method in ("product_source", "publish_history", "regression_successors"):
-            with self.subTest(unrelated="literals", method=method):
-                c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
-                c.setUp()
-                try:
-                    c.literals.write_bytes(b"")
-                    getattr(c, method)()
-                    self.assertEqual(c.literals.stat().st_size, 0)
-                    r = c.historical() if method == "publish_history" else c.check()
-                    self.assertEqual((r.returncode, c.stage.exists(), c.evidence.exists()), (1, False, False))
-                    self.assertIn("named-terms input", r.stderr)
-                finally:
-                    c.doCleanups()
-        with self.subTest(unrelated="bin/git"):
+        def run_fresh(fn):
             c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
             c.setUp()
             try:
-                custom = b"#!/bin/sh\nexit 42\n"
-                (c.bin / "git").write_bytes(custom)
-                c.product_source()
-                self.assertEqual((c.bin / "git").read_bytes(), custom)
+                fn(c)
             finally:
                 c.doCleanups()
+
+        for method in ("product_source", "publish_history", "regression_successors"):
+            with self.subTest(unrelated="literals", method=method):
+                def check_literals(c, m=method):
+                    c.literals.write_bytes(b""); getattr(c, m)()
+                    self.assertEqual(c.literals.stat().st_size, 0)
+                    r = c.historical() if m == "publish_history" else c.check()
+                    self.assertEqual((r.returncode, c.stage.exists(), c.evidence.exists()), (1, False, False))
+                    self.assertIn("named-terms input", r.stderr)
+                run_fresh(check_literals)
+        with self.subTest(unrelated="bin/git"):
+            def check_bin(c):
+                custom = b"#!/bin/sh\nexit 42\n"
+                (c.bin / "git").write_bytes(custom); c.product_source()
+                self.assertEqual((c.bin / "git").read_bytes(), custom)
+            run_fresh(check_bin)
         for label, kind, mutate in (
             ("plan.json", "product_source", lambda c: c.plan.write_text("{}")),
             ("privacy-check", "product_source",
@@ -1274,13 +1261,7 @@ class Backfill(base.ReleaseCheck):
             )(c.public / "README.md", (c.public / "README.md").stat())),
         ):
             with self.subTest(replaced=label):
-                c = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
-                c.setUp()
-                try:
-                    mutate(c)
-                    self.assertIsNone(c._restore_pristine(kind))
-                finally:
-                    c.doCleanups()
+                run_fresh(lambda c, k=kind, m=mutate: (m(c), self.assertIsNone(c._restore_pristine(k))))
 
 
 class FutureRelease(test_entry.EntryCheck):

@@ -788,13 +788,11 @@ class EntryCheck(base.ReleaseCheck):
     def test_entry_worker_fallback_and_template_isolation(self):
         self.assertIsNotNone(globals().get("_run_entry_check"), "_run_entry_check helper missing")
         self.assertIsNotNone(globals().get("_ENTRY_TEMPLATE"), "_ENTRY_TEMPLATE missing")
-        plan_before = self.plan.read_bytes()
-        world_before = self.world_path.read_bytes()
+        plan_before, world_before = self.plan.read_bytes(), self.world_path.read_bytes()
         ok = self.check()
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         worker = getattr(base._WORKERS, "proc", None)
-        if sys.platform.startswith("linux"):
-            self.assertIsNotNone(worker)
+        if sys.platform.startswith("linux"): self.assertIsNotNone(worker)
         roadmap = self.cli.parent.parent / "roadmap/roadmap.py"
         for path, replacement, marker in (
             (self.bin / "gh", b"#!/bin/sh\necho custom-gh-fallback >&2\nexit 42\n", None),
@@ -802,37 +800,25 @@ class EntryCheck(base.ReleaseCheck):
             (roadmap, b"import sys\nprint('custom-roadmap-fallback', file=sys.stderr)\nsys.exit(42)\n", "custom-roadmap-fallback"),
         ):
             with self.subTest(tool=path.name):
-                self.outputs_clear()
-                original = path.read_bytes()
+                self.outputs_clear(); original = path.read_bytes()
                 try:
-                    path.write_bytes(replacement)
-                    res = self.check()
-                    self.assertEqual((res.returncode, res.stdout), (1, ""))
-                    self.assertEqual(self.plan.read_bytes(), plan_before)
-                    self.assertEqual(self.world_path.read_bytes(), world_before)
-                    if marker:
-                        self.assertIn(marker, (self.evidence / "roadmap.log").read_text())
+                    path.write_bytes(replacement); res = self.check()
+                    self.assertEqual((res.returncode, res.stdout, self.plan.read_bytes(), self.world_path.read_bytes()),
+                                     (1, "", plan_before, world_before))
+                    if marker: self.assertIn(marker, (self.evidence / "roadmap.log").read_text())
                 finally:
                     path.write_bytes(original)
-        self.outputs_clear()
-        retry = self.check()
-        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-        self.assertEqual(self.plan.read_bytes(), plan_before)
-        if worker:
-            self.assertIs(base._WORKERS.proc, worker)
-            self.assertIsNone(worker.poll())
-        tpl_root = _ENTRY_TEMPLATE["root"]
-        tpl_before = (tpl_root / "plan.json").read_bytes()
+        self.outputs_clear(); retry = self.check()
+        self.assertEqual((retry.returncode, self.plan.read_bytes()), (0, plan_before), retry.stdout + retry.stderr)
+        if worker: self.assertIs(base._WORKERS.proc, worker); self.assertIsNone(worker.poll())
+        tpl_root = _ENTRY_TEMPLATE["root"]; tpl_before = (tpl_root / "plan.json").read_bytes()
 
         def mutate_or_check(mutate):
-            case = EntryCheck("test_exact_entry_and_public_roadmap")
-            case.setUp()
+            case = EntryCheck("test_exact_entry_and_public_roadmap"); case.setUp()
             try:
                 if mutate:
                     (case.repo / "changes/4101.md").write_text("kind: fixed\n\nMutated.\n")
-                    case.plan.write_text("{}")
-                    case.world_path.write_text("{}")
-                    return 0
+                    case.plan.write_text("{}"); case.world_path.write_text("{}"); return 0
                 return case.check().returncode
             finally:
                 case.doCleanups()
@@ -841,8 +827,7 @@ class EntryCheck(base.ReleaseCheck):
             f1, f2 = pool.submit(mutate_or_check, True), pool.submit(mutate_or_check, False)
             self.assertEqual((f1.result(), f2.result()), (0, 0))
         self.assertEqual((tpl_root / "plan.json").read_bytes(), tpl_before)
-        src = SourceCheck("test_versioned_line_passes")
-        src.setUp()
+        src = SourceCheck("test_versioned_line_passes"); src.setUp()
         try:
             src.issue(4101, {"number": 23, "title": "0.1.1"}); src.plant(4101); src.commit("v")
             (src.bin / "gh").write_bytes(b"#!/bin/sh\necho custom-source-gh >&2\nexit 42\n")
