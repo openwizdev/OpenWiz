@@ -218,7 +218,6 @@ class FakeHost(cloudroom.Host):
 
 
 def durable(test):
-    """Keep real filesystem barriers for persistence and recovery proofs."""
     test.durable = True
     return test
 

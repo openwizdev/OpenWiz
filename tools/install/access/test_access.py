@@ -25,7 +25,6 @@ from provider import Recording, credentials, jwt, selected
 
 
 def durable(test):
-    """Keep real filesystem barriers for persistence and recovery proofs."""
     test.durable = True
     return test
 
