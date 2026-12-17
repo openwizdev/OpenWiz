@@ -218,6 +218,27 @@ class Publish(unittest.TestCase):
         self.data["files"][0]["sha256"] = hashlib.sha256(text.encode()).hexdigest()
         self.save()
 
+    @unittest.skipUnless(os.sys.platform.startswith("linux"), "Linux worker")
+    def test_worker_matches_cli_and_recovers_after_timeout(self):
+        other = Publish()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        self.assertTrue(list((self.remote/"objects/pack").glob("*.pack")))
+        import test as runner
+        parent = (os.environ.copy(), sys.argv, sys.stdout)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _worker_publish(["python3", str(CLI), "publish"], self.env, timeout=0)
+        self.assertIsNotNone(runner._WORKERS.proc.poll())
+        for approval in ("wrong ' value", "publish "+VERSION):
+            fast = self.publish(approval)
+            real = subprocess.run(["python3", str(CLI), "publish", VERSION, "--repo", str(other.repo),
+                                   "--approval", approval, "--report", str(other.report)],
+                                  env=other.env, capture_output=True, text=True, timeout=120)
+            self.assertEqual((fast.returncode, fast.stdout, fast.stderr),
+                             (real.returncode, real.stdout, real.stderr))
+        self.assertEqual(fast.returncode, 0)
+        self.assertEqual(parent, (os.environ.copy(), sys.argv, sys.stdout))
+
     def test_patch_without_grant_is_refused_by_wrapper_and_direct_publisher(self):
         version = "0.1.3"
         self.data["version"] = version

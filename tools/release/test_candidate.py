@@ -852,6 +852,59 @@ class World(unittest.TestCase):
 
 
 class Templates(unittest.TestCase):
+    def test_smoke_fixture_avoids_cli_and_retries_missing_input(self):
+        fixture = load('isolated_receipts', ROOT / 'tools/live-smoke/test_receipt.py')
+        helper = fixture.Receipts()
+        helper.setUp()
+        self.addCleanup(helper.doCleanups)
+        calls = []
+        fixture.subprocess = types.SimpleNamespace(
+            run=lambda cmd, **kw: calls.append(cmd) or subprocess.run(cmd, **kw))
+        helper.ran('--fixture')
+        self.assertEqual(calls, [])
+        before = _inventory(helper.state)
+        helper.kit_path.unlink()
+        self.assertEqual(helper.execute('--fixture')[0], 2)
+        helper.bind()
+        helper.ran('--fixture')
+        self.assertEqual(_inventory(helper.state), before)
+
+    def test_waiver_copies_are_independent(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def build(_):
+            case = Waiver()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.app_yes()
+            return case
+
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(build, range(2))
+        self.assertEqual(first.record(), second.record())
+        first.product_rows.clear()
+        first.product_receipts.clear()
+        for path in (first.state, first.helper.state, first.root / 'artifacts'):
+            shutil.rmtree(path)
+        for case in (second, build(None)):
+            self.assertTrue(case.product_rows and case.product_receipts)
+            self.assertTrue(list(case.helper.state.iterdir()))
+            case.blocked(case.evaluate(), 'app_permissions_live_missing')
+
+    def test_artifacts_only_reuse_pristine_inputs(self):
+        for key, value in (('head', 'a' * 40), ('released', {}), ('swapped', ())):
+            case = World()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            builds = []
+            case._build_artifacts = lambda *args: builds.append(args)
+            case.artifacts()
+            self.assertTrue((case.root / 'artifacts/SHA256SUMS').is_file())
+            self.assertFalse(list(case.root.glob('build-*')))
+            setattr(case, key, value)
+            case.artifacts()
+            self.assertEqual(len(builds), 1)
+
     def test_world_and_ready_isolate_parallel_mutations(self):
         from concurrent.futures import ThreadPoolExecutor
 

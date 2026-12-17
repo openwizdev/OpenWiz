@@ -181,6 +181,22 @@ class Receipts(unittest.TestCase):
         path = self.root / 'calls'
         return [json.loads(c) for c in path.read_text().splitlines()] if path.exists() else []
 
+    def test_fast_launch_matches_fake_and_delegates_other_calls(self):
+        from unittest.mock import Mock
+        fixture = _load('isolated_receipt_test', 'test_receipt.py')
+        self.addCleanup(fixture._BIN.cleanup)
+        argv = [str(fixture.FAKE), 'send', '--name', "a b'c"]
+        self.replies(send={'out': 'synthetic', 'exit': 7})
+        real = subprocess.run(argv, cwd=self.root, capture_output=True, timeout=5)
+        self.assertEqual(fixture.smoke.launch.__name__, '_fast_launch')
+        self.assertEqual(fixture.smoke.launch(self.kit, argv), (real.returncode, real.stdout))
+        self.assertEqual(self.calls(), [argv[1:], argv[1:]])
+        fixture._REAL_LAUNCH = Mock()
+        for cmd, token in ((['other'], None), (argv, ''), (argv, 'TOKEN')):
+            fixture.smoke.launch(self.kit, cmd, token)
+            fixture._REAL_LAUNCH.assert_called_once_with(self.kit, cmd, token)
+            fixture._REAL_LAUNCH.reset_mock()
+
     def test_live_run_yields_candidate_bound_smoke_and_risk_receipts(self):
         self.live()
         code, report = self.execute()

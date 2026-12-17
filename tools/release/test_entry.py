@@ -97,6 +97,21 @@ sys.exit(subprocess.run(["/usr/bin/jq", "-cr", args[args.index("--jq")+1]],
         self.replan()
         self.approve()
 
+    def test_gh_filters_match_jq(self):
+        self.assertEqual((self.bin / "gh").read_text().splitlines()[0], f"#!{sys.executable} -I")
+        issue = dict(number=7, body="é ' \n", milestone={"title": "v"}, sub_issues_summary={"total": 0})
+        for expr, data in zip(FILTERS + ["length", FILTERS[3], FILTERS[1]],
+                              [issue, [issue], [issue, {"pull_request": {}}], [{"ref": "a b"}],
+                               issue, [issue], [], {"one": issue}]):
+            path = "repos/example/data"
+            self.world[path] = data
+            self.save_world()
+            actual = subprocess.run([self.bin / "gh", "api", path, "--jq", expr],
+                                    env=self.env, capture_output=True, timeout=5)
+            expected = subprocess.run(["/usr/bin/jq", "-cr", expr], input=json.dumps(data).encode(),
+                                      capture_output=True, timeout=5)
+            self.assertEqual((actual.returncode, actual.stdout), (expected.returncode, expected.stdout))
+
     def issue(self, number, version="0.0.99", body="", sub_issues=0):
         self.world[f"repos/{{owner}}/{{repo}}/issues/{number}"] = {
             "number": number, "body": body, "milestone": {"number": 99, "title": version},
