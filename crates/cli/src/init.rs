@@ -6,6 +6,7 @@ pub const HELP: &str = "Place the factory's private brain from the repository's 
 const OPTIONS: [&str; 3] = ["--repository", "--state-dir", "--operation"];
 const LOGIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const LOGIN_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GH_AUTH_REFUSED_REASON: &str = "GitHub refused the repository read (HTTP 401).";
 
 #[derive(Clone, Copy)]
 enum LoginTool {
@@ -170,19 +171,23 @@ fn text(report: &serde_json::Value, out: &mut dyn Write) -> std::io::Result<()> 
             report["repository"]["full_name"].as_str().unwrap_or("")
         )?;
     }
-    let gh_read_succeeded =
-        report["outcome"] != "refused" || report["reason_code"] != "visibility_unknown";
-    write_logins(out, gh_read_succeeded)?;
+    write_logins(out, gh_auth_refused(report))?;
     Ok(())
 }
 
-fn write_logins(out: &mut dyn Write, gh_read_succeeded: bool) -> std::io::Result<()> {
+fn gh_auth_refused(report: &serde_json::Value) -> bool {
+    report["outcome"].as_str() == Some("refused")
+        && report["reason_code"].as_str() == Some("visibility_unknown")
+        && report["repository"]["visibility"]["unknown"].as_str() == Some(GH_AUTH_REFUSED_REASON)
+}
+
+fn write_logins(out: &mut dyn Write, gh_auth_refused: bool) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + LOGIN_TOTAL_TIMEOUT;
     writeln!(out, "Logins:")?;
     write_login_line(
         out,
         LoginTool::Gh,
-        probe_login(LoginTool::Gh, gh_read_succeeded, deadline),
+        probe_login(LoginTool::Gh, gh_auth_refused, deadline),
     )?;
     for (tool, program) in [(LoginTool::Claude, "claude"), (LoginTool::Codex, "codex")] {
         if on_path(program) {
@@ -209,11 +214,7 @@ fn write_login_line(
     }
 }
 
-fn probe_login(
-    tool: LoginTool,
-    gh_read_succeeded: bool,
-    deadline: std::time::Instant,
-) -> LoginState {
+fn probe_login(tool: LoginTool, gh_auth_refused: bool, deadline: std::time::Instant) -> LoginState {
     let program = match tool {
         LoginTool::Gh => "gh",
         LoginTool::Claude => "claude",
@@ -224,7 +225,7 @@ fn probe_login(
     }
     match login_status_process(tool, deadline).and_then(|status| status.code()) {
         Some(0) => LoginState::SignedIn,
-        Some(1) if matches!(tool, LoginTool::Gh) && gh_read_succeeded => LoginState::Unknown,
+        Some(1) if matches!(tool, LoginTool::Gh) && !gh_auth_refused => LoginState::Unknown,
         Some(1) => LoginState::NotSignedIn,
         _ => LoginState::Unknown,
     }
@@ -403,6 +404,72 @@ fn login_status_process(
                 let _ = child.wait();
                 return None;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gh_auth_refused;
+    use serde_json::json;
+
+    #[test]
+    fn gh_auth_refused_matches_only_confirmed_http_401_visibility_refusal() {
+        let confirmed = json!({
+            "outcome": "refused",
+            "reason_code": "visibility_unknown",
+            "repository": {
+                "visibility": {
+                    "unknown": "GitHub refused the repository read (HTTP 401)."
+                }
+            }
+        });
+        assert!(gh_auth_refused(&confirmed));
+
+        for report in [
+            json!({}),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": "GitHub did not answer the visibility read."}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": "GitHub refused the repository read (HTTP 403)."}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": "GitHub refused the repository read (HTTP 500)."}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": ""}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": 401}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"known": "private"}}
+            }),
+            json!({
+                "outcome": "proposed",
+                "reason_code": "visibility_unknown",
+                "repository": {"visibility": {"unknown": "GitHub refused the repository read (HTTP 401)."}}
+            }),
+            json!({
+                "outcome": "refused",
+                "reason_code": "no_push_access",
+                "repository": {"visibility": {"unknown": "GitHub refused the repository read (HTTP 401)."}}
+            }),
+        ] {
+            assert!(!gh_auth_refused(&report), "{report}");
         }
     }
 }
