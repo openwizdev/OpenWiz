@@ -306,12 +306,30 @@ class Hosts(unittest.TestCase):
         shapes = SETUP_SCHEMA['$defs']['prepared_project']['oneOf']
         patterns = [shape['properties']['operator']['pattern'] for shape in shapes]
         self.assertEqual(len(patterns), 2)
-        for pattern in patterns:
+        all_chars = ''.join(map(chr, range(sys.maxunicode + 1)))
+        rejected_lead = None
+        rejected_tail = None
+        anchored = re.compile(r'^\^\[\^([^\^\]][^\]]*)\]\((?:\?:)?(?:\[\^[^\]]+\]|\.)\*\[\^\1\]\)\?\$')
+        for pattern in dict.fromkeys(patterns):
             self.assertIsNone(re.search(r'\\[sSdDwWbB]', pattern), 'engine-dependent class')
             edge = re.compile(pattern)
-            wrong = [hex(ord(c)) for c in map(chr, range(sys.maxunicode + 1)) for v in (c + 'S', 'S' + c)
-                     if (edge.fullmatch(v) is not None) != store.text(v)]
-            self.assertEqual(wrong, [])
+            match = anchored.fullmatch(pattern)
+            if match is not None and edge.fullmatch('S') is not None:
+                if rejected_lead is None:
+                    rejected_lead = {c for c in all_chars if not store.text(c + 'S')}
+                    rejected_tail = {c for c in all_chars if not store.text('S' + c)}
+                rejected_regex = set(re.compile('[' + match.group(1) + ']').findall(all_chars))
+                self.assertEqual(
+                    [hex(ord(c)) for c in rejected_regex if edge.fullmatch(c + 'S') is not None
+                     or edge.fullmatch('S' + c) is not None],
+                    [],
+                )
+                self.assertEqual(rejected_regex, rejected_lead)
+                self.assertEqual(rejected_regex, rejected_tail)
+            else:
+                wrong = [hex(ord(c)) for c in all_chars for v in (c + 'S', 'S' + c)
+                         if (edge.fullmatch(v) is not None) != store.text(v)]
+                self.assertEqual(wrong, [])
 
     def test_models_host_selects_the_offered_source(self):
         schema = SETUP_SCHEMA.get('$defs', {}).get('models_host_selection', {})

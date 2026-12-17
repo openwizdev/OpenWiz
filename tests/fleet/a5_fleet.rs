@@ -886,7 +886,7 @@ fn where_rules_overlap_the_first_in_the_tables_order_wins() {
 #[test]
 fn a_read_that_hangs_times_out_and_the_rest_is_still_shown() {
     let world = small_world().answer(&checks_argv(20), json!({"hang": true}));
-    let ran = world.run_within("checks_hang", &["1", "--json"], Duration::from_secs(8));
+    let ran = world.run_within("checks_hang", &["1", "--json"], Duration::from_secs(1));
     let got = ran.json();
     conforms(&got);
     assert_eq!(read(&got, "r9")["outcome"]["gap"], "timed_out");
