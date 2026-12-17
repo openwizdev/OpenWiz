@@ -1,0 +1,63 @@
+{
+  "contract": "listing.v1",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "listings": [
+    {
+      "id": "review",
+      "name": "Synthetic Unverified Review",
+      "summary": "Listed review tool with exact id match for ranking proof.",
+      "tags": ["tool", "review"],
+      "url": "https://example.invalid/synthetic/review",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Community",
+      "stage": "available",
+      "status": "listed"
+    },
+    {
+      "id": "syn-review-skill",
+      "name": "Synthetic Verified Review Skill",
+      "summary": "Verified pull-request review skill backed by GitHub.",
+      "tags": ["skill", "review"],
+      "url": "https://github.com/synthetic-owner/syn-review-skill",
+      "plugs_into": ["openwiz", "github"],
+      "publisher": "Synthetic Studio",
+      "stage": "available",
+      "status": "verified",
+      "proof": {
+        "skill": {
+          "source": "https://github.com/synthetic-owner/syn-review-skill",
+          "commit": "abcdef0123456789abcdef0123456789abcdef01"
+        }
+      }
+    },
+    {
+      "id": "syn-review-driver",
+      "name": "Synthetic Verified Review Driver",
+      "summary": "Verified driver for running review sandboxes locally.",
+      "tags": ["driver", "review"],
+      "url": "https://example.invalid/synthetic/syn-review-driver",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Labs",
+      "stage": "available",
+      "status": "verified",
+      "proof": {
+        "receipt": "https://example.invalid/synthetic/receipt-1"
+      },
+      "package": {
+        "driver": "syn-driver",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "id": "syn-lint-tool",
+      "name": "Synthetic Listed Linter",
+      "summary": "Listed linter tool that must never be marked installable.",
+      "tags": ["tool", "lint"],
+      "url": "https://example.invalid/synthetic/syn-lint-tool",
+      "plugs_into": ["openwiz"],
+      "publisher": "Synthetic Community",
+      "stage": "available",
+      "status": "listed"
+    }
+  ]
+}

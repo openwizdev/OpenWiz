@@ -18,7 +18,7 @@ class BridgeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.token, _created = bridge.load_token(Path(self.tmp.name))
         self.httpd = bridge.build_server("127.0.0.1", 0, self.token, [], 2, ROOT / "demo" / "page.html")
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.port = self.httpd.server_address[1]
 
     def tearDown(self):
@@ -147,7 +147,7 @@ class CommandAgentTests(unittest.TestCase):
             "json.dump({'text':'cmd '+req['text'],'actions':actions}, sys.stdout)\n", encoding="utf-8",
         )
         self.httpd = bridge.build_server("127.0.0.1", 0, self.token, [sys.executable, str(script)], 2, ROOT / "demo" / "page.html")
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True).start()
         self.port = self.httpd.server_address[1]
 
     def tearDown(self):
@@ -209,6 +209,45 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(json.load(res)["status"], "ok")
             proc.send_signal(15)
             proc.wait(timeout=5)
+
+    def test_serve_refuses_non_executable_agent_command_without_creating_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "agent.sh"
+            script.write_text("#!/bin/sh\necho '{\"text\":\"ok\"}'\n", encoding="utf-8")
+            script.chmod(0o644)
+            state_dir = Path(tmp) / "state"
+            run = subprocess.run(
+                [sys.executable, "-I", str(HERE / "bridge.py"), "serve", "--port", "0",
+                 "--state-dir", str(state_dir), "--agent-command", str(script)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not executable", run.stderr)
+            self.assertFalse(state_dir.exists())
+
+    def test_serve_refuses_agent_arg_without_agent_command_without_creating_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run = subprocess.run(
+                [sys.executable, "-I", str(HERE / "bridge.py"), "serve", "--port", "0",
+                 "--state-dir", str(state_dir), "--agent-arg", "hello"],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("--agent-arg requires --agent-command", run.stderr)
+            self.assertFalse(state_dir.exists())
+
+    def test_serve_refuses_missing_agent_command_without_creating_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            run = subprocess.run(
+                [sys.executable, "-I", str(HERE / "bridge.py"), "serve", "--port", "0",
+                 "--state-dir", str(state_dir), "--agent-command", str(Path(tmp) / "missing.sh")],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a file", run.stderr)
+            self.assertFalse(state_dir.exists())
 
 
 if __name__ == "__main__":

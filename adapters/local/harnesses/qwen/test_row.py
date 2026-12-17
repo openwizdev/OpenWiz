@@ -1,4 +1,4 @@
-import importlib.machinery, importlib.util, json, os, re, signal, subprocess, sys, time
+import importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,31 +48,80 @@ def run(argv, **env):
                           env=dict(os.environ, FAKE_CLI_LIB=LIB, **env))
 
 
-def supervisor_shape():
+def supervisor_shape(spawn=None, repeats=5):
     if not os.path.isdir('/proc/self'):
         return ['this row holds on Linux only: its detached StopFailure hook supervisor needs the Linux subreaper']
-    os.environ['FAKE_CLI_LIB'] = LIB
-    loader = importlib.machinery.SourceFileLoader('qwen_fake', FAKE)
-    fake = importlib.util.module_from_spec(importlib.util.spec_from_loader('qwen_fake', loader))
-    loader.exec_module(fake)
-    pid, _ = fake.stop_failure_hook_supervisor('stop-failure-hook')
-    try:
-        fds = {fd: os.readlink('/proc/%d/fd/%d' % (pid, fd)) for fd in (0, 1, 2, 3)}
-        shape = (os.getsid(pid), os.getpgid(pid), fds[0], fds[1], fds[2], fds[3].startswith('pipe:'))
-        if shape != (pid, pid, os.devnull, os.devnull, os.devnull, True) or os.getsid(0) == pid:
-            return ["the fake's StopFailure hook supervisor is not qwen's detached shape: %r" % (shape,)]
+    if spawn is None:
+        os.environ['FAKE_CLI_LIB'] = LIB
+        loader = importlib.machinery.SourceFileLoader('qwen_fake', FAKE)
+        fake = importlib.util.module_from_spec(importlib.util.spec_from_loader('qwen_fake', loader))
+        loader.exec_module(fake)
+        spawn = lambda: fake.stop_failure_hook_supervisor('stop-failure-hook')
+    for _ in range(repeats):
+        pid, _ = spawn()
+        try:
+            fds = {fd: os.readlink('/proc/%d/fd/%d' % (pid, fd)) for fd in (0, 1, 2, 3)}
+            shape = (os.getsid(pid), os.getpgid(pid), fds[0], fds[1], fds[2], fds[3].startswith('pipe:'))
+            if shape != (pid, pid, os.devnull, os.devnull, os.devnull, True) or os.getsid(0) == pid:
+                return ["the fake's StopFailure hook supervisor is not qwen's detached shape: %r" % (shape,)]
+        finally:
+            hooks = []
+            for _ in range(1000):
+                try:
+                    with open('/proc/%d/task/%d/children' % (pid, pid)) as f:
+                        hooks = [int(c) for c in f.read().split()]
+                except OSError:
+                    break
+                if hooks:
+                    break
+                time.sleep(0.01)
+            for p in hooks + [pid]:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.waitpid(pid, 0)
+    return []
+
+
+def supervisor_shape_rejects_bad_shape():
+    if not os.path.isdir('/proc/self'):
         return []
-    finally:
-        hooks = []
-        for _ in range(1000):
-            with open('/proc/%d/task/%d/children' % (pid, pid)) as f:
-                hooks = [int(c) for c in f.read().split()]
-            if hooks:
-                break
-            time.sleep(0.01)
-        for p in hooks + [pid]:
-            os.kill(p, signal.SIGKILL)
-        os.waitpid(pid, 0)
+    sh = shutil.which('sh', path=os.environ.get('PATH', '')) or '/bin/sh'
+    failures = []
+    for label, detach, fd1_pipe in (('non-null fd 1', True, True), ('same session', False, False)):
+        def spawn_bad(detach=detach, fd1_pipe=fd1_pipe):
+            r, w = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    if detach:
+                        os.setsid()
+                    os.close(r)
+                    null = os.open(os.devnull, os.O_RDWR)
+                    os.dup2(null, 0)
+                    os.dup2(w if fd1_pipe else null, 1)
+                    os.dup2(null, 2)
+                    if null > 2:
+                        os.close(null)
+                    if w != 3:
+                        os.dup2(w, 3)
+                        os.close(w)
+                    os.set_inheritable(3, True)
+                    os.write(3, b'started\n')
+                    os.execve(sh, ['sh', '-c', 'sleep 300; :'], {'PATH': os.environ['PATH']})
+                finally:
+                    os._exit(127)
+            os.close(w)
+            try:
+                os.read(r, 20)
+            finally:
+                os.close(r)
+            return [pid, 0]
+
+        if not supervisor_shape(spawn=spawn_bad, repeats=1):
+            failures.append('supervisor_shape() accepted a supervisor with %s' % label)
+    return failures
 
 
 def headless_modes(readme):
@@ -105,6 +154,7 @@ def main():
                 not any(re.search(s, lines[0], re.I) for s in row['signed_out']):
             failures.append('the fake refused a documented line %r (exit %d)' % (argv[:8], p.returncode))
     failures += supervisor_shape()
+    failures += supervisor_shape_rejects_bad_shape()
     seen = set()
     for auth in SIGNED_OUT:
         p = run(START, FAKE_CLI_SIGNED_OUT='1', FAKE_QWEN_AUTH=auth)

@@ -113,7 +113,11 @@ finally:
 
 with th.ThrowawayMachine(ROWS, NAME, 'sculpt', FAKE, MODE) as env:
     code, out = env.start(FAKE_CLI_RECORD_ONLY='1')
+    if code == 0:
+        th.until(lambda: len(env.records()) >= 1)
     woke = env.driver('wake', out) if code == 0 else (1, {})
+    if woke[0] == 0:
+        th.until(lambda: len(env.records()) >= 2)
     env.driver('stop', out)
     turns = env.records()
     first = turns[0]['argv'] if turns else []

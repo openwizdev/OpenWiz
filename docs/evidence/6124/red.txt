@@ -1,0 +1,8 @@
+984b06f97a, python3 -I docs/evidence/6124/proof.py (excerpt)
+FAIL: test_rows (__main__.Scheduling.test_rows)
+    self.assertEqual(run(*select, '--jobs', '4', jobs='bad'), (0, b'\n'))
+AssertionError: Tuples differ: (2, b'') != (0, b'\n')
+FAIL: test_sprites (__main__.Scheduling.test_sprites)
+    self.assertIsNotNone(cases)
+AssertionError: unexpectedly None
+FAILED (failures=2)

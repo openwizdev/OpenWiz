@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 import atexit
+import contextlib
+import importlib.util
+import io
+import signal
+import socket
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import functools
 import hashlib
-from html import escape
 import json
 import os
 import re
@@ -55,8 +60,217 @@ def copy_fixture(dest):
 VERSION = "0.0.99"
 
 
+_WORKERS = threading.local()
+_PRIVACY = ROOT / "tools/privacy-check/check.py"
+_REAL_RUN = subprocess.run
+
+
+def _stop(proc):
+    proc.channel.close()
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def _start():
+    channel, child = socket.socketpair()
+    with child, contextlib.ExitStack() as cleanup:
+        cleanup.callback(channel.close)
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c",
+                                 "import sys; sys.path.insert(0,sys.argv[1]); import test; test._serve()",
+                                 str(_DEFAULT_CLI.parent), str(child.fileno())],
+                                stdin=subprocess.DEVNULL, pass_fds=(child.fileno(),), start_new_session=True)
+        cleanup.pop_all()
+    proc.channel = channel
+    atexit.register(_stop, proc)
+    return proc
+
+
+def worker_run(cmd, env, timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    proc = getattr(_WORKERS, "proc", None)
+    if proc is None or proc.poll() is not None:
+        if proc is not None:
+            _stop(proc)
+        _WORKERS.proc = proc = _start()
+
+    def set_budget():
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout()
+            proc.channel.settimeout(remaining)
+        else:
+            proc.channel.settimeout(None)
+
+    try:
+        request = json.dumps([cmd, env, os.getcwd()]).encode() + b"\n"
+        set_budget()
+        proc.channel.sendall(request)
+        reply = bytearray()
+        while not reply.endswith(b"\n"):
+            set_budget()
+            chunk = proc.channel.recv(65536)
+            if not chunk:
+                raise RuntimeError("release proof worker exited without a complete result")
+            reply.extend(chunk)
+        rc, out, err = json.loads(reply)
+        return subprocess.CompletedProcess(cmd, rc, out, err)
+    except socket.timeout as error:
+        _stop(proc)
+        raise subprocess.TimeoutExpired(cmd, timeout) from error
+    except BaseException:
+        _stop(proc)
+        raise
+
+
+def _capture(call):
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            rc = call()
+        except SystemExit as exc:
+            rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+
+def _privacy_run(module, cmd, kwargs):
+    def expired(*_):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    env, cwd = os.environ.copy(), os.getcwd()
+    try:
+        if "env" in kwargs:
+            os.environ.clear()
+            os.environ.update(kwargs["env"])
+        if kwargs.get("cwd"):
+            os.chdir(kwargs["cwd"])
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, kwargs["timeout"])
+        rc, out, err = _capture(lambda: module.main(cmd[cmd.index(module.__file__) + 1:]))
+        return subprocess.CompletedProcess(cmd, rc, out.encode(), err.encode())
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(env)
+
+
+def _fast_git(cmd, kwargs):
+    env = kwargs.get("env", os.environ)
+    args = cmd[1:]
+    cwd = Path(kwargs.get("cwd") or ".").resolve()
+    if (args[-2:] == ["add", "--all"] and cwd.name == "export"
+            and (env.get("EXTRA_EXPORT_FILE") or env.get("FLIP_EXPORT_MODE"))):
+        return _REAL_RUN(cmd, **kwargs)
+    with open(env["RELEASE_CALLS"], "a") as log:
+        print(json.dumps(dict(tool="git", args=args, cwd=str(cwd))), file=log)
+    if any(arg in ("push", "tag", "fetch") for arg in args):
+        return subprocess.CompletedProcess(cmd, 97, b"", b"")
+    return _REAL_RUN([_REAL_GIT, *args], **kwargs)
+
+
+_REAL_GIT = shutil.which("git")
+
+
+def _request(cmd, env, cwd, privacy):
+    import check, entry
+    os.chdir(cwd)
+    os.environ.clear()
+    os.environ.update(env)
+    candidate = cmd[1] == "-c"
+    if candidate:
+        sys.argv = ["-c", *cmd[3:]]
+        prefix = [sys.executable, "-I", str(_PRIVACY)]
+    else:
+        sys.argv = cmd[1:]
+        here = Path(cmd[1]).parent
+        check.__file__ = str(here / "check.py")
+        entry.__file__ = str(here / "entry.py")
+        policy = here.parent / "privacy-check/check.py"
+        privacy.__file__ = str(policy)
+        privacy.SOURCE_VERSION = privacy.source_version()
+        for key, value in re.findall(r"^(PUBLIC_ROOT|PUBLIC_ANCHOR) = '([0-9a-f]{40})'$",
+                                     policy.read_text(), re.M):
+            setattr(privacy, key, value)
+        prefix = [sys.executable, str(policy)]
+
+    def dispatch(args, *pos, **kwargs):
+        if not pos and isinstance(args, list):
+            if (args[:len(prefix)] == prefix and privacy.SOURCE_VERSION
+                    and privacy.source_version() == privacy.SOURCE_VERSION):
+                return _privacy_run(privacy, args, kwargs)
+            if not candidate and args[:1] == ["git"]:
+                return _fast_git(args, kwargs)
+        return _REAL_RUN(args, *pos, **kwargs)
+
+    subprocess.run = dispatch
+    if candidate:
+        return _capture(lambda: exec(cmd[2], {}))
+    return _capture(check.main)
+
+
+def _serve():
+    import candidate, product_identity, entry, scans
+    spec = importlib.util.spec_from_file_location("privacy", _PRIVACY)
+    privacy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(privacy)
+    channel = socket.socket(fileno=int(sys.argv[2]))
+    for line in channel.makefile("rb"):
+        pid = os.fork()
+        if not pid:
+            try:
+                result = _request(*json.loads(line), privacy)
+                channel.sendall(json.dumps(result).encode() + b"\n")
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        status = os.waitpid(pid, 0)[1]
+        if os.WIFSIGNALED(status):
+            channel.sendall(json.dumps([os.waitstatus_to_exitcode(status), "", ""]).encode() + b"\n")
+        elif status:
+            raise RuntimeError("release proof request failed")
+
+
+def _stock_check(cmd, cwd, env):
+    if (not sys.platform.startswith("linux") or cwd is not None or not env or _active_cli() != _DEFAULT_CLI
+            or env.get("PYTHONPATH") != os.environ.get("PYTHONPATH") or len(cmd) < 3
+            or cmd[0] != sys.executable or cmd[2] != "check"):
+        return False
+    cli = Path(cmd[1])
+    root = cli.parents[2] if len(cli.parents) >= 3 else None
+    if not root or not cli.is_absolute() or cli != root / "fixture-tools/release/release" or _TEMPLATE is None:
+        return False
+    wrapper = root / "bin/git"
+    policy = cli.parent.parent / "privacy-check/check.py"
+    try:
+        if (env["PATH"].split(os.pathsep)[0] != str(wrapper.parent) or not env.get("RELEASE_CALLS")
+                or not os.access(wrapper, os.X_OK)
+                or hashlib.sha256(wrapper.read_bytes()).digest() != _TEMPLATE["git_sha"]):
+            return False
+        for name in ("release", "check.py", "entry.py", "scans.py", "repository.py", "moved.json"):
+            if (cli.parent / name).read_bytes() != (_DEFAULT_CLI.parent / name).read_bytes():
+                return False
+        if policy.with_name("workflow.py").read_bytes() != _PRIVACY.with_name("workflow.py").read_bytes():
+            return False
+        text = policy.read_bytes().decode()
+        expected = _privacy_check_source()
+        for key in ("PUBLIC_ROOT", "PUBLIC_ANCHOR"):
+            match = re.search(rf"^{key} = '[0-9a-f]{{40}}'$", text, re.M)
+            if not match:
+                return False
+            expected = re.sub(rf"^{key} = .*", match[0], expected, flags=re.M)
+        return text == expected
+    except (OSError, UnicodeError, KeyError):
+        return False
+
+
 def run(args, cwd=None, env=None):
-    return subprocess.run([str(a) for a in args], cwd=cwd, env=env, capture_output=True, text=True)
+    cmd = [str(a) for a in args]
+    if _stock_check(cmd, cwd, env):
+        return worker_run(cmd, env)
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def _cleanup_template():
@@ -279,7 +493,8 @@ printf '# tests %s\\n# pass %s\\n# fail 0\\n' "${BROWSER_TESTS:-4}" "${BROWSER_P
         p = bin_dir / name
         p.write_text(script)
         p.chmod(0o755)
-    return {"tmp": tmp, "root": root, "base": base, "plan_json": plan_json}
+    return {"git_sha": hashlib.sha256(git.encode()).digest(), "tmp": tmp, "root": root,
+            "base": base, "plan_json": plan_json}
 
 
 def _release_check_template():
@@ -408,6 +623,33 @@ class ReleaseCheck(unittest.TestCase):
                     "--plan", self.plan,
                     "--staging", self.stage,"--evidence",self.evidence, *inputs],
                    env=dict(self.env, **env))
+
+    def test_check_worker_rechecks_fixture_tools_and_retries_with_original_plan(self):
+        plan = self.plan.read_bytes()
+        self.assertEqual(self.check().returncode, 0)
+        worker = getattr(globals().get("_WORKERS"), "proc", None)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(worker)
+        policy = self.cli.parent.parent / "privacy-check/check.py"
+        for path, replacement in ((self.bin / "git", b"#!/bin/sh\nexit 42\n"),
+                                  (policy, b"raise SystemExit(42)\n"), (policy, None)):
+            with self.subTest(tool=path.name, missing=replacement is None):
+                self.outputs_clear()
+                original = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                result = self.check()
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(self.plan.read_bytes(), plan)
+                path.write_bytes(original)
+        self.outputs_clear()
+        self.assertEqual(self.check().returncode, 0)
+        self.assertEqual(self.plan.read_bytes(), plan)
+        if worker:
+            self.assertIs(_WORKERS.proc, worker)
+            self.assertIsNone(worker.poll())
 
     def test_named_terms_input_refuses_before_output_creation(self):
         for value in (None, b"", b"\n", b" \t\n", b"synthetic-private-name\n\n", b"\xff", b"synthetic-private-name\0\n"):
@@ -792,6 +1034,36 @@ fn env_configuration_value() {}
         logs = list(self.evidence.glob("build-*.log"))
         self.assertEqual(len(logs),1)
         self.assertIn("synthetic tool failure",logs[0].read_text())
+
+    def test_stage_reads_blobs_in_batch_without_per_file_git_show(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        git_calls = [c["args"] for c in calls if c["tool"] == "git"]
+        show_calls = [args for args in git_calls if "show" in args]
+        batch_calls = [args for args in git_calls if "cat-file" in args and "--batch" in args]
+        self.assertEqual(show_calls, [], f"per-file git show should be batched: {show_calls[:5]}")
+        self.assertGreaterEqual(len(batch_calls), 2, f"expected batched cat-file reads: {git_calls}")
+        release_dir = str(Path(__file__).resolve().parent)
+        if release_dir not in sys.path:
+            sys.path.insert(0, release_dir)
+        import check as release_check
+        self.assertTrue(hasattr(release_check, "blobs"))
+        head = self.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        got = release_check.blobs(self.repo, head, ["README.md", "Cargo.toml", "README.md"])
+        self.assertEqual(got["README.md"], (self.repo / "README.md").read_bytes())
+        self.assertEqual(got["Cargo.toml"], (self.repo / "Cargo.toml").read_bytes())
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["missing-fixture.txt"])
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["README.md"], git_cmd=lambda *a, **kw: b"0" * 40 + b" tree 3\nabc\n")
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(self.repo, head, ["README.md"], git_cmd=lambda *a, **kw: b"0" * 40 + b" blob 5\nabc\n")
+        with self.assertRaises(release_check.Refused):
+            release_check.blobs(
+                self.repo, head, ["README.md"],
+                git_cmd=lambda *a, **kw: b"0" * 40 + b" blob 3\nabc\nextra\n",
+            )
 
     def regression_fixture(self):
         proofs = {
@@ -1297,6 +1569,9 @@ if sys.path[:1] != [_RELEASE_DIR]:
 from test_export_review import ExportFindings
 
 HEAVIEST_FIRST = (
+    f"{__name__}.ReleaseCheck.test_numeric_colour_literals_pass_without_scan_exceptions",
+    f"{__name__}.ReleaseCheck.test_public_literal_exemptions_keep_privacy_guards",
+    "test_backfill.Backfill.test_r16_successor_module_is_bound_to_its_declared_file",
     "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish",
     "test_candidate.Candidate.test_2127_evaluate_gives_each_publish_precondition_publish_refuses_before_its_first_write",
     "test_candidate.Candidate.test_private_or_unrelated_source_and_absent_cutover_refuse",
@@ -1355,8 +1630,22 @@ class ReleaseRunner(unittest.TestCase):
         positions = {t.id(): index for index, t in enumerate(ordered)}
         rehearsal = "test_candidate.Rehearsal.test_2451_a_red_missing_or_unbound_rehearsal_blocks_evaluate_and_publish"
         self.assertLess(positions[rehearsal], 8, f"slowest rehearsal test queued at position {positions[rehearsal]}")
+        for slow in (f"{__name__}.ReleaseCheck.test_numeric_colour_literals_pass_without_scan_exceptions",
+                     f"{__name__}.ReleaseCheck.test_public_literal_exemptions_keep_privacy_guards",
+                     "test_backfill.Backfill.test_r16_successor_module_is_bound_to_its_declared_file"):
+            self.assertLess(positions[slow], 8)
         for fast in (t.id() for t in ordered if ".ExportFindings." in t.id()):
             self.assertLess(positions[rehearsal], positions[fast])
+
+    def test_rehearsal_cases_are_split_for_parallel_execution(self):
+        tests = collect_tests()
+        ordered = prioritize_tests(tests)
+        positions = {t.id(): index for index, t in enumerate(ordered)}
+        rehearsal_tests = [t.id() for t in ordered if t.id().startswith("test_candidate.Rehearsal.test_2451_")]
+        self.assertGreaterEqual(len(rehearsal_tests), 6)
+        fast_min = min(positions[t.id()] for t in ordered if ".ExportFindings." in t.id())
+        for tid in rehearsal_tests:
+            self.assertLess(positions[tid], fast_min)
 
     def test_release_check_template_isolates_parallel_cases(self):
         first = ReleaseCheck("test_clean_tree_report_hashes_and_no_publication_or_input_write")
@@ -1422,8 +1711,129 @@ class ReleaseRunner(unittest.TestCase):
         self.assertEqual(leaked, [])
 
 
+class VersionCheck(unittest.TestCase):
+    TOOL = ROOT / "tools/release/version.py"
+    TOML = '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nversion = "{v}"\nedition = "2024"\n'
+    LOCK = ('version = 4\n\n[[package]]\nname = "openwiz-a"\nversion = "{a}"\n\n'
+            '[[package]]\nname = "openwiz-b"\nversion = "{b}"\ndependencies = ["serde"]\n\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+
+    def check(self, *args):
+        return run([sys.executable, "-I", self.TOOL, "check", *args])
+
+    def workspace(self, toml=None, lock=None):
+        tmp = tempfile.TemporaryDirectory(prefix="release-version-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        if toml is not None:
+            (root / "Cargo.toml").write_text(toml)
+        if lock is not None:
+            (root / "Cargo.lock").write_text(lock)
+        return root
+
+    def test_5947_this_checkout_is_0_1_4_and_refuses_0_1_5(self):
+        good = self.check("0.1.4")
+        self.assertEqual((good.returncode, good.stdout, good.stderr), (0, "version: ok 0.1.4\n", ""))
+        bad = self.check("0.1.5")
+        self.assertEqual((bad.returncode, bad.stdout), (1, ""))
+        self.assertIn("version: refused: cargo_toml_mismatch: Cargo.toml has 0.1.4, not 0.1.5\n", bad.stderr)
+        self.assertIn("version: refused: cargo_lock_mismatch: openwiz-cli has 0.1.4, not 0.1.5\n", bad.stderr)
+
+    def test_5947_every_workspace_crate_in_the_lock_must_match_and_registry_crates_are_ignored(self):
+        root = self.workspace(self.TOML.format(v="0.2.0"), self.LOCK.format(a="0.2.0", b="0.2.0"))
+        ok = self.check("0.2.0", "--root", root)
+        self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, "version: ok 0.2.0\n", ""))
+        root = self.workspace(self.TOML.format(v="0.2.0"), self.LOCK.format(a="0.2.0", b="0.0.1-dev"))
+        stale = self.check("0.2.0", "--root", root)
+        self.assertEqual((stale.returncode, stale.stdout), (1, ""))
+        self.assertEqual(stale.stderr, "version: refused: cargo_lock_mismatch: openwiz-b has 0.0.1-dev, not 0.2.0\n")
+
+    def test_5947_missing_empty_or_malformed_inputs_and_bad_versions_refuse(self):
+        good_toml, good_lock = self.TOML.format(v="0.2.0"), self.LOCK.format(a="0.2.0", b="0.2.0")
+        cases = {
+            "no Cargo.toml": (None, good_lock, "cargo_toml_unreadable"),
+            "no Cargo.lock": (good_toml, None, "cargo_lock_unreadable"),
+            "empty Cargo.toml": ("", good_lock, "cargo_toml_unreadable"),
+            "empty Cargo.lock": (good_toml, "", "cargo_lock_unreadable"),
+            "invalid TOML": ("[workspace.package\n", good_lock, "cargo_toml_unreadable"),
+            "inherited table": ('[workspace.package]\nversion = { workspace = true }\n', good_lock,
+                                "cargo_toml_unreadable"),
+            "registry crates only": (good_toml, 'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+                                     'source = "registry+https://github.com/rust-lang/crates.io-index"\n',
+                                     "cargo_lock_unreadable"),
+        }
+        for name, (toml, lock, reason) in cases.items():
+            with self.subTest(name):
+                result = self.check("0.2.0", "--root", self.workspace(toml, lock))
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(f"version: refused: {reason}: ", result.stderr)
+        root = self.workspace(good_toml, good_lock)
+        for version in ("", "0.2", "1.0.0", "0.02.0", "0.2.0-dev", " 0.2.0", "0.2.0\n"):
+            with self.subTest(version=version):
+                result = self.check("--root", root, "--", version)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertEqual(result.stderr, "version: refused: invalid_version: the release version must be 0.minor.patch\n")
+        flag = self.check("--root", root, "-x")
+        self.assertEqual((flag.returncode, flag.stdout), (2, ""))
+
+    def test_5947_packages_checks_the_version_instead_of_rewriting_it_and_marks_a_release_build(self):
+        text = (ROOT / ".github/workflows/packages.yml").read_text()
+        job = text[text.index("\n  package:\n"):text.index("\n  rehearse-linux:\n")]
+        env = job[job.index("    env:\n"):job.index("    steps:\n")]
+        self.assertIn('\n      OPENWIZ_RELEASE_BUILD: "1"\n', env)
+        build = job[job.index("      - name: Build the matching program\n"):job.index("      - name: Check Linux glibc")]
+        check = 'python3 -I tools/release/version.py check -- "$VERSION"\n'
+        self.assertIn(check, build)
+        self.assertLess(build.index(check), build.index("cargo zigbuild"))
+        self.assertLess(build.index(check), build.index("cargo build --release --locked"))
+        for rewrite in ("write_text", "0.0.1-dev", "Cargo.toml", "Cargo.lock"):
+            self.assertNotIn(rewrite, build)
+        self.assertNotIn("0.0.1-dev", text)
+
+    def test_5947_a_candidate_refuses_a_source_whose_cargo_version_is_not_the_release_version(self):
+        import candidate
+        tmp = tempfile.TemporaryDirectory(prefix="release-version-candidate-")
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name) / "source"
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_AUTHOR_NAME="Synthetic", GIT_COMMITTER_NAME="Synthetic",
+                   GIT_AUTHOR_EMAIL="synthetic@example.com", GIT_COMMITTER_EMAIL="synthetic@example.com")
+
+        def git(*args):
+            result = run(["git", "-C", repo, *args], env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        repo.mkdir()
+        git("init", "-q", "-b", "main")
+        (repo / "README.md").write_text("# Synthetic\n")
+        git("add", "-A")
+        git("commit", "-qm", "no Cargo")
+        bare = git("rev-parse", "HEAD")
+        (repo / "Cargo.toml").write_text(self.TOML.format(v="0.2.0"))
+        (repo / "Cargo.lock").write_text(self.LOCK.format(a="0.2.0", b="0.2.0"))
+        git("add", "-A")
+        git("commit", "-qm", "Cargo 0.2.0")
+        matched = git("rev-parse", "HEAD")
+        (repo / "Cargo.lock").write_text(self.LOCK.format(a="0.2.0", b="0.1.9"))
+        git("add", "-A")
+        git("commit", "-qm", "stale lock")
+        stale = git("rev-parse", "HEAD")
+
+        def body(commit, version):
+            return {"source": {"commit": commit}, "release_version": version}
+        candidate.check_cargo_version(repo, body(matched, "0.2.0"))
+        candidate.check_cargo_version(repo, body(bare, "0.2.0"))
+        for commit, version in ((matched, "0.2.1"), (stale, "0.2.0"), (matched, None), ("0" * 40, "0.2.0")):
+            with self.subTest(commit=commit, version=version):
+                with self.assertRaises(candidate.Blocked) as raised:
+                    candidate.check_cargo_version(repo, body(commit, version))
+                self.assertEqual(raised.exception.reasons, ["cargo_version_mismatch"])
+
+
 def collect_tests():
-    tests = [test for case in (ReleaseCheck, ExportFindings, ReleaseRunner)
+    tests = [test for case in (ReleaseCheck, ExportFindings, ReleaseRunner, VersionCheck)
              for test in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
     import test_backfill, test_candidate, test_entry, test_help, test_publish, test_open, test_review
 
@@ -1487,4 +1897,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("test", sys.modules[__name__])
     sys.exit(main())

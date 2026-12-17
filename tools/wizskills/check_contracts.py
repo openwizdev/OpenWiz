@@ -7,7 +7,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-DESCRIPTION = """Check each carried contract in `.wizskills/` equals ClosedWiz's own, byte for byte."""
+DESCRIPTION = """Check each carried contract in `.wizskills/` equals OpenWiz's own, byte for byte."""
 DEST = '.wizskills'
 CONTRACT = 'contracts/wizskills.v1.md'
 
@@ -29,6 +29,36 @@ def read(path):
     return path.read_bytes()
 
 
+def precedence(version):
+    core, dash, pre = version.partition('+')[0].partition('-')
+    identifiers = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                        for part in pre.split('.') if part)
+    return tuple(map(int, core.split('.'))), not dash, identifiers
+
+
+def check_release(lock, refs, rules):
+    tags = {}
+    for line in refs.splitlines():
+        oid, ref = line.split('\t')
+        if not re.fullmatch(rules['oid_pattern'], oid) or not ref.startswith('refs/tags/v') or ref in tags:
+            raise ValueError('invalid or duplicate WizSkills tag')
+        tags[ref] = oid
+    releases = {}
+    for ref, oid in tags.items():
+        if ref.endswith('^{}'):
+            if ref[:-3] not in tags:
+                raise ValueError('incomplete WizSkills tag listing')
+            version = ref[:-3].removeprefix('refs/tags/v')
+            if re.fullmatch(rules['version_pattern'], version):
+                releases[version] = oid
+    if releases.get(lock['version']) != lock['commit']:
+        raise ValueError('wizskills.lock does not match an annotated WizSkills tag')
+
+    newest = max(releases, key=precedence)
+    if precedence(lock['version']) < precedence(newest):
+        raise ValueError(f"stale wizskills.lock: v{lock['version']} is behind WizSkills v{newest}")
+
+
 def problems(root):
     found = []
     for rel in carried(root):
@@ -45,7 +75,7 @@ def problems(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument('--root', default=str(Path(__file__).resolve().parents[2]),
-                        help='the ClosedWiz checkout (default: this one)')
+                        help='the OpenWiz checkout (default: this one)')
     args = parser.parse_args(argv)
     try:
         found = problems(Path(args.root).resolve())

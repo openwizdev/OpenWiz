@@ -37,7 +37,7 @@ at the first fail:
                        a fake repository: previews only, no --yes, and no GitHub write
 
 Every command runs in a stranger's environment: `env -i`, a fresh HOME, and a PATH holding only
-python3, git, sh, uname, ldd (Linux), the fake gh and claude (fakes/) and recording cargo, rustc,
+python3, git, sh, uname, ldd (Linux), awk, the fake gh and claude (fakes/) and recording cargo, rustc,
 rustup, npm, node and npx, which fail the step that calls them. No other agent or host CLI
 (ABSENT, room-cli included) may be on it. It writes the receipt (contracts/rehearsal.v1.md) to
 FILE and exits 0 on pass, 1 on fail, printing the failed step's commands and their exact output;
@@ -50,7 +50,7 @@ SCHEMA = 'openwiz.rehearsal.v1'
 STEPS = ('preflight', 'install', 'build_identity', 'setup', 'skills', 'first_fleet_dry_run')
 TARGETS = ('aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
 BUILD_TOOLS = ('cargo', 'rustc', 'rustup', 'npm', 'node', 'npx')
-ALLOWED = ('python3', 'git', 'sh', 'uname', 'ldd')
+ALLOWED = ('python3', 'git', 'sh', 'uname', 'ldd', 'awk')
 ABSENT = ('room-cli', 'cloudroom', 'codex', 'openwiz', 'boat', 'hermes', 'acpx', 'openclaw', 'droid', 'runpane',
           'pane', 'cursor-agent', 'cursor', 'opencode', 'gemini', 'amp', 'aider', 'goose', 'copilot', 'qwen',
           'kiro', 'crush', 'jules', 'devin', 'oz', 'warp', 'openhands', 'capy', 'tembo', 'conductor', 'factory',
@@ -210,9 +210,22 @@ class Rehearsal:
         require(len(rows) == 1 and rows[0].get('state') == 'installed' and rows[0].get('path') == str(folder),
                 'Claude Code did not get the skills')
         pinned = Path(self.args.skills)
-        names = sorted(p.name for p in pinned.iterdir() if (p / 'SKILL.md').is_file())
+        shipped = {p.name for p in pinned.iterdir() if (p / 'SKILL.md').is_file()}
+        core = pinned / 'install/core.json'
+        try:
+            manifest = core.read_bytes()
+        except FileNotFoundError:
+            names = sorted(shipped)
+        else:
+            data = json.loads(manifest)
+            require(data['schema'] == 'openwiz.core-skills.v1', 'invalid pinned core schema')
+            names = data['skills']
+            require(isinstance(names, list) and all(isinstance(n, str) and n in shipped for n in names)
+                    and len(names) == len(set(names)), 'invalid pinned core skills')
         missing = [n for n in names if not (folder / n / 'SKILL.md').is_file()]
         require(names and not missing, 'the Claude Code skills folder lacks %s' % ', '.join(missing or ['all']))
+        require(sorted(p.parent.name for p in folder.glob('*/SKILL.md')) == sorted(names),
+                'the installed skills differ from the pinned defaults')
         for path in ('install/SKILL.md', 'install/scripts/first_fleet.py'):
             require((folder / path).read_bytes() == (pinned / path).read_bytes(),
                     'the installed %s is not the pinned release\'s' % path)

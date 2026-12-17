@@ -18,6 +18,7 @@ with no OpenWiz sources and no skills checkout. Recording `cargo`, `rustc`,
 Fixtures prove the composition, its gates and its refusals; never a real
 release, account, machine, elapsed time or live behaviour.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -49,7 +50,6 @@ TARGET = 'x86_64-unknown-linux-gnu'
 VERSION = '0.0.99'
 NAME = 'openwiz-' + TARGET
 BASE = 'https://github.com/openwizdev/OpenWiz/releases/'
-LINE = 'Install OpenWiz from github.com/openwizdev/OpenWiz'
 ORDER = ['Preflight', 'Verified install', 'Setup and connections', 'Skills into your agents, then carry on', 'Teach',
          'The onboarding road']
 # #2293 (PR6, copy only): independent literals for the free-only release copy.
@@ -142,7 +142,7 @@ def bundle_assets(source):
     assets.update(tracked(TOOLS / 'setup', 'runtime/setup/'))
     assets.update(tracked(ROOT / 'tools/github-app', 'runtime/github-app/'))
     assets['runtime/access/access.py'] = (TOOLS / 'access/access.py').read_bytes()
-    for skill in ('setup', 'grill', 'to-spec', 'to-tickets', 'launch-fleet', 'install'):  # the 0.2.0 catalog (#1187)
+    for skill in json.loads((ROOT / 'skills/install/core.json').read_bytes())['skills']:
         assets.update(tracked(ROOT / 'skills' / skill, f'runtime/skills/{skill}/'))
     runtime_test = 'runtime/skills/launch-fleet/test/ops-protocol/'
     assets = {k: v for k, v in assets.items()
@@ -257,6 +257,9 @@ class Consumer:
         self.dir.chmod(0o700)
         self.home = self.dir / 'home'
         self.home.mkdir(mode=0o700)
+        hosts = self.home / '.config/gh/hosts.yml'
+        hosts.parent.mkdir(parents=True)
+        hosts.write_text('github.com:\n    user: synthetic-owner\n    oauth_token: %s\n' % PERSONAL)
         self.project = self.dir / 'project'
         shutil.copytree(CONNECT / 'consumer', self.project)
         self.root = self.home / '.local/lib/openwiz'
@@ -323,7 +326,7 @@ class Consumer:
         if getattr(self, 'host', None):
             env['JOURNEY_HOST'] = self.host
         env.update(HOME=str(self.home), PATH='%s:%s:/usr/bin:/bin' % (self.shims, self.gh),
-                   GH_TOKEN=PERSONAL, SYNTHETIC_SCENARIO=str(self.scenario),
+                   SYNTHETIC_SCENARIO=str(self.scenario),
                    SYNTHETIC_CALLS=str(self.calls), JOURNEY_FAKES=str(self.fakes),
                    FAKE_GH_WORLD=str(self.world), JOURNEY_ENGINE_LOG=str(self.engine_log))
         return env
@@ -389,8 +392,9 @@ class InstallJourney(unittest.TestCase):
         plugin = json.loads((ROOT / '.wizskills/.claude-plugin/plugin.json').read_text())
         self.assertIn('./skills/install', plugin['skills'])
         skill = ROOT / 'skills/install/SKILL.md'
-        self.assertIn('> ' + LINE + '\n', skill.read_text())
-        self.assertIn('Install OpenWiz from', skill.read_text().split('\n---\n', 1)[0], 'its description names the line')
+        self.assertIn('> Install OpenWiz\n', skill.read_text())
+        self.assertIn('description: Install OpenWiz and guide first-fleet onboarding.',
+                      skill.read_text().split('\n---\n', 1)[0], 'its description names the line')
         self.assertEqual(steps(skill), ORDER)
 
     def test_the_packaged_skill_and_guide_offer_free_now_and_paid_plans_later(self):
@@ -398,10 +402,13 @@ class InstallJourney(unittest.TestCase):
         # OpenWiz upgrade; no price, trial or checkout; no referral, and the copy says why.
         for path in ('skills/install/SKILL.md', 'docs/install.md'):
             with self.subTest(path):
-                text = ' '.join((ROOT / path).read_text().split())
+                copy = (ROOT / path).read_text()
+                text = ' '.join(copy.split())
                 self.assertIn(FREE_ONLY, text)
                 self.assertIn(NO_REFERRAL, text)
-                self.assertEqual(not_offered((ROOT / path).read_text()), [])
+                reader = re.compile(r"line=\$\(awk 'NR==1 .*?}' ", re.S)
+                copy = reader.sub(lambda m: re.sub(r'\$0(?=!="---"| !~ |=="metadata:"|; sub)', 'RECORD', m[0]), copy)
+                self.assertEqual(not_offered(copy), [])
                 self.assertEqual(set(re.findall(r'cloudroom\.dev/[^\s`)]*', text)), {'cloudroom.dev/pricing'},
                                  "CloudRoom's own page, with no referral code or parameter")
 
@@ -481,7 +488,9 @@ class InstallJourney(unittest.TestCase):
             self.assertIn('[teach.md](teach.md)', section(installed / 'SKILL.md', 'Teach'))
             up_front = (installed / 'teach.md').read_text().split('## Up front\n', 1)[1].split('\n## ', 1)[0]
             said = ' '.join(line for line in up_front.splitlines() if line.startswith('> '))
-            for concept in ('factory of coding agents', 'tickets', 'review', 'merge', 'your yes'):
+            for concept in ('coordinates the AI tools', 'work stays in your own GitHub', 'wait for you',
+                            'follow the work at openwiz.dev/app',
+                            'before anything is created, changed, paid for or made public'):
                 self.assertIn(concept, said)
 
         def first_fleet():
@@ -990,5 +999,105 @@ class OwnSettings(unittest.TestCase):
             'fix claude': choice(fixers[0][4]), 'fix gpt': choice(fixers[1][4])}), models,
             'the older tables start what the Models table resolves to')
 
+
+def journey_jobs():
+    raw = os.environ.get('JOURNEY_JOBS')
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    quota = None
+    try:
+        parts = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if len(parts) == 2 and parts[0] != 'max':
+            quota = max(1, int(parts[0]) // int(parts[1]))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    return max(1, min(4, min(avail, quota) if quota is not None else avail))
+
+
+def journey_plan(module=None):
+    ids = []
+    def collect(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                collect(item)
+            else:
+                ids.append('.'.join(item.id().split('.')[-2:]))
+    collect(unittest.defaultTestLoader.loadTestsFromModule(module or sys.modules[__name__]))
+    return ids
+
+
+def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=None):
+    ids = list(journey_plan() if plan is None else plan)
+    if not ids or len(set(ids)) != len(ids):
+        return 1
+    out = sys.stderr if stream is None else stream
+    workers = max(1, min(len(ids), journey_jobs() if jobs is None else jobs))
+    env = {**os.environ, 'JOURNEY_SERIAL': '1'}
+    run_one = runner or (lambda tid: subprocess.run(
+        [sys.executable, '-I', str(Path(__file__).resolve()), tid],
+        env=env, capture_output=True, text=True, timeout=timeout,
+    ))
+    completed, failures = {}, []
+    def execute(tid):
+        try:
+            res = run_one(tid)
+        except subprocess.TimeoutExpired as err:
+            return tid, False, f'TIMEOUT {tid}: {err}\n'
+        output = (res.stdout or '') + (res.stderr or '')
+        ok = (res.returncode == 0 and bool(re.search(r'^Ran 1 test in ', output, re.M))
+              and bool(re.search(r'^OK$', output, re.M)))
+        return tid, ok, output
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for tid, ok, output in pool.map(execute, ids):
+            completed[tid] = ok
+            if not ok:
+                failures.append((tid, output))
+    if len(completed) != len(ids) or failures:
+        for tid, output in failures:
+            out.write(f'FAIL: {tid}\n{output}\n')
+        return 1
+    out.write(f'Ran {len(ids)} tests in parallel ({workers} workers)\n\nOK\n')
+    return 0
+
+
+class ParallelRunner(unittest.TestCase):
+
+    def test_parallel_plan_covers_every_test_method_once(self):
+        expected = []
+        def walk(suite):
+            for item in suite:
+                if isinstance(item, unittest.TestSuite):
+                    walk(item)
+                else:
+                    expected.append('.'.join(item.id().split('.')[-2:]))
+        walk(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+        plan = journey_plan()
+        self.assertEqual(len(plan), len(set(plan)))
+        self.assertEqual(plan, expected)
+        self.assertGreaterEqual(len(plan), 21)
+
+    def test_parallel_run_fails_closed_on_worker_failure_or_early_exit(self):
+        ok = lambda tid: subprocess.CompletedProcess([tid], 0, '', '.\nRan 1 test in 0.01s\n\nOK\n')
+        buf = io.StringIO()
+        self.assertEqual(run_journey_parallel(['A.test_a', 'B.test_b'], runner=ok, jobs=2, stream=buf), 0)
+        self.assertIn('OK', buf.getvalue())
+
+        for label, bad, needle in [
+            ('failure', lambda tid: subprocess.CompletedProcess([tid], 1, '', 'FAIL: planted\n') if tid == 'B.test_b' else ok(tid), 'FAIL: planted'),
+            ('early-exit', lambda tid: subprocess.CompletedProcess([tid], 0, '', '') if tid == 'B.test_b' else ok(tid), 'FAIL: B.test_b'),
+            ('timeout', lambda tid: (_ for _ in ()).throw(subprocess.TimeoutExpired([tid], 1)) if tid == 'B.test_b' else ok(tid), 'TIMEOUT B.test_b'),
+        ]:
+            with self.subTest(case=label):
+                out = io.StringIO()
+                self.assertEqual(run_journey_parallel(['A.test_a', 'B.test_b'], runner=bad, jobs=2, stream=out), 1)
+                self.assertIn(needle, out.getvalue())
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and os.environ.get('JOURNEY_SERIAL') != '1':
+        sys.exit(run_journey_parallel())
     unittest.main()

@@ -54,7 +54,11 @@ check('the fake exits 2 on a documented line without GOOSE_MODE=auto', fake_exit
 row = runner.local.read_row(os.path.join(HERE, 'row.json'), 'goose')
 with runner.ThrowawayMachine(ROWS, 'goose', 'goose', FAKE, 'auto', ['GOOSE_MODE']) as env:
     code, out = env.start(FAKE_CLI_RECORD_ONLY='1', GOOSE_MODE='approve')
+    if code == 0:
+        runner.until(lambda: len(env.records()) >= 1)
     woke = env.driver('wake', out) if code == 0 else (1, {})
+    if woke[0] == 0:
+        runner.until(lambda: len(env.records()) >= 2)
     env.driver('stop', out)
     turns = env.records()
     sid = turns[0]['session'] if turns else ''

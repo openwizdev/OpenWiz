@@ -11,10 +11,10 @@ import os
 import re
 import selectors
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -762,6 +762,16 @@ class SetupTests(KeyFixture):
             with self.assertRaises(urllib.error.HTTPError) as bad:
                 urllib.request.urlopen(callback + "?code=synthetic-code&state=wrong")
             self.assertEqual(bad.exception.code, 400)
+            parsed = urllib.parse.urlsplit(callback)
+            with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as sock:
+                sock.sendall((
+                    f"GET {parsed.path}?code=synthetic-code&state={state} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{parsed.port}\r\n"
+                    "Host: other.example\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii"))
+                dup_response = sock.recv(4096)
+            self.assertTrue(dup_response.startswith(b"HTTP/1.0 400 "), dup_response)
             self.assertEqual(calls, [])
             with urllib.request.urlopen(callback + "?" + urllib.parse.urlencode(
                     {"code": "synthetic-code", "state": state})) as response:
@@ -1761,6 +1771,74 @@ class AgentSetupTests(KeyFixture):
                 self.assertEqual(calls, [])
                 self.assertFalse((self.state / "setup").exists())
 
+    def test_secret_store_refuses_symlinks_and_writable_paths(self):
+        root = Path(self.tmp.name)
+        link = root / "store-link"
+        link.symlink_to(self.store)
+        parent_link = root / "dir-link"
+        real_dir = root / "real-dir"
+        real_dir.mkdir(mode=0o700)
+        inside = real_dir / "store"
+        inside.write_bytes(self.store.read_bytes())
+        inside.chmod(0o700)
+        parent_link.symlink_to(real_dir)
+        group_writable = root / "store-gw"
+        group_writable.write_bytes(self.store.read_bytes())
+        group_writable.chmod(0o720)
+        world_writable = root / "store-ww"
+        world_writable.write_bytes(self.store.read_bytes())
+        world_writable.chmod(0o702)
+        writable_dir = root / "writable-dir"
+        writable_dir.mkdir(mode=0o770)
+        writable_dir.chmod(0o770)
+        in_writable_dir = writable_dir / "store"
+        in_writable_dir.write_bytes(self.store.read_bytes())
+        in_writable_dir.chmod(0o700)
+        dot_path = f"{root}/./fake-secret-store"
+        cases = [
+            ("symlink", str(link)),
+            ("symlink-parent", str(parent_link / "store")),
+            ("group-writable", str(group_writable)),
+            ("world-writable", str(world_writable)),
+            ("writable-parent", str(in_writable_dir)),
+            ("dot-segment", dot_path),
+        ]
+        for label, bad_store in cases:
+            with self.subTest(case=label), fake_github(self.pem) as (endpoint, calls, _b):
+                result = self.agent_run(
+                    endpoint, (), ("--agent-for", "synthetic-owner", "--secret-store", bad_store), store=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(calls, [])
+                self.assertFalse((self.state / "setup").exists())
+
+    def test_secret_store_rechecks_trust_and_agent_loopback_rejects_duplicate_host(self):
+        with fake_github(self.pem) as (endpoint, calls, _b):
+            process, _line, _start, form, base = self.agent_start(endpoint)
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(form.action).query)["state"][0]
+            callback = base + "/callback"
+            parsed = urllib.parse.urlsplit(callback)
+            with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as sock:
+                sock.sendall((
+                    f"GET {parsed.path}?code=synthetic-code&state={state} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{parsed.port}\r\n"
+                    "Host: other.example\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii"))
+                dup_response = sock.recv(4096)
+            self.assertTrue(dup_response.startswith(b"HTTP/1.0 400 "), dup_response)
+            self.assertEqual(calls, [])
+            self.store.chmod(0o720)
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                urllib.request.urlopen(callback + "?" + urllib.parse.urlencode(
+                    {"code": "synthetic-code", "state": state}))
+            self.assertEqual(failed.exception.code, 502)
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertFalse(self.sink.exists())
+            self.assert_no_key(stdout, stderr)
+
 
 CALLER_TOKENS = {name: f"synthetic-caller-{name.lower()}" for name in (
     "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")}
@@ -1836,7 +1914,55 @@ with patch("datetime.datetime", DeviceClock), patch("time.time", return_value=fi
                     self.assertEqual(json.loads(mints(calls)[-1][2]),
                                      {"permissions": SERVICE, "repositories": ["work"]})
             self.assertEqual(len(mints(calls)), 5)
-            self.assert_hidden("synthetic-installation-token", repr(calls))
+            self.assertEqual(revoked(calls), ["Bearer synthetic-installation-token"] * 4)
+            non_revoke = [c for c in calls if c[0] != "/installation/token"]
+            self.assert_hidden("synthetic-installation-token", repr(non_revoke))
+
+    def test_refresh_revokes_token_refused_after_minting_or_failed_save(self):
+        later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        soon = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+        cases = (
+            ("extra permission", {"permissions": dict(SERVICE, workflows="write")}),
+            ("too long", {"expires_at": later}),
+            ("too short", {"expires_at": soon}),
+            ("other repository", {"permissions": SERVICE, "read_profile": {
+                "repository_selection": "selected",
+                "repositories": [{"full_name": "synthetic-owner/x"}]}}),
+            ("all repositories", {"permissions": SERVICE, "read_profile": {
+                "repository_selection": "all",
+                "repositories": [{"full_name": "synthetic-owner/work"}]}}),
+        )
+        for name, change in cases:
+            with self.subTest(name), fake_github(self.pem) as (endpoint, calls, behavior):
+                behavior["permissions"] = SERVICE
+                behavior.update(change)
+                shutil.rmtree(self.state / "tokens", ignore_errors=True)
+                result = self.run_tool("refresh-token.py", endpoint, "--write")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", self.REFUSED))
+                self.assertEqual(revoked(calls), ["Bearer " + behavior["token"]])
+        if os.geteuid() != 0:
+            with self.subTest("save failure"), fake_github(self.pem) as (endpoint, calls, behavior):
+                behavior["permissions"] = SERVICE
+                tokens_dir = self.state / "tokens"
+                shutil.rmtree(tokens_dir, ignore_errors=True)
+                tokens_dir.mkdir(mode=0o700)
+                lock = tokens_dir / ".lock"
+                lock.write_bytes(b"")
+                lock.chmod(0o600)
+                tokens_dir.chmod(0o500)
+                try:
+                    result = self.run_tool("refresh-token.py", endpoint, "--write")
+                finally:
+                    tokens_dir.chmod(0o700)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", self.REFUSED))
+                self.assertEqual(revoked(calls), ["Bearer " + behavior["token"]])
+        with self.subTest("good token kept"), fake_github(self.pem) as (endpoint, calls, behavior):
+            behavior["permissions"] = SERVICE
+            shutil.rmtree(self.state / "tokens", ignore_errors=True)
+            result = self.run_tool("refresh-token.py", endpoint, "--write")
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, b"synthetic-installation-token\n", b""))
+            self.assertEqual(revoked(calls), [])
 
     def test_secret_key_mints_with_no_key_file_and_never_reaches_the_signer_environment(self):
         shutil.rmtree(self.app)

@@ -5,16 +5,94 @@ pub mod fleets;
 pub mod ghost;
 pub mod github_token;
 pub mod init;
-mod json_once;
+use openwiz_core::json_once;
 pub mod loop_files;
 pub mod loops;
+pub mod market;
 pub mod models;
-pub mod persona;
+pub mod receipt;
 pub mod response;
 mod settings;
 pub mod state;
+pub mod usage;
 pub mod usage_args;
 pub mod usage_history;
+
+pub mod version {
+    use std::ffi::OsString;
+    use std::io::Write;
+
+    pub const USAGE: &str = "  openwiz --version | -V\n";
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const COMMIT: &str = match option_env!("OPENWIZ_SERVICE_BUILD") {
+        Some(commit) => commit,
+        None => "unavailable",
+    };
+    pub const RELEASE_BUILD: bool = match option_env!("OPENWIZ_RELEASE_BUILD") {
+        Some(value) => matches!(value.as_bytes(), b"1"),
+        None => false,
+    };
+
+    pub fn short_commit(commit: &str) -> &str {
+        let valid = commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if valid { &commit[..7] } else { "unavailable" }
+    }
+
+    pub fn build_kind(version: &str, debug_assertions: bool, release_build: bool) -> &'static str {
+        if release_build && !debug_assertions && !version.contains('-') {
+            "release build"
+        } else {
+            "source build"
+        }
+    }
+
+    pub fn format_line(
+        version: &str,
+        commit: &str,
+        debug_assertions: bool,
+        release_build: bool,
+    ) -> String {
+        format!(
+            "openwiz {version} ({}) {}\n",
+            short_commit(commit),
+            build_kind(version, debug_assertions, release_build)
+        )
+    }
+
+    pub fn render() -> String {
+        format_line(VERSION, COMMIT, cfg!(debug_assertions), RELEASE_BUILD)
+    }
+
+    pub fn parse(args: &[OsString]) -> Result<(), &'static str> {
+        match args {
+            [flag] if flag == "--version" || flag == "-V" => Ok(()),
+            [flag, ..] if flag == "--version" || flag == "-V" => {
+                Err("--version takes no arguments")
+            }
+            _ => Err("expected --version or -V"),
+        }
+    }
+
+    pub fn run(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+        if let Err(message) = parse(args) {
+            let _ = writeln!(stderr, "openwiz: {message} (see openwiz --help)");
+            return crate::EXIT_USAGE;
+        }
+        let text = render();
+        if stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            let _ = writeln!(stderr, "openwiz: could not write output");
+            return crate::EXIT_READ_FAILED;
+        }
+        crate::EXIT_OK
+    }
+}
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -91,10 +169,10 @@ Usage:
   openwiz models list [--save] [--json]
   openwiz models set <role> <provider> <model> <effort> [--json] [--host NAME]
   openwiz models set <small-builder|fixer> follows-builder [--json] [--host NAME]
-{fleets_usage}{fleet_usage}{tick_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}  openwiz help --agent
+{fleets_usage}{fleet_usage}{tick_usage}{receipt_usage}{market_usage}{loops_usage}{loop_files_usage}{init_usage}{github_usage}  openwiz help --agent
   openwiz help
   openwiz --help
-
+{version_usage}
   help --agent  compact JSON catalogue of shipped commands, flags, effects,
                 success schemas and exits; no source calls or state changes
 
@@ -134,7 +212,7 @@ models show|list|set
   follows-builder form skips the catalogue. Roles: orchestrator, builder,
   reviewer, small-builder, fixer. --json prints openwiz.models-show.v1,
   openwiz.models-list.v1 or openwiz.models-set.v1.
-{loops_help}{loop_files_help}{fleets_help}{fleet_help}{tick_help}{github_help}
+{loops_help}{loop_files_help}{fleets_help}{fleet_help}{tick_help}{receipt_help}{market_help}{github_help}
 Exit codes:
   0  a result was printed, complete or partial
   1  a read failed
@@ -146,7 +224,7 @@ Exit codes:
   13 models: nothing can be offered right now; the report says why
   1  models show|list|set: fleet.md missing, unreadable or refused, or a failed write
   5  models set: not offered, or not writable to the Models table; nothing was changed
-{fleets_exit_codes}{fleet_exit_codes}On an error, stdout is empty unless ls, show or a help command fails to write or
+{fleets_exit_codes}{fleet_exit_codes}{receipt_exit_codes}{market_exit_codes}On an error, stdout is empty unless ls, show or a help command fails to write or
 flush output, when some of it may already be on stdout, or unless --json was given.
 With --json, a handled failure with no outcome report of its own prints
 openwiz.cli-error.v1 on stdout; a failed write or flush is the exception and
@@ -171,6 +249,13 @@ prints no JSON error. Diagnostics may appear on stderr either way.
         tick_help = fleet::tick::HELP,
         fleets_exit_codes = fleets::EXIT_CODES,
         fleet_exit_codes = fleet::EXIT_CODES,
+        receipt_usage = receipt::USAGE,
+        receipt_help = receipt::HELP,
+        receipt_exit_codes = receipt::EXIT_CODES,
+        market_usage = market::USAGE,
+        market_help = market::HELP,
+        market_exit_codes = market::EXIT_CODES,
+        version_usage = version::USAGE,
     )
 }
 
@@ -278,6 +363,9 @@ pub fn run(
 ) -> i32 {
     if args.first().is_some_and(|a| a == "settings") {
         return settings::run(&args[1..], stdout, stderr);
+    }
+    if args.first().is_some_and(|a| a == "usage") {
+        return usage::run(&args[1..], stdout, stderr);
     }
     if args.first().is_some_and(|a| a == "github") {
         return github_token::run(&args[1..], github_token::Context::system(), stdout, stderr);
