@@ -913,11 +913,18 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
             assert!(!root.join("skills").exists() && !root.join("calls").exists());
         }
     };
+    let manifest = build.join("install-manifest.json");
+    let saved = build.join("manifest.saved");
+    fs::rename(&manifest, &saved).unwrap();
+    check_local(id, "run the installed build");
+    fs::rename(&saved, &manifest).unwrap();
     fs::remove_file(root.join("current")).unwrap();
     check_local(id, "no matching selected build");
     let refusal = "listed only: no verified package yet";
     for data in [
+        full.replace("available", "being-built"),
         full.replace(&pin, ""),
+        full.replace(&pin, &"2".repeat(39)),
         full.replace("openwizdev/WizSkills@", "synthetic/WizSkills@"),
     ] {
         assert!(run(&data, id, false, 0).contains(refusal));
@@ -947,6 +954,14 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
         "installed driver differs from the verified package",
     );
     assert_eq!(fs::read_to_string(&approval).unwrap(), old_driver);
+    fs::write(&approval, "{").unwrap();
+    check_local("syn-review-driver", "invalid package metadata");
+    assert_eq!(fs::read_to_string(&approval).unwrap(), "{");
+    fs::write(&approval, old_driver.replace("0.9.0", "1.0.0")).unwrap();
+    let repaired = fs::read(&approval).unwrap();
+    assert!(run(&full, "syn-review-driver", false, 0).contains("drivers/relay/approval.json"));
+    assert_eq!(fs::read(&approval).unwrap(), repaired);
+    assert!(!log.exists() && !root.join("calls").exists());
     fs::remove_file(&approval).unwrap();
     fs::remove_dir(&installed).unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
