@@ -331,25 +331,19 @@ fn init_reports_signed_in_not_signed_in_and_unknown_logins_from_path_binaries() 
     assert!(!text.contains(leak));
 }
 
-#[test]
-fn init_login_check_never_opens_planted_home_token_files() {
-    let catches = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    let installed = Installed::new("logins-home-trap", true);
-    let leak = "syn-planted-home-token-9876543210";
-    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
-    fake_agent(&installed, "claude", &["auth", "status"], 0, "syn-cl-out");
-    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+const HOME_TOKEN_FIFO_CATCHES: &str = "catches: openwiz init opening or reading planted HOME token files instead of calling read-only status commands";
+const HOME_TOKEN_OPENED_MSG: &str = "planted HOME token file was opened during openwiz init";
 
-    let home = installed.root.join("home");
-    let fifo_paths = [
+fn home_token_fifo_paths(home: &Path) -> [PathBuf; 3] {
+    [
         home.join(".config/gh/hosts.yml"),
         home.join(".claude/.credentials.json"),
         home.join(".codex/auth.json"),
-    ];
+    ]
+}
+
+fn plant_home_token_fifos(home: &Path, leak: &str) -> [PathBuf; 3] {
+    let fifo_paths = home_token_fifo_paths(home);
     for p in &fifo_paths {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
     }
@@ -362,6 +356,16 @@ fn init_login_check_never_opens_planted_home_token_files() {
         .unwrap();
     assert!(mkfifo.success());
     fs::write(home.join(".netrc"), format!("password {leak}\n")).unwrap();
+    fifo_paths
+}
+
+fn run_init_with_home_token_fifo_trap(installed: &Installed, leak: &str) -> Output {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let home = installed.root.join("home");
+    let fifo_paths = plant_home_token_fifos(&home, leak);
 
     let finished = Arc::new(AtomicBool::new(false));
     let opened = Arc::new(AtomicBool::new(false));
@@ -395,8 +399,20 @@ fn init_login_check_never_opens_planted_home_token_files() {
     );
     assert!(
         !opened.load(Ordering::SeqCst),
-        "{catches}: planted HOME token file was opened during openwiz init"
+        "{HOME_TOKEN_FIFO_CATCHES}: {HOME_TOKEN_OPENED_MSG}"
     );
+    out
+}
+
+#[test]
+fn init_login_check_never_opens_planted_home_token_files() {
+    let installed = Installed::new("logins-home-trap", true);
+    let leak = "syn-planted-home-token-9876543210";
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "claude", &["auth", "status"], 0, "syn-cl-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+
+    let out = run_init_with_home_token_fifo_trap(&installed, leak);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.lines().any(|l| l == "  gh: signed in"), "{text}");
     assert!(
@@ -405,6 +421,61 @@ fn init_login_check_never_opens_planted_home_token_files() {
     );
     assert!(text.lines().any(|l| l == "  Codex: signed in"), "{text}");
     assert!(!text.contains(leak));
+}
+
+#[test]
+fn init_credential_fifo_trap_fails_fast_when_planted_token_file_is_opened() {
+    let catches = "catches: credential FIFO cleanup hanging indefinitely when a planted credential file is opened instead of failing fast on the credential-open assertion";
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let installed = Installed::new("logins-home-trap-planted-read", true);
+    let leak = "syn-planted-home-token-read-probe";
+    let netrc = installed.root.join("home/.netrc");
+    fake_gh_with_auth_status(&installed, 0, "syn-gh-out");
+    fake_agent(&installed, "codex", &["login", "status"], 0, "syn-cx-out");
+    write_exec(
+        &installed.root.join("bin/claude"),
+        "#!/usr/bin/python3 -I\nimport os, sys\nwith open(os.path.join(os.environ['HOME'], '.claude', '.credentials.json'), 'r', encoding='utf-8') as f:\n    f.read()\nsys.exit(0)\n",
+    );
+
+    let started = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_init_with_home_token_fifo_trap(&installed, leak);
+        }));
+        let netrc_after = fs::read_to_string(&netrc).ok();
+        let _ = tx.send((outcome, netrc_after));
+    });
+
+    let (outcome, netrc_after) = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+        panic!(
+            "{catches}: credential FIFO trap hung past 5s without reaching the credential-open assertion"
+        )
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "{catches}: took {elapsed:?}"
+    );
+    let payload = outcome.expect_err(&format!(
+        "{catches}: planted read of .claude/.credentials.json was not caught"
+    ));
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(HOME_TOKEN_OPENED_MSG),
+        "{catches}: unexpected panic message: {message}"
+    );
+    assert_eq!(
+        netrc_after.as_deref(),
+        Some("password syn-planted-home-token-read-probe\n"),
+        "{catches}: unrelated .netrc file was modified or lost"
+    );
 }
 
 fn find_real_gh() -> Option<PathBuf> {
