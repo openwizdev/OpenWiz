@@ -113,6 +113,9 @@ def module(name, path):
     return value
 
 
+shared = module('journey_support', ONBOARD_TESTS / 'test_journey.py')
+
+
 def entry():
     """The actual install entry, loaded as a module so the transport can be injected."""
     return module('openwiz_install_entry', ENTRY)
@@ -276,7 +279,12 @@ class Consumer:
         # world through the journey's gh.py, alone in its own folder.
         self.gh = self.dir / 'gh'
         self.gh.mkdir()
-        (self.gh / 'gh').write_text('#!/bin/sh\nexec /usr/bin/python3 -I "%s" "$@"\n' % (HERE / 'gh.py'))
+        if any(ch.isspace() for ch in sys.executable):
+            wrapper = '#!/bin/sh\nexec %s -ISB %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(str(HERE / 'gh.py')))
+        else:
+            wrapper = ('#!%s -ISB\nimport sys\nsys.path.insert(0, %r)\nimport gh\nsys.exit(gh.main(sys.argv[1:]))\n'
+                       % (sys.executable, str(HERE)))
+        (self.gh / 'gh').write_text(wrapper)
         (self.gh / 'gh').chmod(0o755)
         self.world = self.dir / 'github.json'
         self.engine_log = self.dir / 'engine.log'
@@ -333,8 +341,14 @@ class Consumer:
         return env
 
     def run(self, argv, check=None):
-        result = subprocess.run(argv, cwd=self.project, env=self.env(), capture_output=True,
-                                text=True, timeout=120)
+        if getattr(self, 'runtime', None) and argv[:3] == [sys.executable, '-I', '-B']:
+            result = shared.direct(Path(argv[3]), argv[4:], self.env(), self.project, shared.load_tool(HERE / 'gh.py'))
+        elif getattr(self, 'runtime', None) and argv[:2] == [str(self.runtime.parent / 'openwiz'), 'init']:
+            result = shared.direct(self.runtime / 'setup/init.py', argv[2:], self.env(), self.project,
+                                   shared.load_tool(HERE / 'gh.py'))
+        else:
+            result = subprocess.run(argv, cwd=self.project, env=self.env(), capture_output=True,
+                                    text=True, timeout=120)
         self.outputs.append(result.stdout + result.stderr)
         if check is not None:
             self.case.assertEqual(result.returncode, check, (argv, result.stdout, result.stderr))
@@ -668,7 +682,7 @@ class InstallJourney(unittest.TestCase):
 
     def test_an_interrupted_download_installs_nothing_until_it_completes(self):
         c = Consumer(self)
-        published = release(c.dir / 'published')
+        published = self.clone_published(c)
         cut = dict(published, files={k: v for k, v in published['files'].items() if k != published['archive']})
         out = io.StringIO()
         self.assertEqual(entry().main(['download', '--target', TARGET, '--dir', str(c.downloads)],
@@ -710,14 +724,14 @@ class InstallJourney(unittest.TestCase):
         # R7: a new user's HOME has no ~/.local/lib; the documented install still completes.
         c = Consumer(self)
         self.assertFalse((c.home / '.local').exists())
-        result, _ = self.install(c, release(c.dir / 'published'))
+        result, _ = self.install(c, self.clone_published(c))
         self.assertTrue(result['activated'])
         for folder in (c.home / '.local', c.home / '.local/lib', c.root):
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
 
     def test_the_install_parent_is_never_made_outside_home_or_through_a_link(self):
         c = Consumer(self)
-        published = release(c.dir / 'published')
+        published = self.clone_published(c)
         out = io.StringIO()
         self.assertEqual(entry().main(['download', '--target', TARGET, '--dir', str(c.downloads)],
                                       fetch=Transport(published), stdout=out), 0, out.getvalue())
@@ -774,6 +788,9 @@ class InstallJourney(unittest.TestCase):
 
     def onboarding(self, c, identity=None, api=None):
         """The onboarding journey through the installed helper, its Connect step on the installed tools."""
+        if self._testMethodName in ('test_both_identities_continue_through_the_installed_tools',
+                                    'test_a_resumed_connect_repeats_no_effect'):
+            c.runtime = self.build / 'runtime'
         onboard = module('onboard_journey', ONBOARD_TESTS / 'test_journey.py')
         self.repository = onboard.JOURNEY['repo']  # the conversation's one repository
         said = onboard.answers(onboard.JOURNEY['turns'])
@@ -1145,6 +1162,9 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
     template_ctx = build_journey_templates() if runner is None else contextlib.nullcontext({})
     with template_ctx as template_env:
         env = {**os.environ, **template_env, 'JOURNEY_SERIAL': '1'}
+        if runner is None and hasattr(os, 'fork'):
+            shared.load_tool(HERE / 'gh.py').init_gh()
+            return shared.fork_plan(sys.modules[__name__], ordered, workers, timeout, out, lambda tid: env)
         run_one = runner or (lambda tid: subprocess.run(
             [sys.executable, '-I', str(Path(__file__).resolve()), tid],
             env=env, capture_output=True, text=True, timeout=timeout,
@@ -1173,6 +1193,29 @@ def run_journey_parallel(plan=None, runner=None, jobs=None, timeout=180, stream=
 
 
 class ParallelRunner(unittest.TestCase):
+    def test_direct_gh_resets_world_and_headers(self):
+        gh = module('journey_gh', HERE / 'gh.py')
+        with mock.patch('os.execv', side_effect=AssertionError('unexpected execv')):
+            for argv, header in [(['api', 'user'], False), (['api', '--include', '-X', 'GET', 'user'], True)]:
+                c = Consumer(self)
+                c.github()
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, c.env()), contextlib.redirect_stdout(out):
+                    self.assertEqual(gh.main(argv), 0)
+                self.assertEqual(out.getvalue().startswith('HTTP/2.0 200'), header)
+                self.assertEqual(json.loads(c.world.read_text())['log'], [['GET', 'user']])
+
+    def test_gh_wrapper_preserves_arguments_with_both_shebangs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            alias = Path(folder) / "python 'quoted' $"
+            alias.symlink_to(sys.executable)
+            for binary in (sys.executable, str(alias)):
+                with mock.patch.object(sys, 'executable', binary):
+                    c = Consumer(self)
+                c.github()
+                result = c.run(['gh', 'api', '--include', '-X', 'GET', 'user'], 0)
+                self.assertTrue(result.stdout.startswith('HTTP/2.0 200'))
+                self.assertEqual(json.loads(c.world.read_text())['log'], [['GET', 'user']])
 
     def test_parallel_plan_covers_every_test_method_once(self):
         expected = []

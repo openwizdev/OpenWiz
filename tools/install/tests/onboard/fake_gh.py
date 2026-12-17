@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import functools
 import importlib.util
 import os
 import sys
@@ -11,6 +12,7 @@ INSTALL_GH = os.path.join(SKILLS, 'install', 'tests', 'fixtures', 'fake_gh.py')
 INIT_GH = os.path.join(os.path.dirname(HERE), 'init', 'fake_gh.py')
 
 
+@functools.lru_cache(None)
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -25,6 +27,8 @@ _ISSUE_VIEW_META = (
     '| join(" ") | if . == "" then "none" else . end)\\t\\(.title)"'
 )
 _FAST_ISSUE_VIEW = {
+    ('subIssues', '.subIssues'),
+    ('number,title,blockedBy', '{number, title}'),
     ('subIssues', _ISSUE_VIEW_SUB_ISSUES),
     ('body', _ISSUE_VIEW_BODY),
     ('number,title,blockedBy', _ISSUE_VIEW_META),
@@ -79,6 +83,12 @@ def _fast_issue_view(argv):
         if not all(type(num) is int for num in subs):
             return None
         rendered = '\n'.join([str(len(subs)), *[str(num) for num in subs]]) + '\n'
+        if expr == '.subIssues':
+            data = {'totalCount': len(subs), 'nodes': [{'number': n} for n in subs]}
+            rendered = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+    elif expr == '{number, title}':
+        data = {'number': number, 'title': issue.get('title')}
+        rendered = json.dumps(data, ensure_ascii=False, indent=2).replace('\x7f', '\\u007f') + '\n'
     elif fields == 'body':
         body = issue.get('body')
         if body is None or body is False:
@@ -116,7 +126,10 @@ def main(argv):
         prev = os.environ.get('FAKE_GH_WORLD')
         os.environ['FAKE_GH_WORLD'] = os.environ['FAKE_GH_REPOS']
         try:
-            return _load('_onboard_init_gh', INIT_GH).main(argv)
+            mod = _load('_onboard_init_gh', INIT_GH)
+            mod.WORLD = os.environ['FAKE_GH_WORLD']
+            mod.INCLUDE = True
+            return mod.main(argv)
         finally:
             if prev is None:
                 os.environ.pop('FAKE_GH_WORLD', None)
@@ -136,6 +149,11 @@ def main(argv):
         page = [{'body': c['body'], 'user': {'login': c.get('author', 'synthetic-factory[bot]')}
                  if c.get('author', 'synthetic-factory[bot]') is not None else None}
                 for c in (issue[0]['comments'] if issue else [])]
+        if argv[4] == '.[] | {author: .user.login, body} | @json':
+            for item in page:
+                value = {'author': (item['user'] or {}).get('login'), 'body': item['body']}
+                print(json.dumps(value, ensure_ascii=False, separators=(',', ':')).replace('\x7f', '\\u007f'))
+            return 0
         return subprocess.run(['jq', '-r', argv[4]], input=json.dumps(page), text=True).returncode
     return _load('_onboard_fleet_gh', FLEET_GH).run(argv)
 
