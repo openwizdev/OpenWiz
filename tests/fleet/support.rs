@@ -88,20 +88,28 @@ pub fn openwiz_release() -> PathBuf {
                 .to_path_buf();
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
             let build = Command::new(cargo)
-                .args(["build", "--release", "--locked", "-p", "openwiz-tests"])
+                .args(["build", "--locked", "-p", "openwiz-tests"])
                 .args(["--example", "openwiz", "--target-dir"])
                 .arg(&target)
                 .current_dir(ROOT)
                 .output()
-                .expect("run cargo build --release");
+                .expect("run cargo build --example openwiz");
             assert!(
                 build.status.success(),
-                "cargo build --release failed:\n{}",
+                "cargo build --example openwiz failed:\n{}",
                 String::from_utf8_lossy(&build.stderr)
             );
-            target.join("release").join("examples").join("openwiz")
+            target.join("debug/examples/openwiz")
         })
         .clone()
+}
+
+#[test]
+fn fleet_uses_the_debug_example() {
+    let fixture = openwiz_release();
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    assert_eq!(fixture, target.join("debug/examples/openwiz"));
+    assert!(fixture.is_file(), "missing fixture: {}", fixture.display());
 }
 
 pub fn fakes_on_path(test: &str) -> (PathBuf, String) {
