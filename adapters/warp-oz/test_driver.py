@@ -17,7 +17,7 @@ KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
 sys.path.insert(0, KIT)
 from adapter_tests import call_driver, module
 sys.path.pop(0)
-WARP_OZ = module(DRIVER, 'warp-oz_driver')
+WARP_OZ = module(DRIVER, 'warp_oz_driver')
 _spec = importlib.util.spec_from_file_location('kit', os.path.join(KIT, 'kit.py'))
 kit = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(kit)

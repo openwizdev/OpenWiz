@@ -67,7 +67,7 @@ class Pane(unittest.TestCase):
     def driver(self, cmd, request, **env):
         settings = dict(self.env, **env)
         attrs = (('STATE', settings['OPENWIZ_PANE_STATE']),)
-        code, stdout, stderr = call_driver(PANE, DRIVER, cmd, request, settings, module_attrs=attrs)
+        code, stdout, _ = call_driver(PANE, DRIVER, cmd, request, settings, module_attrs=attrs)
         return code, json.loads(stdout)
 
     def called(self):

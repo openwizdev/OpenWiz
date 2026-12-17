@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(HERE, '..', '..', 'kernel', 'driver-kit'))
 from adapter_tests import alive, call_driver, module
 sys.path.pop(0)
 DRIVER = os.path.join(HERE, 'driver')
-FACTORY = module(DRIVER, "factory_driver")
+FACTORY = module(DRIVER, 'factory_driver')
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit', 'kit.py')
 TOKEN = 'gh' + 'p_' + 'Synthetic0Factory0Value' * 2
 API_KEY = 'fk' + '-synthetic0factory0value'
@@ -147,6 +147,18 @@ class Factory(unittest.TestCase):
             time.sleep(0.05)
         return ready()
 
+    def wait_for_session(self, run, session):
+        path = os.path.join(self.env['OPENWIZ_FACTORY_STATE'], run + '.0.session')
+
+        def saved():
+            try:
+                with open(path) as f:
+                    return f.read() == session
+            except FileNotFoundError:
+                return False
+
+        self.assertTrue(self.until(saved), 'the supervisor did not save the first session')
+
     def test_turn_inherits_the_callers_environment_unchanged(self):
         seen = os.path.join(self.folder, 'turn-env.json')
         code, out = self.call('start', REQUEST, FAKE_ENV_LOG=seen)
@@ -160,6 +172,7 @@ class Factory(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(self.until(lambda: len(self.logged()) == 1), 'no turn ran')
         session = self.logged()[0][2]
+        self.wait_for_session(out['run'], session)
         self.assertEqual(self.call('wake', out), (0, dict(out, woke=True)))
         self.assertTrue(self.until(lambda: len(self.logged()) == 2), 'the wake ran no turn')
         self.assertEqual(self.logged()[0][3:], ('first', '-'))
@@ -309,6 +322,7 @@ class Factory(unittest.TestCase):
                                       FAKE_TURNS=calls, FAKE_DROID_ARGS=argv)
                 self.assertEqual(code, 0, out)
                 self.assertTrue(self.until(lambda: len(self.rows(calls)) == 1), calls)
+                self.wait_for_session(out['run'], self.rows(calls)[0][2])
                 code, woke = self.call('wake', out, FAKE_TURNS=calls, FAKE_DROID_ARGS=argv)
                 self.assertEqual((code, woke.get('woke')), (0, True), woke)
                 self.assertTrue(self.until(lambda: len(self.rows(calls)) == 2), calls)

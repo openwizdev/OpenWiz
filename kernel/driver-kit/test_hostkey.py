@@ -172,7 +172,9 @@ class KeyUse(Base):
 
 class Helper(Base):
     def test_a_good_request_reaches_the_registered_host_with_the_key_only_in_its_header(self):
-        code, out = self.run_helper(GOOD)
+        with patch.dict(os.environ, SSL_CERT_FILE='synthetic.pem'), patch.object(adapter_tests, '_HOSTKEY_MOD', None):
+            code, out = self.run_helper(GOOD)
+            self.assertEqual(os.environ.get('SSL_CERT_FILE'), 'synthetic.pem')
         self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
         [(line, headers, body)] = self.host.requests
         self.assertEqual(line, 'POST /v3/organizations/org-syn1/sessions HTTP/1.1')
