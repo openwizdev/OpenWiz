@@ -553,6 +553,42 @@ class Sprites(unittest.TestCase):
             f.seek(0)
             self.assertEqual(f.read(), '', 'the driver read an ambient value')
 
+    def test_start_refuses_linked_state_without_changing_the_target(self):
+        state = self.env['OPENWIZ_SPRITES_STATE']
+        target = os.path.join(self.folder, "other people's files")
+        os.symlink(target, state)
+        code, error = self.driver('start', REQUEST)
+        self.assertEqual(code, 1, error)
+        self.assertIn('cannot save runs', error['error'])
+        self.assertFalse(os.path.lexists(target))
+
+        os.mkdir(target)
+        os.chmod(target, 0o755)
+        for suffix in ('', '/', '/.'):
+            with self.subTest(suffix=suffix):
+                code, error = self.driver('start', REQUEST, OPENWIZ_SPRITES_STATE=state + suffix)
+                self.assertEqual(oct(os.stat(target).st_mode & 0o777), '0o755')
+                self.assertEqual(os.listdir(target), [])
+                self.assertEqual(code, 1, error)
+                self.assertIn('cannot save runs', error['error'])
+
+    def test_stop_refuses_linked_state_and_retries_with_the_original_record(self):
+        state = self.env['OPENWIZ_SPRITES_STATE']
+        code, run = self.driver('start', REQUEST)
+        self.assertEqual(code, 0, run)
+        self.assertTrue(self.ended(run))
+        before = self.saved_run(run)
+        os.unlink(os.path.join(state, run['run'] + '.lock'))
+        link = os.path.join(self.folder, 'linked state')
+        os.symlink(state, link)
+        code, error = self.driver('stop', run, OPENWIZ_SPRITES_STATE=link)
+        self.assertEqual(code, 1, error)
+        self.assertIn('cannot lock run', error['error'])
+        self.assertFalse(os.path.lexists(os.path.join(state, run['run'] + '.lock')))
+        self.assertEqual(self.saved_run(run), before)
+        self.assertEqual(self.driver('stop', run), (0, dict(run, stopped=True)))
+        self.assertEqual(self.saved_run(run), dict(before, stopped=True))
+
     def test_the_state_folder_and_every_file_in_it_are_owner_only(self):
         state = self.env['OPENWIZ_SPRITES_STATE']
         os.mkdir(state, 0o755)
