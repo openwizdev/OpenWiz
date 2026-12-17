@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import contextlib
+import functools
+import io
 import json
 import os
 from pathlib import Path
@@ -84,7 +87,78 @@ def answers():
     return got
 
 
+@functools.lru_cache(maxsize=1)
+def _tracked_files():
+    listed = subprocess.run(['git', 'ls-files', '-z', '--', 'tools/ci-overload'], cwd=ROOT,
+                            capture_output=True, check=True).stdout.decode().split('\0')
+    return tuple(filter(None, listed))
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fake_gh_run(bin_dir, cmd, **kwargs):
+    gh_path = str(bin_dir / 'gh')
+    with open(gh_path + '.json') as handle:
+        answered = json.load(handle)
+    raw_args = [str(a) for a in cmd[1:]]
+    args = [a for a in raw_args if a != '--include']
+    if args[:2] == ['api', 'graphql'] and len(args) == 4 and args[2] == '-f' and args[3].startswith('query='):
+        key = 'graphql'
+    else:
+        key = args[1] if args[:1] == ['api'] and len(args) == 2 else None
+    if key not in answered:
+        return subprocess.CompletedProcess(cmd, 1, b'', b'gh: Not Found (HTTP 404)\n')
+    with open(gh_path + '.log', 'a') as log:
+        log.write(str(key) + '\n')
+    got = answered[key]
+    response = got['gh'] if type(got) is dict and 'gh' in got else {'body': got}
+    if 'advance' in response:
+        with open(gh_path + '.clock', 'r+') as clock:
+            now = int(clock.read() or 0) + response['advance']
+            clock.seek(0)
+            clock.truncate()
+            clock.write(str(now))
+    if 'raw' in response:
+        return subprocess.CompletedProcess(cmd, 0, response['raw'].encode('utf-8'), b'')
+    status = response.get('status', 200)
+    headers = {'X-Ratelimit-Resource': 'graphql' if key == 'graphql' else 'core', 'X-Ratelimit-Remaining': '4000'}
+    headers.update(response.get('headers', {}))
+    parts = []
+    if '--include' in raw_args:
+        parts.append('HTTP/2.0 %d %s\n' % (status, 'OK' if status < 400 else 'Error'))
+        parts.append(''.join('%s: %s\r\n' % item for item in sorted(headers.items())) + '\r\n')
+    parts.append(json.dumps(response['body']))
+    out = ''.join(parts).encode('utf-8')
+    if status >= 400 or (key == 'graphql' and 'errors' in response['body']):
+        err = ('gh: synthetic error (HTTP %d)\n' % status).encode('utf-8')
+        return subprocess.CompletedProcess(cmd, 1, out, err)
+    return subprocess.CompletedProcess(cmd, 0, out, b'')
+
+
 class Supply(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._shared_tmp = tempfile.TemporaryDirectory()
+        checkout = Path(cls._shared_tmp.name) / 'checkout'
+        for name in _tracked_files():
+            target = checkout / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
+        cls._shared_tool = checkout / 'tools/ci-overload'
+        cls._reader_mod = _load_module('ci_overload_read_queue_under_test', cls._shared_tool / 'read_queue.py')
+        cls._supply_mod = _load_module('ci_overload_supply_under_test', cls._shared_tool / 'supply.py')
+        cls._supply_mod.read_queue = cls._reader_mod
+        cls._alarm_mod = _load_module('ci_overload_alarm_under_test', cls._shared_tool / 'alarm.py')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._shared_tmp.cleanup()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -96,60 +170,75 @@ class Supply(unittest.TestCase):
         fake.chmod(0o755)
         self.output = self.root / 'private' / 'observation.json'
         self.output.parent.mkdir()
-        self.tool = self.clean_copy()
+        self.tool = self._shared_tool
 
-    def clean_copy(self):
-        listed = subprocess.run(['git', 'ls-files', '-z', '--', 'tools/ci-overload'], cwd=ROOT,
-                                capture_output=True, check=True).stdout.decode().split('\0')
-        for name in filter(None, listed):
-            target = self.root / 'checkout' / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
-        return self.root / 'checkout/tools/ci-overload'
+    def _run_fake_gh(self, cmd, *args, **kwargs):
+        if not args and isinstance(cmd, list) and cmd[:1] == ['gh']:
+            return _fake_gh_run(self.bin, cmd, **kwargs)
+        return subprocess.run(cmd, *args, **kwargs)
 
-    def supply(self, answered, supplier=None):
+    def supply(self, answered, supplier=None, subprocess_cli=False):
         (self.bin / 'gh.json').write_text(json.dumps(answered))
         (self.bin / 'gh.clock').write_text('0')
         (self.bin / 'gh.log').write_text('')
-        env = {'PATH': str(self.bin), 'HOME': str(self.root), 'LANG': 'C.UTF-8'}
-        return subprocess.run([sys.executable, '-I', str(supplier or self.tool / 'supply.py'), '--repository', REPO,
-                               '--output', str(self.output)], env=env, capture_output=True, text=True, timeout=60)
+        if supplier is not None or subprocess_cli:
+            env = {'PATH': str(self.bin), 'HOME': str(self.root), 'LANG': 'C.UTF-8'}
+            return subprocess.run([sys.executable, '-I', str(supplier or self.tool / 'supply.py'),
+                                   '--repository', REPO, '--output', str(self.output)],
+                                  env=env, capture_output=True, text=True, timeout=60)
+        argv = ['--repository', REPO, '--output', str(self.output)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self._reader_mod.subprocess, 'run', self._run_fake_gh), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = self._supply_mod.main(argv)
+            except SystemExit as exc:
+                rc = 0 if exc.code is None else exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess([str(self.tool / 'supply.py'), *argv], rc, out.getvalue(), err.getvalue())
 
     def observe(self, answered, start=None):
         start = int(time.time()) if start is None else start
         (self.bin / 'gh.json').write_text(json.dumps(answered))
         (self.bin / 'gh.clock').write_text('0')
         (self.bin / 'gh.log').write_text('')
-        spec = importlib.util.spec_from_file_location('read_queue_' + self.id().replace('.', '_'),
-                                                      self.tool / 'read_queue.py')
-        reader = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(reader)
-        with mock.patch.dict(os.environ, {'PATH': str(self.bin)}):
-            observation = reader.observe(REPO, lambda: start + int((self.bin / 'gh.clock').read_text()))
-        self.output.write_bytes(reader.wire(observation))
+        with mock.patch.object(self._reader_mod.subprocess, 'run', self._run_fake_gh):
+            observation = self._reader_mod.observe(REPO, lambda: start + int((self.bin / 'gh.clock').read_text()))
+        self.output.write_bytes(self._reader_mod.wire(observation))
         return observation
 
     def requests(self):
         return (self.bin / 'gh.log').read_text().splitlines()
 
-    def guard(self, observed=None):
+    def guard(self, observed=None, subprocess_cli=False):
         state = self.root / 'private' / 'pause.json'
         now = [] if observed is None else ['--now', str(observed)]
-        result = subprocess.run([sys.executable, '-I', str(self.tool / 'alarm.py'), '--repository', REPO,
-                                 '--input', str(self.output), '--state', str(state), *now,
-                                 '--action', 'merge-batch'], capture_output=True, text=True, timeout=60)
+        argv = ['--repository', REPO, '--input', str(self.output), '--state', str(state), *now,
+                '--action', 'merge-batch']
+        if subprocess_cli:
+            result = subprocess.run([sys.executable, '-I', str(self.tool / 'alarm.py'), *argv],
+                                    capture_output=True, text=True, timeout=60)
+        else:
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, 'argv', [str(self.tool / 'alarm.py'), *argv]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = self._alarm_mod.main()
+                except SystemExit as exc:
+                    rc = 0 if exc.code is None else exc.code if isinstance(exc.code, int) else 1
+            result = subprocess.CompletedProcess([str(self.tool / 'alarm.py'), *argv], rc,
+                                                 out.getvalue(), err.getvalue())
         self.assertIn(result.returncode, (0, 1), result.stderr)
         return json.loads(result.stdout)
 
-    def written(self, answered):
-        result = self.supply(answered)
+    def written(self, answered, subprocess_cli=False):
+        result = self.supply(answered, subprocess_cli=subprocess_cli)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
         observation = json.loads(self.output.read_text())
         self.assertIs(type(observation['observed_at']), int)
         return observation
 
     def test_a_clean_checkout_supplies_a_complete_observation_the_guard_admits(self):
-        observation = self.written(answers())
+        observation = self.written(answers(), subprocess_cli=True)
         self.assertEqual(sorted(observation), ['budgets', 'complete', 'observed_at', 'queue', 'repository'])
         self.assertEqual((observation['repository'], observation['complete'], observation['queue']['complete']),
                          (REPO, True, True))
@@ -160,7 +249,7 @@ class Supply(unittest.TestCase):
         self.assertIsNone(jobs['job-8301']['started_at'])
         self.assertEqual(observation['budgets']['rest'],
                          {'remaining': 4000, 'limit': 5000, 'reset_at': RESET, 'retry_after': 0})
-        answer = self.guard()
+        answer = self.guard(subprocess_cli=True)
         self.assertEqual((answer['level'], answer['allowed'], answer['paused']), ('healthy', True, False))
 
     def test_an_unestablished_page_run_or_attempt_writes_complete_false(self):
@@ -210,6 +299,8 @@ class Supply(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (1, '', line))
                 self.assertFalse(self.output.exists())
                 self.assertEqual(sorted(os.listdir(self.output.parent)), [])
+        retry = self.written(answers())
+        self.assertTrue(retry['complete'])
 
     def test_no_backoff_signal_gives_retry_after_0_and_a_complete_observation(self):
         observation = self.written(answers())

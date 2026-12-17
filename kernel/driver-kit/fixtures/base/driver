@@ -43,6 +43,7 @@ def command(req, woken):
 
 LINUX = os.path.isdir('/proc/self') and hasattr(os, 'pidfd_open')
 PR_SET_CHILD_SUBREAPER = 36
+_REAL_POPEN = subprocess.Popen
 
 
 def ps(*args):
@@ -57,8 +58,9 @@ def ps(*args):
     return out.splitlines(), p.pid
 
 
-MACOS_SECONDS_BETWEEN_LOOKS = 0.2
-LOOKS_PER_OUTPUT_CHECK = 5
+MACOS_SECONDS_BETWEEN_LOOKS = 0.02
+LOOKS_PER_OUTPUT_CHECK = 50
+END_POLL_SECONDS = 0.01
 
 
 # PRIVACY: reads only ps's process table (pid, parent, group, state, start time), never any environment.
@@ -221,12 +223,44 @@ def launch(req, run, woken):
     if not shutil.which(req['harness']):
         raise Refused('harness %s is not installed here' % req['harness'],
                       'install %s and sign in to it yourself, then start again' % req['harness'])
+    cmd = command(req, woken)
+    forked = False
     try:
-        sup = subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--turn'] + command(req, woken),
-                               env=dict(os.environ, OPENWIZ_RUN=run), start_new_session=True,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        with sup.stdout:
-            line = sup.stdout.readline()
+        if subprocess.Popen is _REAL_POPEN and hasattr(os, 'fork'):
+            r_fd, w_fd = os.pipe()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                sup_pid = os.fork()
+            except OSError:
+                os.close(r_fd)
+                os.close(w_fd)
+                raise
+            if sup_pid == 0:
+                try:
+                    os.setsid()
+                    os.dup2(w_fd, 1)
+                    devnull = os.open(os.devnull, os.O_RDWR)
+                    os.dup2(devnull, 0)
+                    os.dup2(devnull, 2)
+                    os.closerange(3, 4096)
+                    os.environ['OPENWIZ_RUN'] = run
+                    supervise(cmd)
+                except BaseException:
+                    pass
+                finally:
+                    os._exit(0)
+            forked = True
+            os.close(w_fd)
+            with os.fdopen(r_fd, 'rb') as stream:
+                line = stream.readline()
+        else:
+            sup = subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--turn'] + cmd,
+                                   env=dict(os.environ, OPENWIZ_RUN=run), start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            sup_pid = sup.pid
+            with sup.stdout:
+                line = sup.stdout.readline()
     except OSError as e:
         raise Refused('harness %s did not start: %s' % (req['harness'], e.strerror), 'check that it runs by hand')
     try:
@@ -234,8 +268,13 @@ def launch(req, run, woken):
     except ValueError:
         turn = {'error': 'its supervisor did not answer'}
     if 'pid' not in turn:
+        if forked:
+            try:
+                os.waitpid(sup_pid, 0)
+            except ChildProcessError:
+                pass
         raise Refused('harness %s did not start: %s' % (req['harness'], turn['error']), 'check that it runs by hand')
-    return {'pid': turn['pid'], 'since': turn['since'], 'supervisor': sup.pid, 'supervisor_since': since(sup.pid)}
+    return {'pid': turn['pid'], 'since': turn['since'], 'supervisor': sup_pid, 'supervisor_since': since(sup_pid)}
 
 
 def running(turn, run):
@@ -245,20 +284,22 @@ def running(turn, run):
 def end(turns, run):
     kept = [(t['supervisor'], t['supervisor_since']) for t in turns if t and t['supervisor_since'] is not None]
     for sig, wait in ((signal.SIGTERM, GRACE), (signal.SIGKILL, 2)):
-        sent, deadline = set(), time.monotonic() + wait
+        sent, deadline, polls = set(), time.monotonic() + wait, 0
         while time.monotonic() < deadline:
             kept = [(p, t) for p, t in kept if since(p) == t]
             if not kept:
                 return
             if not LINUX:
-                writers = set().union(*(writing_to(turn_output(run, s)) for s, _ in kept))
+                writers = (set().union(*(writing_to(turn_output(run, s)) for s, _ in kept))
+                           if polls % 10 == 0 else set())
+                polls += 1
                 for p in set(members({s for s, _ in kept}, recorded_by(run, kept), writers)) - sent:
                     try:
                         os.kill(p, sig)
                         sent.add(p)
                     except OSError:
                         pass
-                time.sleep(0.1)
+                time.sleep(END_POLL_SECONDS)
                 continue
             pinned = {}
             for p in set().union(*(descendants(s) for s, _ in kept)) - sent:
@@ -266,17 +307,18 @@ def end(turns, run):
                     pinned[p] = os.pidfd_open(p)
                 except OSError:
                     pass
-            under = set().union(*(descendants(s) for s, _ in kept))
-            for p, fd in pinned.items():
-                try:
-                    if p in under:
-                        sent.add(p)
-                        signal.pidfd_send_signal(fd, sig)
-                except OSError:
-                    pass
-                finally:
-                    os.close(fd)
-            time.sleep(0.1)
+            if pinned:
+                under = set().union(*(descendants(s) for s, _ in kept))
+                for p, fd in pinned.items():
+                    try:
+                        if p in under:
+                            sent.add(p)
+                            signal.pidfd_send_signal(fd, sig)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(fd)
+            time.sleep(END_POLL_SECONDS)
     raise Refused('run %s still has processes after stop' % run,
                   'stop it again, or end its processes by hand: they run under process %s'
                   % ', '.join(str(p) for p, _ in kept))

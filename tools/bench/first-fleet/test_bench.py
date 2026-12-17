@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import contextlib
+import importlib.util
+import io
 import json
 import pathlib
 import shutil
@@ -13,16 +16,39 @@ FIXTURES = HERE / 'fixtures'
 TICKET = '{"createdAt":"2026-11-22T10:08:50Z","number":12,"url":"https://github.com/example/fleet/issues/12"}\n'
 
 
-def bench(*args):
+def _load_bench():
+    spec = importlib.util.spec_from_file_location('first_fleet_bench_under_test', BENCH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_BENCH_MOD = _load_bench()
+
+
+def bench_cli(*args):
     return subprocess.run([sys.executable, '-I', str(BENCH), *map(str, args)],
                           capture_output=True, text=True, timeout=30)
 
 
+def bench(*args):
+    argv = [str(a) for a in args]
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = _BENCH_MOD.main(argv)
+        except SystemExit as exc:
+            rc = 0 if exc.code is None else exc.code if isinstance(exc.code, int) else 1
+    return subprocess.CompletedProcess([str(BENCH), *argv], rc, out.getvalue(), err.getvalue())
+
+
 class Report(unittest.TestCase):
     def test_merged_run_prints_the_exact_table_and_total(self):
-        r = bench('report', FIXTURES / 'merged')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, (FIXTURES / 'merged' / 'expected.txt').read_text())
+        expected = (FIXTURES / 'merged' / 'expected.txt').read_text()
+        for runner in (bench, bench_cli):
+            r = runner('report', FIXTURES / 'merged')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, expected)
 
     def test_merged_run_json_is_the_same_table(self):
         r = bench('report', FIXTURES / 'merged', '--json')
@@ -193,6 +219,15 @@ class Mark(unittest.TestCase):
                 r = bench('mark', run_dir, *args)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertFalse((run_dir / 'steps.jsonl').exists())
+        first = bench('mark', run_dir, 'install', 'agent', '--at', '2026-11-22T10:01:00Z')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        before = (run_dir / 'steps.jsonl').read_bytes()
+        bad = bench('mark', run_dir, 'deploy', 'agent')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual((run_dir / 'steps.jsonl').read_bytes(), before)
+        retry = bench('mark', run_dir, 'grill', 'user', '--at', '2026-11-22T10:02:00Z')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(len((run_dir / 'steps.jsonl').read_text().splitlines()), 2)
 
 
 if __name__ == '__main__':
