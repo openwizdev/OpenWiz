@@ -18,6 +18,10 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER = os.path.join(HERE, 'driver')
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit')
+sys.path.insert(0, KIT)
+from adapter_tests import call_driver, module
+sys.path.pop(0)
+CURSOR = module(DRIVER, 'cursor_driver')
 HOST = 'cursor-cloud'
 START = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': 'cursor',
          'model': 'synthetic-model-1'}
@@ -104,10 +108,16 @@ class Cursor(unittest.TestCase):
             json.dump(faults, f)
 
     def driver(self, cmd, request, driver=DRIVER, **env):
-        p = subprocess.run([driver, cmd], input=json.dumps(request), env=dict(self.env, **env),
-                           capture_output=True, text=True, timeout=120)
-        self.assertNotIn(self.key, p.stdout + p.stderr)
-        return p.returncode, json.loads(p.stdout)
+        if driver != DRIVER:
+            p = subprocess.run([driver, cmd], input=json.dumps(request), env=dict(self.env, **env),
+                               capture_output=True, text=True, timeout=120)
+            self.assertNotIn(self.key, p.stdout + p.stderr)
+            return p.returncode, json.loads(p.stdout)
+        settings = dict(self.env, **env)
+        attrs = (('STATE', settings['OPENWIZ_CURSOR_STATE']),)
+        code, stdout, stderr = call_driver(CURSOR, DRIVER, cmd, request, settings, module_attrs=attrs)
+        self.assertNotIn(self.key, stdout + stderr)
+        return code, json.loads(stdout)
 
     def calls(self):
         with open(self.log) as f:

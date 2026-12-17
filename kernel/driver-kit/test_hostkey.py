@@ -29,6 +29,7 @@ def module(path, name):
     return found
 
 
+adapter_tests = module(os.path.join(HERE, 'adapter_tests.py'), 'adapter_tests')
 kit = module(os.path.join(HERE, 'kit.py'), 'kit')
 
 
@@ -73,9 +74,23 @@ class Base(unittest.TestCase):
         return {k: v for k, v in env.items() if v is not None}
 
     def run_helper(self, request, raw=None, isolated=True, **env):
-        p = subprocess.run([sys.executable] + ['-I'] * isolated + [self.helper], cwd=self.folder,
-                           input=json.dumps(request) if raw is None else raw, env=self.env(**env),
-                           capture_output=True, text=True, timeout=60)
+        argv = [sys.executable] + ['-I'] * isolated + [self.helper]
+        settings = self.env(**env)
+        payload = json.dumps(request) if raw is None else raw
+        loopback = None
+        if (isolated and sys.flags.isolated and self.helper == HOSTKEY
+                and not any(name.lower().endswith('_proxy') for name in settings)
+                and 'OPENSSL_CONF' not in settings and 'PYTHONWARNINGS' not in settings):
+            hk = adapter_tests._load_hostkey()
+            try:
+                loopback = hk.test_origin(settings)
+            except hk.Refused:
+                pass
+        if loopback:
+            p = adapter_tests._run_hostkey_inproc(argv, payload, settings)
+        else:
+            p = subprocess.run(argv, cwd=self.folder, input=payload, env=settings,
+                               capture_output=True, text=True, timeout=60)
         for text in (p.stdout, p.stderr):
             self.assertNotIn(KEY, text)
             self.assertNotIn(PRODUCTION, text)
@@ -158,7 +173,9 @@ class KeyUse(Base):
 
 class Helper(Base):
     def test_a_good_request_reaches_the_registered_host_with_the_key_only_in_its_header(self):
-        code, out = self.run_helper(GOOD)
+        with patch.dict(os.environ, SSL_CERT_FILE='synthetic.pem'), patch.object(adapter_tests, '_HOSTKEY_MOD', None):
+            code, out = self.run_helper(GOOD)
+            self.assertEqual(os.environ.get('SSL_CERT_FILE'), 'synthetic.pem')
         self.assertEqual((code, out), (0, {'status': 200, 'body': {}}))
         [(line, headers, body)] = self.host.requests
         self.assertEqual(line, 'POST /v3/organizations/org-syn1/sessions HTTP/1.1')
@@ -238,9 +255,15 @@ class Helper(Base):
 
     def test_the_helper_ignores_proxy_variables(self):
         proxy = self.fake()
-        code, out = self.run_helper(GOOD, HTTP_PROXY=proxy.origin, HTTPS_PROXY=proxy.origin, ALL_PROXY=proxy.origin,
-                                    http_proxy=proxy.origin, https_proxy=proxy.origin, NO_PROXY='', no_proxy='')
-        self.assertEqual((code, len(self.host.requests), proxy.requests), (0, 1, []))
+        names = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
+        combined = dict.fromkeys(names, proxy.origin)
+        combined.update(NO_PROXY='', no_proxy='')
+        for settings in [combined] + [{name: proxy.origin} for name in names]:
+            with self.subTest(names=list(settings)), patch.object(
+                    http.client.HTTPConnection, 'request', side_effect=AssertionError('shared HTTP client')):
+                self.host.requests.clear()
+                code, out = self.run_helper(GOOD, **settings)
+                self.assertEqual((code, len(self.host.requests), proxy.requests), (0, 1, []))
 
     def test_an_answer_that_holds_the_key_is_dropped(self):
         bodies = [json.dumps({'echo': 'Bearer ' + KEY}).encode(), ('<p>' + KEY + '</p>').encode(),
@@ -254,13 +277,29 @@ class Helper(Base):
                 self.assertIn("the host's answer held the key", out['error'])
 
     def test_under_the_override_no_production_key_is_ever_read(self):
-        for env in ({}, {'DEVIN_API_KEY': None}, {'OPENWIZ_HOSTKEY_TEST_KEY': KEY}):
-            with self.subTest(env):
-                bare = self.fake(test_key=None)
-                out = self.refused(GOOD, NO_TEST_KEY, OPENWIZ_HOSTKEY_TEST_ORIGIN=bare.origin, **env)
-                self.assertEqual(bare.requests, [])
-                self.assertFalse(os.path.exists(self.log), 'the keychain was read under the test override')
-        code, out = self.run_helper(GOOD)
+        hk = adapter_tests._load_hostkey()
+        fetch = hk.fetch_test_key
+        seen = []
+
+        def observe(origin):
+            seen.append(dict(os.environ))
+            return fetch(origin)
+
+        with patch.dict(os.environ, clear=True, CALLER='synthetic'), patch.object(hk, 'fetch_test_key', observe):
+            for env in ({}, {'DEVIN_API_KEY': None}, {'OPENWIZ_HOSTKEY_TEST_KEY': KEY}, {'SYNHOST_API_KEY': PRODUCTION}):
+                with self.subTest(names=list(env)):
+                    bare = self.fake(test_key=None)
+                    env['OPENWIZ_HOSTKEY_TEST_ORIGIN'] = bare.origin
+                    self.refused(GOOD, NO_TEST_KEY, **env)
+                    self.assertEqual(bare.requests, [])
+                    self.assertFalse(os.path.exists(self.log), 'the keychain was read under the test override')
+                    self.assertEqual(dict(os.environ), {'CALLER': 'synthetic'})
+                    if sys.flags.isolated:
+                        self.assertEqual(seen.pop(), self.env(**env))
+            code, out = self.run_helper(GOOD)
+            self.assertEqual(dict(os.environ), {'CALLER': 'synthetic'})
+            if sys.flags.isolated:
+                self.assertEqual(seen, [self.env()])
         self.assertEqual([v for k, v in self.host.requests[0][1] if k == 'Authorization'], ['Bearer ' + KEY])
 
     def test_a_request_that_holds_the_key_is_refused_before_it_is_sent(self):
