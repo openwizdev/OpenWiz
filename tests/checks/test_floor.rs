@@ -105,3 +105,44 @@ fn the_committed_floor_is_a_positive_multiple_of_ten() {
     let floor = object["rust"].as_u64().expect("a whole number");
     assert!(floor > 0 && floor.is_multiple_of(10), "floor {floor}");
 }
+
+#[test]
+fn fixture_release_builds_share_the_unoptimised_profile() {
+    let runner = include_str!("../../ci/rust-tests.sh");
+    let prebuild = runner.lines().find(|line| {
+        line.contains("cargo build --release --locked -p openwiz-tests --example openwiz")
+            && !line.trim_start().starts_with('#')
+    });
+    assert_eq!(
+        prebuild,
+        Some(
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL=0 cargo build --release --locked -p openwiz-tests --example openwiz || rc=$?"
+        )
+    );
+
+    for (site, source) in [
+        ("p04b", include_str!("../proof/p04b_source_diagnostics.rs")),
+        ("p10", include_str!("../proof/p10_json_matches_text.rs")),
+    ] {
+        let (_, start) = source
+            .split_once("let build = Command::new(cargo)")
+            .unwrap();
+        let (build, _) = start.split_once(".output()").unwrap();
+        let calls: Vec<_> = build
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('.'))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                r#".env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")"#,
+                r#".args(["build", "--release", "--locked", "-p", "openwiz-tests"])"#,
+                r#".args(["--example", "openwiz", "--target-dir"])"#,
+                ".arg(&target)",
+                ".current_dir(&root)",
+            ],
+            "{site} must reuse the CI fixture"
+        );
+    }
+}
