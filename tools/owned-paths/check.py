@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -11,6 +12,18 @@ USAGE = """  check.py --pr N [--repo OWNER/NAME]           a pull request's chan
 REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
 GRANT = re.compile(r'F4 supporting edits? granted', re.I)
+PROTECTED_F4_LINE = re.compile(
+    r'^[ ]{0,3}(?:\*\*F4 supporting edits? granted:\*\*|\*\*F4 supporting edits? granted\*\*:|'
+    r'F4 supporting edits? granted:)\s*(.*?)\s*$', re.I)
+PROTECTED_F4_BULLET = re.compile(r'^[ ]{0,3}[-*]\s+(.*?)\s*$')
+PROTECTED_F4_NEGATION = re.compile(
+    r'\b(?:exclud(?:e[sd]?|ing)|not|cannot|except|without|never|no|none|deny|denied|'
+    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|withdraw(?:n|ing)?|rescind(?:ed|ing)?|'
+    r'unapproved|disapproved|outside|unrelated|instead|rather|'
+    r'omit(?:ted|ting)?|reject(?:ed|ing)?|skip(?:ped|ping)?|other\s+than)\b', re.I)
+PROTECTED_F4_RESIDUAL = re.compile(r'[\s,;:.]*(?:and[\s,;:.]*)*', re.I)
+PROTECTED_NONE_LINE = re.compile(r'^(?:-\s+)?`?none`?\.?$', re.I)
+PROTECTED_BULLET_ANY = re.compile(r'^\s*(?:[-*+]|\d+\.)\s+')
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
@@ -21,6 +34,8 @@ FLEET = 'docs/agents/fleet.md'
 ITS_TESTS = re.compile(r',?\s+(?:and|plus)\s+its\s+tests'
                        r'(?:\s+in\s+`[A-Za-z0-9-]+/[A-Za-z0-9_.-]+`)?\s*(\(.*)?$', re.I)
 TEST_NAME = re.compile(r'test_(.+)\.py|(.+)_test\.py|(.+)\.test\.(?:ts|tsx|mjs)|(.+)_tests?\.rs')
+ISO_TIMESTAMP = re.compile(
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}:\d{2})$')
 
 PR_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $files: String, $comments: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
@@ -28,11 +43,21 @@ PR_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $files: Stri
     closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } }
     files(first: 100, after: $files) { pageInfo { hasNextPage endCursor } nodes { path } }
     comments(first: 100, after: $comments) { pageInfo { hasNextPage endCursor }
-      nodes { author { __typename login } body } } } } }'''
+      nodes { id createdAt lastEditedAt author { __typename login } body
+        reactions(first: 100, content: THUMBS_UP) { pageInfo { hasNextPage endCursor }
+          nodes { content createdAt user { __typename login } } } } } } } }'''
 ISSUE_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $comments: String) {
   repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) {
     __typename ... on Issue { body comments(first: 100, after: $comments) {
-      pageInfo { hasNextPage endCursor } nodes { author { __typename login } body } } } } } }'''
+      pageInfo { hasNextPage endCursor }
+      nodes { id createdAt lastEditedAt author { __typename login } body
+        reactions(first: 100, content: THUMBS_UP) { pageInfo { hasNextPage endCursor }
+          nodes { content createdAt user { __typename login } } } } } } } } }'''
+REACTIONS_QUERY = '''query($id: ID!, $after: String) {
+  node(id: $id) { ... on IssueComment {
+    reactions(first: 100, content: THUMBS_UP, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { content createdAt user { __typename login } } } } } }'''
 BLOB_QUERY = '''query($owner: String!, $name: String!, $expression: String!) {
   repository(owner: $owner, name: $name) { object(expression: $expression) { ... on Blob { text } } } }'''
 
@@ -51,14 +76,14 @@ def run(argv, what):
     return r.stdout
 
 
-def graphql(query, what, **variables):
+def graphql(query, what, root=False, **variables):
     argv = ['gh', 'api', 'graphql', '-f', f'query={query}']
     for k, v in variables.items():
         if v is not None:
             argv += ['-F' if isinstance(v, int) else '-f', f'{k}={v}']
     try:
         data = json.loads(run(argv, what))
-        return data['data']['repository']
+        return data['data'] if root else data['data']['repository']
     except (ValueError, KeyError, TypeError):
         raise Unreadable(f'cannot read {what}: unexpected shape')
 
@@ -166,6 +191,114 @@ def record_authors(fleet):
     return {x.lower() for x in names} if names and all(LOGIN.fullmatch(x) for x in names) else set()
 
 
+def owner_login(fleet):
+    humans = sorted(x for x in record_authors(fleet) if not x.endswith('[bot]'))
+    return humans[0] if len(humans) == 1 else None
+
+
+def bot_authors(fleet):
+    return {x for x in record_authors(fleet) if x.endswith('[bot]')}
+
+
+def is_trusted_bot(comment, bots):
+    a = comment.get('author') or {}
+    login = str(a.get('login') or '').lower()
+    return a.get('__typename') == 'Bot' and bool(login) and (login + '[bot]') in bots
+
+
+def exact_path(rule, path):
+    rule = rule[2:] if rule.startswith('./') else rule
+    return not any(c in rule for c in '*?[') and not rule.endswith('/') and rule == path
+
+
+def protected_paths(fleet):
+    headings = sum(1 for l in fleet.splitlines()
+                   if l.startswith('## ') and l[3:].strip().lower() == 'protected paths')
+    if headings == 0:
+        return []
+    if headings > 1:
+        raise Unreadable(f'{FLEET} has duplicate ## Protected paths sections')
+    sec_lines = section(fleet, 'protected paths')
+    non_blank = [line for line in sec_lines if line.strip()]
+    if any(PROTECTED_NONE_LINE.fullmatch(line.strip()) for line in non_blank):
+        if len(non_blank) == 1 and not non_blank[0].startswith(('    ', '\t')):
+            return []
+        raise Unreadable(f'malformed protected path entry in {FLEET}')
+    paths = []
+    for line in sec_lines:
+        if line.startswith('- '):
+            tokens = re.findall(r'`([^`]*)`', line[2:])
+            valid = [t for t in tokens if is_path(t)]
+            if not valid or len(valid) != len(tokens):
+                raise Unreadable(f'malformed protected path entry in {FLEET}')
+            for p in valid:
+                if p not in paths:
+                    paths.append(p)
+        elif PROTECTED_BULLET_ANY.match(line):
+            raise Unreadable(f'malformed protected path entry in {FLEET}')
+    if not paths:
+        raise Unreadable(f'{FLEET} has an empty ## Protected paths section')
+    return paths
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    m = ISO_TIMESTAMP.fullmatch(value)
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac_part = f'.{frac.ljust(6, "0")}' if frac else ''
+    tz_part = '+00:00' if tz == 'Z' else tz
+    try:
+        dt = datetime.fromisoformat(f'{base}{frac_part}{tz_part}')
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+
+
+def has_owner_thumbs_up(comment, owner):
+    if not owner or not isinstance(comment, dict):
+        return False
+    if 'lastEditedAt' not in comment or 'createdAt' not in comment:
+        return False
+    created_at = parse_timestamp(comment.get('createdAt'))
+    if created_at is None:
+        return False
+    last_edited_raw = comment.get('lastEditedAt')
+    last_edited = None if last_edited_raw is None else parse_timestamp(last_edited_raw)
+    if last_edited_raw is not None and last_edited is None:
+        return False
+    reactions = comment.get('reactions')
+    if not isinstance(reactions, dict):
+        return False
+    page_info = reactions.get('pageInfo')
+    if not isinstance(page_info, dict) or page_info.get('hasNextPage') is not False:
+        return False
+    nodes = reactions.get('nodes')
+    if not isinstance(nodes, list):
+        return False
+    for rx in nodes:
+        if not isinstance(rx, dict) or rx.get('content') != 'THUMBS_UP':
+            continue
+        user = rx.get('user')
+        if not isinstance(user, dict):
+            continue
+        typename = user.get('__typename')
+        if typename is not None and typename != 'User':
+            continue
+        login = user.get('login')
+        if not isinstance(login, str) or login.lower() != owner:
+            continue
+        rx_at = parse_timestamp(rx.get('createdAt'))
+        if rx_at is None or rx_at < created_at:
+            continue
+        if last_edited is not None and last_edited >= rx_at:
+            continue
+        return True
+    return False
+
+
 def standing(fleet, tickets):
     out = []
     for line in section(fleet, 'supporting edits'):
@@ -224,24 +357,99 @@ def _standalone_owned_paths(body, repo):
     return found
 
 
-def grant_paths(body, repo):
-    granted = []
+def _f4_grant_paths(body, repo):
     m = GRANT.search(body)
-    if m:
-        text = body[m.end():]
-        owner = repo.split('/')[0]
-        repos, paths = set(), []
-        for t in re.finditer(r'`([^`]*)`', text):
-            token = t.group(1)
-            if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
-                    and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
-                repos.add(token.lower())
-            elif is_path(token):
-                paths.append(token)
-        if not repos or repo in repos:
-            granted += paths
-    granted += _standalone_owned_paths(body, repo)
-    return granted
+    if not m:
+        return []
+    text = body[m.end():]
+    owner = repo.split('/')[0]
+    repos, paths = set(), []
+    for t in re.finditer(r'`([^`]*)`', text):
+        token = t.group(1)
+        if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+        elif is_path(token):
+            paths.append(token)
+    return paths if (not repos or repo in repos) else []
+
+
+def _parse_protected_f4_entry(text, owner, repos, paths):
+    pos = 0
+    before = len(paths)
+    residual_parts = []
+    for t in re.finditer(r'`([^`]*)`', text):
+        prefix = text[pos:t.start()]
+        token = t.group(1)
+        in_repo = re.search(r'\bin\s+$', prefix, re.I)
+        if (in_repo and REPO_NAME.fullmatch(token)
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+            residual_parts.append(prefix[:in_repo.start()])
+        elif is_path(token):
+            paths.append(token)
+            residual_parts.append(prefix)
+        else:
+            return False
+        pos = t.end()
+    residual_parts.append(text[pos:])
+    residual = ''.join(residual_parts)
+    if len(paths) == before or '`' in residual or PROTECTED_F4_NEGATION.search(residual):
+        return False
+    return PROTECTED_F4_RESIDUAL.fullmatch(residual) is not None
+
+
+def _protected_f4_grant_paths(body, repo):
+    if not body or len(GRANT.findall(body)) != 1:
+        return []
+    lines = body.splitlines()
+    owner = repo.split('/')[0]
+    in_fence = False
+    decl_idx = None
+    decl_rest = ''
+    for idx, line in enumerate(lines):
+        if re.match(r'^\s*(```|~~~)', line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = PROTECTED_F4_LINE.match(line)
+        if m:
+            decl_idx = idx
+            decl_rest = m.group(1)
+            break
+    if decl_idx is None:
+        return []
+    decl_lines = {decl_idx}
+    repos, paths = set(), []
+    if decl_rest and not _parse_protected_f4_entry(decl_rest, owner, repos, paths):
+        return []
+    idx = decl_idx + 1
+    while idx < len(lines):
+        bm = PROTECTED_F4_BULLET.match(lines[idx])
+        if not bm:
+            break
+        decl_lines.add(idx)
+        if not _parse_protected_f4_entry(bm.group(1), owner, repos, paths):
+            return []
+        idx += 1
+    if not paths or len(repos) > 1 or (repos and repo not in repos):
+        return []
+    for idx, line in enumerate(lines):
+        if idx in decl_lines:
+            if PROTECTED_F4_NEGATION.search(re.sub(r'`[^`]*`', '', line)):
+                return []
+            continue
+        if not PROTECTED_F4_NEGATION.search(line):
+            continue
+        mentioned = [t.group(1) for t in re.finditer(r'`([^`]*)`', line) if is_path(t.group(1))]
+        if not mentioned or any(covers(m, p) or covers(p, m) for p in paths for m in mentioned):
+            return []
+    return paths
+
+
+def grant_paths(body, repo):
+    return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
 
 def linked(repo, body, closing):
@@ -275,21 +483,55 @@ def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown)
     trusted = record_authors(fleet)
     if not trusted:
         print(f'owned-paths: note: no record authors in {FLEET} at the base: no grant is trusted')
-    granted = [p for c in [c for t in tickets.values() for c in t['comments']] + pr_comments
-               if author(c) & trusted for p in grant_paths(c.get('body') or '', repo)]
+    protected = protected_paths(fleet)
+    owner = owner_login(fleet)
+    bots = bot_authors(fleet)
+    if protected and not owner:
+        print(f'owned-paths: note: no single owner login in {FLEET} at the base: no protected grant is trusted')
+    owned_by = {}
+    needed_protected = set()
+    for path in files:
+        by = (next((f'by `{r}`' for r, _ in owned if covers(r, path)), None)
+              or next((f'tests of `{r}`' for r, t in owned if t and tests_of(r, path)), None))
+        if by:
+            owned_by[path] = by
+        elif any(covers(p, path) for p in protected):
+            needed_protected.add(path)
+    granted, protected_granted = [], []
+    comment_sources = [(f'ticket #{n}', c) for n, t in tickets.items() for c in t['comments']]
+    comment_sources += [(pr_label, c) for c in pr_comments]
+    for source_label, c in comment_sources:
+        body = c.get('body') or ''
+        if author(c) & trusted:
+            granted += grant_paths(body, repo)
+        if needed_protected and is_trusted_bot(c, bots):
+            matching = [r for r in _protected_f4_grant_paths(body, repo)
+                        if any(exact_path(r, p) for p in needed_protected)]
+            if matching:
+                complete_comment_reactions(c, source_label)
+                if has_owner_thumbs_up(c, owner):
+                    protected_granted += matching
     rule = standing(fleet, tickets)
     names = ', '.join(f'#{n}' for n in tickets)
     outside = 0
     for path in files:
-        by = (next((f'by `{r}`' for r, _ in owned if covers(r, path)), None)
-              or next((f'tests of `{r}`' for r, t in owned if t and tests_of(r, path)), None))
-        kind, by = ('owned', by) if by else next(
-            ((k, f'by `{r}`') for k, rules in (('standing', rule), ('granted', granted))
-             for r in rules if covers(r, path)), (None, None))
+        if path in owned_by:
+            kind, by = 'owned', owned_by[path]
+        elif path in needed_protected:
+            hit = next((r for r in protected_granted if exact_path(r, path)), None)
+            kind, by = ('granted', f'by `{hit}`') if hit else (None, None)
+        else:
+            kind, by = next(
+                ((k, f'by `{r}`') for k, rules in (('standing', rule), ('granted', granted))
+                 for r in rules if covers(r, path)),
+                (None, None))
         if kind:
             print(f'{kind}: {path} ({by})')
         else:
             print(f'OUT: {path} (ticket {names})')
+            if path in needed_protected and any(covers(r, path) for r in granted):
+                print(f'owned-paths: note: {path} is a protected path: a grant comment counts only with '
+                      f"the trusted bot's exact grant comment, the owner's live thumbs-up reaction and no later edit")
             outside += 1
     if outside:
         for text in unparsed:
@@ -299,6 +541,36 @@ def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown)
         return 1
     print(f'owned-paths: ok: {len(files)} file(s) inside the owned paths and grants of ticket {names}')
     return 0
+
+
+def complete_comment_reactions(c, what):
+    if not isinstance(c, dict):
+        return
+    rx = c.get('reactions')
+    if not isinstance(rx, dict):
+        return
+    page_info = rx.get('pageInfo')
+    if not isinstance(page_info, dict) or not page_info.get('hasNextPage'):
+        return
+    cid = c.get('id')
+    if not isinstance(cid, str) or not cid:
+        raise Unreadable(f'cannot read reactions on {what}: missing comment id')
+    nodes = list(rx.get('nodes') or [])
+    after = page_info.get('endCursor')
+    while True:
+        if not after:
+            raise Unreadable(f'cannot read reactions on {what}: missing cursor')
+        data = graphql(REACTIONS_QUERY, f'reactions on {what}', root=True, id=cid, after=after)
+        conn = ((data or {}).get('node') or {}).get('reactions')
+        if (not isinstance(conn, dict) or not isinstance(conn.get('nodes'), list)
+                or not isinstance(conn.get('pageInfo'), dict)):
+            raise Unreadable(f'cannot read reactions on {what}: unexpected shape')
+        nodes += conn['nodes']
+        if not conn['pageInfo'].get('hasNextPage'):
+            c['reactions'] = {'pageInfo': {'hasNextPage': False, 'endCursor': conn['pageInfo'].get('endCursor')},
+                              'nodes': nodes}
+            break
+        after = conn['pageInfo'].get('endCursor')
 
 
 def read_pr(repo, n):

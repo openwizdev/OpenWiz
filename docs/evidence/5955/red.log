@@ -1,0 +1,24 @@
+Red run before tools/owned-paths/check.py and docs/agents/fleet.md changes (commit 9000f309):
+Command: python3 -I tools/owned-paths/test_check.py
+
+..........FFFFF.FFFFFFFFFFFF.....
+FAIL: test_malformed_protected_paths_or_missing_owner_fails_closed (case='empty') -> AssertionError: 0 != 2
+FAIL: test_malformed_protected_paths_or_missing_owner_fails_closed (case='unbackticked') -> AssertionError: 0 != 2
+FAIL: test_malformed_protected_paths_or_missing_owner_fails_closed (case='duplicate-section') -> AssertionError: 0 != 2
+FAIL: test_malformed_protected_paths_or_missing_owner_fails_closed (bot-only-authors) -> AssertionError: 0 != 1
+FAIL: test_paginated_reactions_and_failed_reaction_page_fail_closed -> AssertionError: 0 != 2
+FAIL: test_protected_path_reaction_cases_from_fixture (case='no_reaction_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='other_login_thumbs_up_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='wrong_emoji_from_owner_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='edited_after_reaction_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='edited_same_second_as_reaction_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='reaction_removed_before_check_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='deleted_and_reposted_comment_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='owner_comment_without_thumbs_up_refused') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='folder_grant_cannot_bypass_protected_path') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='standalone_approval_protected_requires_thumbs_up') -> AssertionError: 0 != 1
+FAIL: test_protected_path_reaction_cases_from_fixture (case='missing_edit_metadata_fails_closed') -> AssertionError: 0 != 1
+FAIL: test_real_fleet_md_protects_egress_allowlist -> AssertionError: 0 != 1
+
+Ran 20 tests in 3.046s
+FAILED (failures=17)

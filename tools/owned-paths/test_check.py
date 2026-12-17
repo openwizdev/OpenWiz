@@ -40,7 +40,15 @@ elif 'issueOrPullRequest(' in query:
         sys.exit('fake gh: not found')
     print(json.dumps({'data': {'repository': {'issueOrPullRequest': node}}}))
 elif 'object(' in query:
-    print(json.dumps({'data': {'repository': {'object': {'text': open(os.environ['FAKE_GH_FLEET']).read()}}}}))
+    text = s['fleet_md'] if 'fleet_md' in s else open(os.environ['FAKE_GH_FLEET']).read()
+    print(json.dumps({'data': {'repository': {'object': {'text': text}}}}))
+elif 'node(' in query:
+    if s.get('reaction_page_error'):
+        sys.exit('fake gh: reaction page error')
+    page = s.get('reaction_pages', {}).get(fields.get('id', ''), {}).get(fields.get('after', ''))
+    if page is None:
+        sys.exit('fake gh: missing reaction page')
+    print(json.dumps({'data': {'node': {'reactions': page}}}))
 else:
     sys.exit('fake gh: unknown query')
 '''
@@ -265,6 +273,266 @@ class Check(unittest.TestCase):
             'granted: outside/quoted.rs',
         ]
         self.verdict('standalone-approval', s)
+
+    def _reaction_scenario(self, fixture, case, fleet_md=None, fleet=None, reaction_pages=None, reaction_page_error=False):
+        scenario = {
+            'pr': {
+                'body': 'Closes #7',
+                'baseRefOid': '0' * 40,
+                'closingIssuesReferences': {'nodes': [{'number': 7, 'repository': {'nameWithOwner': fixture['repo']}}]},
+                'files': [{'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                           'nodes': [{'path': p} for p in case['files']]}],
+                'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': case.get('pr_comments', [])},
+            },
+            'issues': {
+                '7': {
+                    '__typename': 'Issue',
+                    'body': fixture['ticket_body'],
+                    'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': case['ticket_comments']},
+                }
+            },
+            'exit': case['exit'],
+            'out': [f'granted: {p}' for p in case['admitted']] + [f'OUT: {p} (ticket #7)' for p in case['refused']],
+            'absent': [f'granted: {p}' for p in case['refused']],
+        }
+        if fleet is not None:
+            scenario['fleet'] = fleet
+        else:
+            scenario['fleet_md'] = fixture['fleet_md'] if fleet_md is None else fleet_md
+        if reaction_pages is not None:
+            scenario['reaction_pages'] = reaction_pages
+        if reaction_page_error:
+            scenario['reaction_page_error'] = True
+        return scenario
+
+    def test_protected_path_reaction_cases_from_fixture(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        for case in fixture['cases']:
+            with self.subTest(case=case['name'], catches=case['catches']):
+                self.verdict(case['name'], self._reaction_scenario(fixture, case))
+
+    def test_paginated_reactions_and_failed_reaction_page_fail_closed(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        case = {
+            'name': 'paginated',
+            'files': ['tools/egress-audit/allowed.json'],
+            'ticket_comments': [{
+                'id': 'IC_paged_1',
+                'createdAt': '2026-12-15T10:00:00Z',
+                'lastEditedAt': None,
+                'author': {'__typename': 'Bot', 'login': 'fleet-app'},
+                'body': '**F4 supporting edit granted:** `tools/egress-audit/allowed.json`.',
+                'reactions': {
+                    'pageInfo': {'hasNextPage': True, 'endCursor': 'cursor-1'},
+                    'nodes': [{'content': 'THUMBS_UP', 'createdAt': '2026-12-15T10:00:30Z',
+                               'user': {'__typename': 'User', 'login': 'stranger-two'}}],
+                },
+            }],
+            'pr_comments': [],
+            'exit': 0,
+            'admitted': ['tools/egress-audit/allowed.json'],
+            'refused': [],
+        }
+        pages = {'IC_paged_1': {'cursor-1': {
+            'pageInfo': {'hasNextPage': False, 'endCursor': None},
+            'nodes': [{'content': 'THUMBS_UP', 'createdAt': '2026-12-15T10:01:00Z',
+                       'user': {'__typename': 'User', 'login': 'owner-one'}}],
+        }}}
+        self.verdict('paginated-pass', self._reaction_scenario(fixture, case, reaction_pages=pages))
+        broken = dict(case, exit=2, admitted=[], refused=[])
+        s = self._reaction_scenario(fixture, broken, reaction_pages=pages, reaction_page_error=True)
+        s['out'] = ['owned-paths: cannot read reactions']
+        self.verdict('paginated-fail-closed', s)
+
+    def test_malformed_protected_paths_or_missing_owner_fails_closed(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        valid_case = fixture['cases'][0]
+        for label, bad_fleet in (
+            ('empty', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`\n', '')),
+            ('unbackticked', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', '- tools/egress-audit/allowed.json')),
+            ('duplicate-section', fixture['fleet_md'] + '\n## Protected paths\n\n- `tools/other.json`\n'),
+            ('indented-bullet', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', '  - `tools/egress-audit/allowed.json`')),
+            ('valid-plus-indented-bullet', fixture['fleet_md'].replace(
+                '- `tools/egress-audit/allowed.json`', '- `tools/other.json`\n  - `tools/egress-audit/allowed.json`')),
+            ('none-mixed-indented', fixture['fleet_md'].replace('- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`')),
+        ):
+            with self.subTest(case=label):
+                broken = dict(valid_case, exit=2, admitted=[], refused=[])
+                s = self._reaction_scenario(fixture, broken, fleet_md=bad_fleet)
+                s['out'] = ['owned-paths:']
+                self.verdict(label, s)
+        bot_only = fixture['fleet_md'].replace('`fleet-app[bot]`, `owner-one`', '`fleet-app[bot]`')
+        refused = dict(valid_case, exit=1, admitted=[], refused=['tools/egress-audit/allowed.json'])
+        self.verdict('bot-only-authors', self._reaction_scenario(fixture, refused, fleet_md=bot_only))
+
+    def test_real_fleet_md_protects_egress_allowlist(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        base_comment = {
+            'id': 'IC_real_1',
+            'createdAt': '2026-12-15T10:00:00Z',
+            'lastEditedAt': None,
+            'author': {'__typename': 'Bot', 'login': 'openwiz'},
+            'body': '**F4 supporting edit granted:** `tools/egress-audit/allowed.json`.',
+        }
+        no_rx = {'name': 'real-no-rx', 'files': ['tools/egress-audit/allowed.json'],
+                 'ticket_comments': [dict(base_comment, reactions={'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []})],
+                 'pr_comments': [], 'exit': 1, 'admitted': [], 'refused': ['tools/egress-audit/allowed.json']}
+        self.verdict('real-fleet-no-rx', self._reaction_scenario(fixture, no_rx, fleet='docs/agents/fleet.md'))
+        with_rx = {'name': 'real-with-rx', 'files': ['tools/egress-audit/allowed.json'],
+                   'ticket_comments': [dict(base_comment, reactions={
+                       'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                       'nodes': [{'content': 'THUMBS_UP', 'createdAt': '2026-12-15T10:01:00Z',
+                                  'user': {'__typename': 'User', 'login': 'jparker2006'}}],
+                   })],
+                   'pr_comments': [], 'exit': 0, 'admitted': ['tools/egress-audit/allowed.json'], 'refused': []}
+        self.verdict('real-fleet-with-rx', self._reaction_scenario(fixture, with_rx, fleet='docs/agents/fleet.md'))
+
+    def test_ticket_mode_enforces_protected_path_reactions_and_refuses_bad_flags(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repo = tmp / 'repo'
+            repo.mkdir()
+            git_env = dict(os.environ, GIT_AUTHOR_NAME='synthetic-user',
+                           GIT_AUTHOR_EMAIL='1+synthetic-user@users.noreply.github.com',
+                           GIT_COMMITTER_NAME='synthetic-user',
+                           GIT_COMMITTER_EMAIL='1+synthetic-user@users.noreply.github.com')
+            subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True, env=git_env)
+            (repo / 'docs/agents').mkdir(parents=True)
+            (repo / 'docs/agents/fleet.md').write_text(fixture['fleet_md'])
+            (repo / 'tools/egress-audit').mkdir(parents=True)
+            (repo / 'tools/egress-audit/allowed.json').write_text('[]\n')
+            subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True, env=git_env)
+            subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'base'], check=True, env=git_env)
+            (repo / 'tools/egress-audit/allowed.json').write_text('[{"changed": true}]\n')
+            (tmp / 'gh').write_text(FAKE_GH)
+            (tmp / 'gh').chmod(0o755)
+            for case_name, expected in (('no_reaction_refused', 1), ('owner_thumbs_up_passes', 0)):
+                case = next(c for c in fixture['cases'] if c['name'] == case_name)
+                scenario = self._reaction_scenario(fixture, case)
+                (tmp / 'scenario.json').write_text(json.dumps(scenario))
+                env = dict(os.environ, PATH=f'{tmp}{os.pathsep}{os.environ["PATH"]}',
+                           FAKE_GH_SCENARIO=str(tmp / 'scenario.json'),
+                           FAKE_GH_FLEET=str(repo / 'docs/agents/fleet.md'),
+                           FAKE_GH_LOG=str(tmp / f'log-{case_name}'))
+                r = subprocess.run([sys.executable, '-I', str(CHECK), '--repo', 'example/project',
+                                    '--ticket', '7', '--base', 'main'],
+                                   cwd=str(repo), capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+            bad = subprocess.run([sys.executable, '-I', str(CHECK), '--pr', '42', '--ticket', '7'],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(bad.returncode, 2)
+            self.assertNotIn('owned-paths: ok', bad.stdout)
+
+    def test_unrelated_comment_reaction_page_error_never_blocks_unprotected_or_unrelated_prs(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        broken_discussion = {
+            'id': 'IC_unrelated_broken',
+            'createdAt': '2026-12-15T09:00:00Z',
+            'lastEditedAt': None,
+            'author': {'__typename': 'User', 'login': 'stranger-two'},
+            'body': 'Unrelated discussion comment with >100 reactions.',
+            'reactions': {'pageInfo': {'hasNextPage': True, 'endCursor': 'bad-cursor'}, 'nodes': []},
+        }
+        unprotected_grant = {
+            'id': 'IC_unprot_grant',
+            'createdAt': '2026-12-15T10:00:00Z',
+            'lastEditedAt': None,
+            'author': {'__typename': 'Bot', 'login': 'fleet-app'},
+            'body': '**F4 supporting edit granted:** `notes/unprotected.md`.',
+            'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': []},
+        }
+        pr_case = {'name': 'unrelated-pr-rx-error', 'files': ['notes/unprotected.md'],
+                   'ticket_comments': [unprotected_grant], 'pr_comments': [broken_discussion],
+                   'exit': 0, 'admitted': ['notes/unprotected.md'], 'refused': []}
+        self.verdict('unrelated-pr-rx-error', self._reaction_scenario(fixture, pr_case, reaction_page_error=True))
+        ticket_case = {'name': 'unrelated-ticket-rx-error', 'files': ['notes/unprotected.md'],
+                       'ticket_comments': [unprotected_grant, broken_discussion], 'pr_comments': [],
+                       'exit': 0, 'admitted': ['notes/unprotected.md'], 'refused': []}
+        self.verdict('unrelated-ticket-rx-error', self._reaction_scenario(fixture, ticket_case, reaction_page_error=True))
+        valid_protected = fixture['cases'][0]['ticket_comments'][0]
+        mixed_case = {'name': 'unrelated-broken-alongside-valid-protected',
+                      'files': ['tools/egress-audit/allowed.json'],
+                      'ticket_comments': [valid_protected, broken_discussion], 'pr_comments': [],
+                      'exit': 0, 'admitted': ['tools/egress-audit/allowed.json'], 'refused': []}
+        self.verdict('unrelated-broken-alongside-valid-protected',
+                     self._reaction_scenario(fixture, mixed_case, reaction_page_error=True))
+
+    def test_protected_grant_rejects_excluded_or_ambiguous_text(self):
+        fixture = json.loads((FIXTURES / 'reactions.json').read_text())
+        base = fixture['cases'][0]['ticket_comments'][0]
+        path = 'tools/egress-audit/allowed.json'
+
+        def comment_with(body):
+            return dict(base, body=body)
+
+        refused_cases = [
+            ('excluded-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nExcluded: `{path}`.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('excluded-same-line-parens', f'**F4 supporting edit granted:** `notes/ok.md` (excluding `{path}`).',
+             [path], []),
+            ('negated-same-line', f'**F4 supporting edit granted:** `notes/ok.md`, not `{path}`.',
+             [path], []),
+            ('excluded-second-sentence', f'**F4 supporting edit granted:** `notes/ok.md`. Excluded: `{path}`.',
+             [path], []),
+            ('unrelated-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nNote: `{path}` stays protected.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('next-line-excluded', f'**F4 supporting edit granted:** `notes/ok.md`.\nExcluded: `{path}`.',
+             ['notes/ok.md', path], ['notes/ok.md']),
+            ('bullet-with-excluded-note', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}` (excluded)',
+             [path], []),
+            ('contradicted-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nExcluded: `{path}`.',
+             [path], []),
+            ('revoked-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nRevoked.',
+             [path], []),
+            ('blockquoted-marker', f'> **F4 supporting edit granted:** `{path}`.',
+             [path], []),
+            ('fenced-marker', f'```\n**F4 supporting edit granted:** `{path}`.\n```',
+             [path], []),
+            ('mid-sentence-marker', f'Do not treat as F4 supporting edit granted: `{path}`.',
+             [path], []),
+            ('other-repo-declaration', f'**F4 supporting edit granted:** `{path}` in `example/other`.',
+             [path], []),
+            ('multi-repo-ambiguous', f'**F4 supporting edits granted:** `notes/ok.md` in `example/project`, `{path}` in `example/other`.',
+             [path], []),
+            ('header-paren-exclusion', f'**F4 supporting edit granted (excluding `{path}`):** `{path}`.',
+             [path], []),
+            ('header-paren-revoked', f'**F4 supporting edit granted (revoked):** `{path}`.',
+             [path], []),
+            ('header-paren-note', f'**F4 supporting edit granted (notes only):** `{path}`.',
+             [path], []),
+            ('header-unbalanced-bold', f'**F4 supporting edit granted: `{path}`.',
+             [path], []),
+            ('header-code-indented', f'    **F4 supporting edit granted:** `{path}`.',
+             [path], []),
+            ('header-dangling-and', f'**F4 supporting edits granted:** and\n- `{path}`',
+             [path], []),
+            ('bullet-code-indented', f'**F4 supporting edits granted:**\n    - `{path}`',
+             [path], []),
+        ]
+        for name, body, files, admitted in refused_cases:
+            with self.subTest(case=name, catches=f'{name} bypasses canonical protected F4 declaration guard'):
+                case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                        'exit': 1, 'admitted': admitted, 'refused': [path]}
+                self.verdict(name, self._reaction_scenario(fixture, case))
+
+        admitted_cases = [
+            ('positive-multi-path', f'**F4 supporting edits granted:** `notes/ok.md`, `{path}`.',
+             ['notes/ok.md', path]),
+            ('positive-bullets', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}`',
+             ['notes/ok.md', path]),
+            ('positive-repo-with-why', f'**F4 supporting edit granted:** `{path}` in `example/project`.\n\nWhy: synthetic allowlist update.',
+             [path]),
+            ('positive-bold-before-colon', f'**F4 supporting edit granted**: `{path}`.',
+             [path]),
+            ('positive-plain-marker', f'F4 supporting edit granted: `{path}`.',
+             [path]),
+        ]
+        for name, body, files in admitted_cases:
+            with self.subTest(case=name, catches=f'{name} valid canonical protected F4 grant wrongly refused'):
+                case = {'name': name, 'files': files, 'ticket_comments': [comment_with(body)], 'pr_comments': [],
+                        'exit': 0, 'admitted': files, 'refused': []}
+                self.verdict(name, self._reaction_scenario(fixture, case))
 
 
 if __name__ == '__main__':
