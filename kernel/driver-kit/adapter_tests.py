@@ -100,7 +100,8 @@ def _run_hostkey_inproc(argv, payload, env, text=True):
                     "unset it: it is only for the kit's tests, which point it at a loopback fake host",
                 )
             hk.NATIVE_TLS = ()
-            out, code = hk.run(io.BytesIO(raw), run_env), 0
+            with patch.dict(os.environ, run_env, clear=True):
+                out, code = hk.run(io.BytesIO(raw), run_env), 0
         except hk.Refused as e:
             out, code = {'error': e.args[0], 'next': e.args[1]}, 1
         except BaseException as e:

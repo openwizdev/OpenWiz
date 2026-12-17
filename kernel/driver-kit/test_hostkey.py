@@ -79,6 +79,7 @@ class Base(unittest.TestCase):
         payload = json.dumps(request) if raw is None else raw
         loopback = None
         if (isolated and sys.flags.isolated and self.helper == HOSTKEY
+                and not any(name.lower().endswith('_proxy') for name in settings)
                 and 'OPENSSL_CONF' not in settings and 'PYTHONWARNINGS' not in settings):
             hk = adapter_tests._load_hostkey()
             try:
