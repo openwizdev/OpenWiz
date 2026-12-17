@@ -374,11 +374,14 @@ class Driver(unittest.TestCase):
             for cmd in ('wake', 'stop'):
                 with self.subTest(record=bad, cmd=cmd):
                     with open(record, 'w') as f:
-                        f.write(bad if isinstance(bad, str) else json.dumps(bad))
+                        damaged = bad if isinstance(bad, str) else json.dumps(bad)
+                        f.write(damaged)
                     code, out = self.call(cmd, {'run': run})
                     self.assertEqual(code, 1, out)
                     self.assertIn(run, out['error'])
                     self.assertNotIn('no run', out['error'])
+                    with open(record) as f:
+                        self.assertEqual(f.read(), damaged)
         with open(record, 'w') as f:
             f.write(good)
         state = self.env['OPENWIZ_WARP_OZ_STATE']
@@ -395,6 +398,8 @@ class Driver(unittest.TestCase):
         self.assertEqual(self.call('stop', {'run': missing})[1]['error'], 'no run ' + missing)
         self.assertEqual(len(self.calls()), 1, 'a malformed, unreadable or missing record reached Warp')
         self.assertEqual(self.call('stop', {'run': run}), (0, {'run': run, 'stopped': True}))
+        with open(record) as f:
+            self.assertEqual(json.load(f), dict(json.loads(good), stopped=True, ended=True))
 
 
 if __name__ == '__main__':

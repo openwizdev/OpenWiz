@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from unittest.mock import patch
 
 HOSTKEY_PATH = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hostkey.py'))
 _HOSTKEY_MOD = None
@@ -53,7 +54,8 @@ def _is_hostkey_cmd(argv):
 def _load_hostkey():
     global _HOSTKEY_MOD
     if _HOSTKEY_MOD is None:
-        _HOSTKEY_MOD = module(HOSTKEY_PATH, 'openwiz_hostkey_inproc')
+        with patch.dict(os.environ, clear=True):
+            _HOSTKEY_MOD = module(HOSTKEY_PATH, 'openwiz_hostkey_inproc')
     return _HOSTKEY_MOD
 
 
