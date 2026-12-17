@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -1094,6 +1095,44 @@ class Backfill(base.ReleaseCheck):
                            if c["action"] in ("main-push", "tag", "tag-push", "release")]
                 self.assertEqual(actions, writes)
                 self.assertLessEqual(actions.count("release"), 1)
+
+    def test_backfill_templates_isolate_mutations_and_batch_published(self):
+        self.assertIsNotNone(globals().get("_BACKFILL_TEMPLATES"), "_BACKFILL_TEMPLATES missing")
+        self.publish_history()
+        batched = self.published()
+        out = subprocess.run([self.real_git, "-C", self.public, "ls-tree", "-rz", self.head],
+                             capture_output=True, check=True).stdout
+        direct = {}
+        for row in out.split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                mode, _, oid = meta.split()
+                blob = subprocess.run([self.real_git, "-C", self.public, "cat-file", "blob", oid],
+                                      capture_output=True, check=True).stdout
+                direct[path.decode()] = (mode.decode(), blob)
+        self.assertEqual(batched, direct)
+        self.assertEqual(batched[ALIAS][0], "120000")
+        self.assertEqual(batched["skills/alpha/scripts/run.sh"][0], "100755")
+
+        def run_isolated(mutate):
+            case = Backfill("test_r1_product_paths_and_alias_stage_from_tracked_sources")
+            case.setUp()
+            try:
+                if mutate:
+                    marker = case.root / "extra-marker.txt"
+                    marker.write_text("keep\n")
+                    case.regression_successors()
+                    self.assertTrue(marker.is_file())
+                    (case.repo / "README.md").write_text("mutated\n")
+                    return 0
+                case.product_source()
+                return case.check().returncode
+            finally:
+                case.doCleanups()
+
+        with ThreadPoolExecutor(2) as pool:
+            f1, f2 = pool.submit(run_isolated, True), pool.submit(run_isolated, False)
+            self.assertEqual((f1.result(), f2.result()), (0, 0))
 
 
 class FutureRelease(test_entry.EntryCheck):
