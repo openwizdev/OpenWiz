@@ -4,6 +4,9 @@
 Run: python3 -I adapters/boat/test_driver.py   (Linux: the kit watches /proc)
 """
 import ctypes
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import re
@@ -156,13 +159,73 @@ def failing(args, *rest, **options):
 t.subprocess.run = failing
 t.main()
 '''
-ENVIRON_OPENS, WATCHING = [], []
+ENVIRON_OPENS, WATCHING, POPEN_EVENTS, WATCH_POPENS = [], [], [], []
+_DRIVER_MOD = None
+
+
+def _load_driver():
+    global _DRIVER_MOD
+    if _DRIVER_MOD is None:
+        spec = importlib.util.spec_from_loader(
+            'openwiz_boat_driver', importlib.machinery.SourceFileLoader('openwiz_boat_driver', DRIVER))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _DRIVER_MOD = mod
+    return _DRIVER_MOD
+
+
+def _run_driver_inproc(cmd, request, call_env):
+    drv = _load_driver()
+    old_env = os.environ.copy()
+    old_argv, old_stdin, old_stdout = sys.argv, sys.stdin, sys.stdout
+    old_state = drv.STATE
+    old_open, old_close = os.open, os.close
+    held_locks = set()
+
+    def tracked_open(file_path, flags, *args, **kwargs):
+        fd = old_open(file_path, flags, *args, **kwargs)
+        if isinstance(file_path, (str, bytes)) and os.fsdecode(file_path).endswith('.lock'):
+            held_locks.add(fd)
+        return fd
+
+    def tracked_close(fd):
+        held_locks.discard(fd)
+        return old_close(fd)
+
+    out_buf = io.StringIO()
+    try:
+        os.environ.clear()
+        os.environ.update(call_env)
+        drv.STATE = call_env.get('OPENWIZ_BOAT_STATE') or os.path.expanduser('~/.local/state/openwiz-boat')
+        sys.argv = [DRIVER, cmd]
+        sys.stdin = io.StringIO(json.dumps(request))
+        sys.stdout = out_buf
+        os.open, os.close = tracked_open, tracked_close
+        try:
+            drv.main()
+            code = 0
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.open, os.close = old_open, old_close
+        sys.stdout, sys.stdin, sys.argv = old_stdout, old_stdin, old_argv
+        drv.STATE = old_state
+        os.environ.clear()
+        os.environ.update(old_env)
+        for fd in tuple(held_locks):
+            try:
+                old_close(fd)
+            except OSError:
+                pass
+    return code, json.loads(out_buf.getvalue())
 
 
 def watch(event, args):
     if WATCHING and event == 'open' and isinstance(args[0], (str, bytes)) \
             and re.search(r'^/proc/[0-9]+/environ$', os.fsdecode(args[0])):
         ENVIRON_OPENS.append(os.fsdecode(args[0]))
+    if WATCH_POPENS and event == 'subprocess.Popen':
+        POPEN_EVENTS.append(args[0])
 
 
 sys.addaudithook(watch)
@@ -202,15 +265,12 @@ class Boat(unittest.TestCase):
         self.env = dict(HOME=self.folder, KIT_TRACKER=self.tracker, KIT_TEST=self.mark, GH_TOKEN=TOKEN,
                         FAKE_TURNS=self.turns, FAKE_HOLD=self.hold,
                         FAKE_BOAT_STATE=os.path.join(self.folder, 'boat.json'),
-                        OPENWIZ_BOAT_STATE=os.path.join(self.folder, 'state'), OPENWIZ_BOAT_SETTLE='2',
+                        OPENWIZ_BOAT_STATE=os.path.join(self.folder, 'state'), OPENWIZ_BOAT_SETTLE='0.3',
                         PATH=os.path.join(HERE, 'fixtures', 'bin') + os.pathsep + self.only_these_tools())
         for real in ('claude', 'codex', 'gh', 'git'):
             self.assertIsNone(shutil.which(real, path=self.env['PATH']), 'a real %s is on the tests\' PATH' % real)
         self.assertEqual(shutil.which('boat', path=self.env['PATH']), os.path.join(HERE, 'fixtures', 'bin', 'boat'))
         self.assertNotIn('BASH_ENV', self.env)
-        found = subprocess.run(['sh', '-c', 'command -v claude codex gh git; echo "$PATH"'], env=self.env,
-                               capture_output=True, text=True).stdout.splitlines()
-        self.assertEqual(found, [self.env['PATH']], 'the tests\' shell reaches a real binary')
 
     def only_these_tools(self):
         tools = os.path.join(self.folder, 'tools')
@@ -278,7 +338,10 @@ class Boat(unittest.TestCase):
         return path
 
     def driver(self, cmd, request, program=DRIVER, **env):
-        p = subprocess.run([program, cmd], input=json.dumps(request), env=dict(self.env, **env),
+        call_env = dict(self.env, **env)
+        if program == DRIVER and 'NO_PROC_PYTHON' not in env and NO_PROC not in call_env.get('PATH', ''):
+            return _run_driver_inproc(cmd, request, call_env)
+        p = subprocess.run([program, cmd], input=json.dumps(request), env=call_env,
                            capture_output=True, text=True, timeout=120)
         return p.returncode, json.loads(p.stdout)
 
@@ -292,6 +355,21 @@ class Boat(unittest.TestCase):
     def notes(self):
         with open(self.tracker) as f:
             return [(c['id'], c['body'].split('step: ')[1].split('\n')[0]) for c in json.load(f)['comments']]
+
+    def test_the_tests_shell_reaches_no_real_binary(self):
+        self.assertEqual(self.env['OPENWIZ_BOAT_SETTLE'], '0.3')
+        del POPEN_EVENTS[:]
+        WATCH_POPENS.append(1)
+        try:
+            self.tearDown()
+            self.setUp()
+            self.assertEqual(self.driver('version', {})[0], 0)
+        finally:
+            WATCH_POPENS.pop()
+        self.assertEqual(POPEN_EVENTS, [], 'setUp() or ordinary self.driver() spawned a subprocess')
+        found = subprocess.run(['sh', '-c', 'command -v claude codex gh git; echo "$PATH"'], env=self.env,
+                               capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(found, [self.env['PATH']], 'the tests\' shell reaches a real binary')
 
     def test_kit_passes_all_five(self):
         # catches: a wake that opens a new boat conversation (a second note), a start that answers before
@@ -965,7 +1043,7 @@ class Boat(unittest.TestCase):
         for turn, held, why in cases:
             with self.subTest(turn=turn, held=held):
                 open(self.hold, 'w').close() if held else None
-                code, err = self.driver('start', REQUEST, FAKE_TURN=turn)
+                code, err = self.driver('start', REQUEST, FAKE_TURN=turn, OPENWIZ_BOAT_SETTLE='2')
                 self.assertEqual((code, list(self.sandboxes().values())[-1]), (1, 'stopped'), err)
                 self.assertIn(why, err['error'])
                 run = re.search(r'run-[0-9a-f]{12}', err['error']).group()
