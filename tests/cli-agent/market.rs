@@ -883,6 +883,73 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
     };
     let full = index.to_string();
     let id = "wizskills-demo";
+    let mut failures = Vec::new();
+    let mut check_local = |listing: &str, reason: &str| {
+        for yes in [false, true] {
+            let mut args = os_args(&["install", listing]);
+            if yes {
+                args.insert(1, "--yes".into());
+            }
+            let (mut out, mut err) = (vec![], vec![]);
+            let rc = market::run_with(
+                &args,
+                &FakeSource::ok(&full),
+                &SystemProbe,
+                &mut out,
+                &mut err,
+            );
+            let error = String::from_utf8(err).unwrap();
+            if rc != 1 || !out.is_empty() || error != format!("openwiz: market install: {reason}\n")
+            {
+                failures.push(format!(
+                    "{reason}, yes={yes}: exit {rc}, {error}{}",
+                    String::from_utf8_lossy(&out)
+                        .lines()
+                        .last()
+                        .unwrap_or_default()
+                ));
+            }
+            assert!(!log.parent().unwrap().exists() && !dest.parent().unwrap().exists());
+            assert!(!root.join("skills").exists() && !root.join("calls").exists());
+        }
+    };
+    fs::remove_file(root.join("current")).unwrap();
+    check_local(id, "no matching selected build");
+    let refusal = "listed only: no verified package yet";
+    for data in [
+        full.replace(&pin, ""),
+        full.replace("openwizdev/WizSkills@", "synthetic/WizSkills@"),
+    ] {
+        assert!(run(&data, id, false, 0).contains(refusal));
+        assert!(run(&data, id, true, 1).contains(refusal));
+    }
+    std::os::unix::fs::symlink(&build, root.join("current")).unwrap();
+    let harness = root.join("home/.codex");
+    fs::remove_dir(&harness).unwrap();
+    check_local(id, "no agent directory found for installing skills");
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, &harness).unwrap();
+    check_local(
+        id,
+        "agent directory must be a real directory without symlinks",
+    );
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    fs::remove_file(&harness).unwrap();
+    fs::create_dir(&harness).unwrap();
+    let installed = root.join("drivers/relay");
+    fs::create_dir_all(&installed).unwrap();
+    let approval = installed.join("approval.json");
+    let old_driver = json!({"publisher":"synthetic","repository":"synthetic/relay","version":"0.9.0","sha256":"a".repeat(64)}).to_string();
+    fs::write(&approval, &old_driver).unwrap();
+    check_local(
+        "syn-review-driver",
+        "installed driver differs from the verified package",
+    );
+    assert_eq!(fs::read_to_string(&approval).unwrap(), old_driver);
+    fs::remove_file(&approval).unwrap();
+    fs::remove_dir(&installed).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     let card = run(&full, id, false, 0);
     for label in [
         "Repositories",
