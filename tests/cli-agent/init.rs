@@ -903,3 +903,121 @@ fn init_gh_probe_avoids_unrelated_loopback_host_and_never_falsely_reports_not_si
     assert!(!gh_line.contains("signed in"));
     assert!(!text.contains(secret) && !stderr.contains(secret));
 }
+
+#[test]
+fn init_distinguishes_unavailable_github_from_confirmed_401_login_refusal() {
+    let catches = "catches: openwiz init reporting gh: not signed in when GitHub is unreachable or returns a non-401 refusal instead of confirming HTTP 401";
+    let leak = "syn-gh-auth-secret-token-6182";
+
+    let unreachable = Installed::new("logins-github-unavailable", true);
+    let prior = unreachable.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(prior.status.code(), Some(0));
+    let prior_text = String::from_utf8(prior.stdout).unwrap();
+    let prior_op = prior_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Operation: "))
+        .unwrap()
+        .to_owned();
+    let unrelated = unreachable.root.join("state/unrelated.txt");
+    fs::write(&unrelated, "keep-existing-state\n").unwrap();
+
+    fake_gh_with_auth_status(&unreachable, 1, leak);
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(unreachable.root.join("world.json")).unwrap()).unwrap();
+    world["faults"] =
+        serde_json::json!([{"method": "GET", "path": "repos/", "mode": "drop", "times": 1}]);
+    fs::write(unreachable.root.join("world.json"), world.to_string()).unwrap();
+
+    let drop_fifos = plant_home_token_fifos(&unreachable.root.join("home"), leak);
+    let drop_out = assert_home_token_fifos_unopened(&drop_fifos, || {
+        unreachable.run(&["init", "--repository", "synthetic-owner/synthetic-app"])
+    });
+    assert_eq!(drop_out.status.code(), Some(5));
+    let drop_text = String::from_utf8(drop_out.stdout).unwrap();
+    let drop_stderr = String::from_utf8_lossy(&drop_out.stderr);
+    assert!(
+        drop_text.lines().any(|l| l == "Outcome: refused"),
+        "{drop_text}"
+    );
+    let drop_gh = drop_text
+        .lines()
+        .find(|l| l.starts_with("  gh: "))
+        .unwrap_or_else(|| panic!("missing gh login line:\n{drop_text}"));
+    assert_eq!(drop_gh, "  gh: unknown", "{catches}\n{drop_text}");
+    assert!(!drop_text.contains(leak) && !drop_stderr.contains(leak));
+    assert_eq!(unreachable.writes(), 0);
+    assert_eq!(
+        fs::read_to_string(&unrelated).unwrap(),
+        "keep-existing-state\n"
+    );
+
+    let retry = unreachable.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(retry.status.code(), Some(0));
+    let retry_text = String::from_utf8(retry.stdout).unwrap();
+    assert!(
+        retry_text.lines().any(|l| l == "Outcome: proposed"),
+        "{retry_text}"
+    );
+    assert!(
+        retry_text
+            .lines()
+            .any(|l| l == format!("Operation: {prior_op}")),
+        "{retry_text}"
+    );
+    assert!(
+        retry_text.lines().any(|l| l == "  gh: unknown"),
+        "{retry_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&unrelated).unwrap(),
+        "keep-existing-state\n"
+    );
+    assert_eq!(unreachable.writes(), 0);
+
+    let server_err = Installed::new("logins-github-503", true);
+    fake_gh_with_auth_status(&server_err, 1, leak);
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(server_err.root.join("world.json")).unwrap()).unwrap();
+    world["faults"] =
+        serde_json::json!([{"method": "GET", "path": "repos/", "mode": 503, "times": 1}]);
+    fs::write(server_err.root.join("world.json"), world.to_string()).unwrap();
+    let err_out = server_err.run(&["init", "--repository", "synthetic-owner/synthetic-app"]);
+    assert_eq!(err_out.status.code(), Some(5));
+    let err_text = String::from_utf8(err_out.stdout).unwrap();
+    let err_gh = err_text
+        .lines()
+        .find(|l| l.starts_with("  gh: "))
+        .unwrap_or_else(|| panic!("missing gh login line:\n{err_text}"));
+    assert_eq!(err_gh, "  gh: unknown", "{catches}\n{err_text}");
+    assert!(!err_text.contains(leak));
+    assert_eq!(server_err.writes(), 0);
+
+    let unauth = Installed::new("logins-github-401", true);
+    fake_gh_with_auth_status(&unauth, 1, leak);
+    let mut world: Value =
+        serde_json::from_slice(&fs::read(unauth.root.join("world.json")).unwrap()).unwrap();
+    world["faults"] =
+        serde_json::json!([{"method": "GET", "path": "repos/", "mode": 401, "times": 1}]);
+    fs::write(unauth.root.join("world.json"), world.to_string()).unwrap();
+    let unauth_fifos = plant_home_token_fifos(&unauth.root.join("home"), leak);
+    let unauth_out = assert_home_token_fifos_unopened(&unauth_fifos, || {
+        unauth.run(&["init", "--repository", "synthetic-owner/synthetic-app"])
+    });
+    assert_eq!(unauth_out.status.code(), Some(5));
+    let unauth_text = String::from_utf8(unauth_out.stdout).unwrap();
+    let unauth_stderr = String::from_utf8_lossy(&unauth_out.stderr);
+    assert!(
+        unauth_text.lines().any(|l| l == "Outcome: refused"),
+        "{unauth_text}"
+    );
+    let unauth_gh = unauth_text
+        .lines()
+        .find(|l| l.starts_with("  gh: "))
+        .unwrap_or_else(|| panic!("missing gh login line:\n{unauth_text}"));
+    assert_eq!(
+        unauth_gh, "  gh: not signed in (run: gh auth login)",
+        "{catches}\n{unauth_text}"
+    );
+    assert!(!unauth_text.contains(leak) && !unauth_stderr.contains(leak));
+    assert_eq!(unauth.writes(), 0);
+}
