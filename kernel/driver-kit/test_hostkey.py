@@ -254,9 +254,16 @@ class Helper(Base):
 
     def test_the_helper_ignores_proxy_variables(self):
         proxy = self.fake()
-        code, out = self.run_helper(GOOD, HTTP_PROXY=proxy.origin, HTTPS_PROXY=proxy.origin, ALL_PROXY=proxy.origin,
-                                    http_proxy=proxy.origin, https_proxy=proxy.origin, NO_PROXY='', no_proxy='')
-        self.assertEqual((code, len(self.host.requests), proxy.requests), (0, 1, []))
+        names = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
+        combined = dict.fromkeys(names, proxy.origin)
+        combined.update(NO_PROXY='', no_proxy='')
+        for settings in [combined] + [{name: proxy.origin} for name in names]:
+            with self.subTest(names=list(settings)), patch.object(subprocess, 'run', wraps=subprocess.run) as run:
+                self.host.requests.clear()
+                code, out = self.run_helper(GOOD, **settings)
+                self.assertEqual((code, len(self.host.requests), proxy.requests), (0, 1, []))
+                self.assertEqual(run.call_count, 1, 'proxy probes need a fresh interpreter')
+                self.assertEqual(run.call_args.kwargs['env'], self.env(**settings))
 
     def test_an_answer_that_holds_the_key_is_dropped(self):
         bodies = [json.dumps({'echo': 'Bearer ' + KEY}).encode(), ('<p>' + KEY + '</p>').encode(),
@@ -270,13 +277,27 @@ class Helper(Base):
                 self.assertIn("the host's answer held the key", out['error'])
 
     def test_under_the_override_no_production_key_is_ever_read(self):
-        for env in ({}, {'DEVIN_API_KEY': None}, {'OPENWIZ_HOSTKEY_TEST_KEY': KEY}):
-            with self.subTest(env):
-                bare = self.fake(test_key=None)
-                out = self.refused(GOOD, NO_TEST_KEY, OPENWIZ_HOSTKEY_TEST_ORIGIN=bare.origin, **env)
-                self.assertEqual(bare.requests, [])
-                self.assertFalse(os.path.exists(self.log), 'the keychain was read under the test override')
-        code, out = self.run_helper(GOOD)
+        hk = adapter_tests._load_hostkey()
+        fetch = hk.fetch_test_key
+        seen = []
+
+        def observe(origin):
+            seen.append(dict(os.environ))
+            return fetch(origin)
+
+        with patch.dict(os.environ, clear=True, CALLER='synthetic'), patch.object(hk, 'fetch_test_key', observe):
+            for env in ({}, {'DEVIN_API_KEY': None}, {'OPENWIZ_HOSTKEY_TEST_KEY': KEY}, {'SYNHOST_API_KEY': PRODUCTION}):
+                with self.subTest(names=list(env)):
+                    bare = self.fake(test_key=None)
+                    env['OPENWIZ_HOSTKEY_TEST_ORIGIN'] = bare.origin
+                    self.refused(GOOD, NO_TEST_KEY, **env)
+                    self.assertEqual(bare.requests, [])
+                    self.assertFalse(os.path.exists(self.log), 'the keychain was read under the test override')
+                    self.assertEqual(dict(os.environ), {'CALLER': 'synthetic'})
+                    self.assertEqual(seen.pop(), self.env(**env))
+            code, out = self.run_helper(GOOD)
+            self.assertEqual(dict(os.environ), {'CALLER': 'synthetic'})
+            self.assertEqual(seen, [self.env()])
         self.assertEqual([v for k, v in self.host.requests[0][1] if k == 'Authorization'], ['Bearer ' + KEY])
 
     def test_a_request_that_holds_the_key_is_refused_before_it_is_sent(self):
