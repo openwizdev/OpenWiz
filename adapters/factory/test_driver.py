@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
 import ctypes
@@ -13,9 +14,10 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'kernel', 'driver-kit'))
-from adapter_tests import alive
+from adapter_tests import alive, call_driver, module
 sys.path.pop(0)
 DRIVER = os.path.join(HERE, 'driver')
+FACTORY = module(DRIVER, "factory_driver")
 KIT = os.path.join(HERE, '..', '..', 'kernel', 'driver-kit', 'kit.py')
 TOKEN = 'gh' + 'p_' + 'Synthetic0Factory0Value' * 2
 API_KEY = 'fk' + '-synthetic0factory0value'
@@ -89,6 +91,17 @@ class Factory(unittest.TestCase):
         return found
 
     def call(self, cmd, request, cwd=None, **env):
+        if cwd is None:
+            settings = dict(self.env, **env)
+            state = os.path.abspath(settings['OPENWIZ_FACTORY_STATE'])
+            error, remedy = FACTORY.UNTRUSTED
+            attrs = (('STATE', state), ('UNTRUSTED', (error.replace(FACTORY.STATE, state, 1), remedy)))
+            previous = os.umask(0o022)
+            try:
+                code, stdout, _ = call_driver(FACTORY, DRIVER, cmd, request, settings, module_attrs=attrs)
+                return code, json.loads(stdout)
+            finally:
+                os.umask(previous)
         p = subprocess.run([DRIVER, cmd], input=json.dumps(request), env=dict(self.env, **env), cwd=cwd,
                            capture_output=True, text=True, timeout=60, preexec_fn=lambda: os.umask(0o022))
         return p.returncode, json.loads(p.stdout)
@@ -167,6 +180,11 @@ class Factory(unittest.TestCase):
         code, out = self.call('start', REQUEST)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.call('stop', out), (0, dict(out, stopped=True)))
+        with open(os.path.join(self.env['OPENWIZ_FACTORY_STATE'], out['run'] + '.lock')) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.fail('stop kept the run locked after returning')
         modes = {}
         for root, dirs, files in os.walk(self.env['OPENWIZ_FACTORY_STATE']):
             for name in dirs + files:
