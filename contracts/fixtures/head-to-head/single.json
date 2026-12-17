@@ -1,0 +1,16 @@
+{"schema":"openwiz.factory-bench.v1","version":"0.1.7","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "hash":"db3315ada2e097526fd5f25ac1af3cbcb236495f42a7d84b63dde4c5f49ec377","tasks":[
+  {"id": "hello-world", "result": "pass", "attempts": 1, "wall_minutes": 0.5, "tokens": 10, "link": null},
+  {"id": "heterogeneous-dates", "result": "fail", "attempts": 1, "wall_minutes": 1.5, "tokens": 10, "link": null},
+  {"id": "db-wal-recovery", "result": "fail", "attempts": 1, "wall_minutes": 2.5, "tokens": 10, "link": null},
+  {"id": "regex-log", "result": "fail", "attempts": 1, "wall_minutes": 3.5, "tokens": 10, "link": null},
+  {"id": "log-summary", "result": "fail", "attempts": 1, "wall_minutes": 4.5, "tokens": 10, "link": null},
+  {"id": "countdown-game", "result": "fail", "attempts": 1, "wall_minutes": 5.5, "tokens": 10, "link": null},
+  {"id": "mixed-integer-programming", "result": "fail", "attempts": 1, "wall_minutes": 6.5, "tokens": 10, "link": null},
+  {"id": "huarong-dao-solver", "result": "fail", "attempts": 1, "wall_minutes": 7.5, "tokens": 10, "link": null},
+  {"id": "mahjong-winninghand", "result": "fail", "attempts": 1, "wall_minutes": 8.5, "tokens": 10, "link": null},
+  {"id": "sqlite-db-truncate", "result": "fail", "attempts": 1, "wall_minutes": 9.5, "tokens": 10, "link": null},
+  {"id": "cobol-modernization", "result": "fail", "attempts": 1, "wall_minutes": 10.5, "tokens": 10, "link": null},
+  {"id": "constraints-scheduling", "result": "fail", "attempts": 1, "wall_minutes": 11.5, "tokens": 10, "link": null},
+  {"id": "crack-7z-hash", "result": "fail", "attempts": 1, "wall_minutes": 12.5, "tokens": 10, "link": null}
+]}
