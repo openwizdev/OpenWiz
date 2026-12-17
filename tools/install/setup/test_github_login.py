@@ -17,6 +17,15 @@ sys.dont_write_bytecode = True
 import store
 
 TOOL = HERE / 'github_login.py'
+_AUDIT_POPENS = None
+
+
+def _audit_hook(event, _args):
+    if event == 'subprocess.Popen' and _AUDIT_POPENS is not None:
+        _AUDIT_POPENS.append(event)
+
+
+sys.addaudithook(_audit_hook)
 REPOSITORY = 'synthetic-owner/synthetic-consumer'
 PROJECT = {'repository': REPOSITORY, 'project': 'prj_synthetic', 'operator': 'synthetic-owner',
            'service_issue': 7, 'answer_thread': 'thr_synthetic_answer', 'harness': 'claude-code',
@@ -198,9 +207,16 @@ class SignIn(Recording):
 
     def test_an_existing_login_is_reused_without_a_browser(self):
         self.update_scenario(account='synthetic-owner')
-        for args in (('sign-in',), ('sign-in', '--yes')):
-            result = self.tool(*args)
-            self.assertEqual((result['code'], result['login']), ('login_reused', 'synthetic-owner'))
+        popens = []
+        global _AUDIT_POPENS
+        _AUDIT_POPENS = popens
+        try:
+            for args in (('sign-in',), ('sign-in', '--yes')):
+                result = self.tool(*args)
+                self.assertEqual((result['code'], result['login']), ('login_reused', 'synthetic-owner'))
+        finally:
+            _AUDIT_POPENS = None
+        self.assertEqual(popens, [], 'non-pending Recording.tool calls must run in-process')
         self.assertEqual(self.sign_ins(), [])
 
     def test_cancellation_and_a_callback_alone_are_never_a_login(self):
