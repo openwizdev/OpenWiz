@@ -683,6 +683,127 @@ class Check(unittest.TestCase):
         )
         self.verdict('linked-valid-preamble-cli', s)
 
+    def test_linked_only_explicit_visible_disavowal_cancels_preamble_link(self):
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        kept_cases = (
+            ('unrelated-negative-summary',
+             'Closes #8888\nPart of #9001\n\n## Summary\nNo screenshots are needed for #9001.'),
+            ('no-regressions-prose',
+             'Closes #8888\nPart of #9001\n\n## Summary\nNo regressions on #9001; without changing #9001 API.'),
+            ('non-closing-note-for-part-of',
+             'Closes #8888\nPart of #9001\n\n## Summary\nThis PR does not close #9001 yet; first half.'),
+            ('other-ticket-disavowed-same-line',
+             'Closes #8888\nPart of #9001\n\n## Summary\nThis PR is not part of #9002; it is part of #9001.'),
+            ('hidden-html-comment-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n<!--\nNo screenshots are needed for #9001.\nThis is not part of #9001.\n-->'),
+            ('backtick-fence-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n```text\nNo screenshots are needed for #9001.\nThis is not part of #9001.\n```'),
+            ('tilde-fence-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n~~~\nThis is not part of #9001.\n~~~'),
+            ('blockquote-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n> This is not part of #9001.'),
+            ('indented-code-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n\n    This is not part of #9001.'),
+            ('inline-code-span-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\nTested that `not part of #9001` is refused.'),
+        )
+        for name, body in kept_cases:
+            with self.subTest(case=name, catches='raw-line generic negation cancelling a valid preamble link'):
+                self.assertEqual(check.linked(repo, body, closing), ([8888, 9001], []))
+
+        disavowed_cases = (
+            ('explicit-not-part-of', 'Closes #8888\nPart of #9001\n\n## Summary\nThis PR is not part of #9001.',
+             closing, ([8888], [])),
+            ('contraction-isnt-part-of', "Closes #8888\nPart of #9001\n\n## Summary\nThis PR isn't part of #9001.",
+             closing, ([8888], [])),
+            ('unrelated-to', 'Closes #8888\nPart of #9001\n\n## Summary\nUnrelated to #9001.',
+             closing, ([8888], [])),
+            ('excluding-ticket', 'Closes #8888\nPart of #9001\n\n## Summary\nExcluding ticket #9001.',
+             closing, ([8888], [])),
+            ('not-linked-to', 'Closes #8888\nPart of #9001\n\n## Summary\nNot linked to #9001.',
+             closing, ([8888], [])),
+            ('multi-ticket-disavowal', 'Part of #9001\nPart of #9002\n\n## Summary\nNot part of #9001 or #9002.',
+             [], ([], [])),
+            ('wrapped-paragraph-disavowal', 'Closes #8888\nPart of #9001\n\n## Summary\nThis PR is not\npart of #9001.',
+             closing, ([8888], [])),
+            ('visible-disavowal-after-comment',
+             'Closes #8888\nPart of #9001\n\n## Summary\n<!-- note --> This is not part of #9001.',
+             closing, ([8888], [])),
+            ('body-closing-disavowed', 'Fixes #9001\n\n## Summary\nThis PR does not fix #9001.',
+             [], ([], [])),
+        )
+        for name, body, refs, expected in disavowed_cases:
+            with self.subTest(case=name, catches='explicit visible disavowal failing to cancel body-parsed link'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+
+        for name, body in (
+            ('cli-unrelated-negative-summary',
+             'Closes #8888\nPart of #9001\n\n## Summary\nNo screenshots are needed for #9001.'),
+            ('cli-hidden-comment-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n<!-- No screenshots are needed for #9001. -->'),
+            ('cli-fenced-example-negation',
+             'Closes #8888\nPart of #9001\n\n## Summary\n```\nNo screenshots are needed for #9001.\n```'),
+        ):
+            s = self._linked_cli_scenario(
+                body, closing, ['tools/allowed/a.py', 'tools/other/b.py'], 0,
+                ['owned: tools/allowed/a.py', 'owned: tools/other/b.py', 'owned-paths: ok'],
+            )
+            self.verdict(name, s)
+        disavowed_cli = self._linked_cli_scenario(
+            'Closes #8888\nPart of #9001\n\n## Summary\nThis PR is not part of #9001.',
+            closing, ['tools/allowed/a.py', 'tools/other/b.py'], 1,
+            ['owned: tools/allowed/a.py', 'OUT: tools/other/b.py (ticket #8888)'],
+            absent=['owned: tools/other/b.py'],
+        )
+        self.verdict('cli-explicit-disavowal-refuses', disavowed_cli)
+
+    def test_linked_excludes_closed_preamble_html_blocks_while_keeping_outside_links(self):
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        cases = (
+            ('decl-before-closed-details',
+             'Closes #8888\nPart of #9001\n\n<details>\n<summary>Notes</summary>\n\nCollapsible notes.\n</details>\n\n## Summary\nBody',
+             closing, ([8888, 9001], [])),
+            ('decl-before-details-hiding-inner-ref',
+             'Closes #8888\nPart of #9001\n\n<details>\n<summary>Notes</summary>\nPart of #9002\n</details>\n\n## Summary',
+             closing, ([8888, 9001], [])),
+            ('nested-details-and-fenced-close',
+             'Part of #9001\n\n<details>\n<summary>Outer</summary>\n<details>\n<summary>Inner</summary>\n'
+             'Part of #9002\n</details>\n```html\n</details>\n```\n<!-- </details> -->\nPart of #9003\n</details>\n\n## Summary',
+             [], ([9001], [])),
+            ('decl-after-closed-details',
+             '<details><summary>Context</summary>Part of #9002</details>\n\nPart of #9001\n\n## Summary',
+             [], ([9001], [])),
+            ('decl-around-div-and-table-and-hr',
+             'Part of #9001\n\n<div class="note">\nPart of #9002\n</div>\n\n<table><tr><td>Part of #9003</td></tr></table>\n<hr>\n\n## Summary',
+             [], ([9001], [])),
+            ('unclosed-details-fails-closed',
+             'Part of #9001\n\n<details>\n<summary>Unclosed</summary>\n## Summary\nPart of #9002',
+             [], ([], [])),
+            ('unsafe-script-tag-fails-closed',
+             'Part of #9001\n\n<script>Part of #9002</script>\n\n## Summary',
+             [], ([], [])),
+            ('stray-close-tag-fails-closed',
+             'Part of #9001\n\n</details>\n\n## Summary',
+             [], ([], [])),
+            ('trailing-text-after-close-fails-closed',
+             'Part of #9001\n\n<details><summary>N</summary>x</details> Part of #9002\n\n## Summary',
+             [], ([], [])),
+        )
+        for name, body, refs, expected in cases:
+            with self.subTest(case=name, catches='closed preamble HTML block clearing outside declarations or leaking inside refs'):
+                self.assertEqual(check.linked(repo, body, refs), expected)
+
+        s = self._linked_cli_scenario(
+            'Closes #8888\nPart of #9001\n\n<details>\n<summary>Notes</summary>\n\nPart of #9002\n</details>\n\n## Summary\nDetails',
+            closing, ['tools/allowed/a.py', 'tools/other/b.py'], 0,
+            ['owned: tools/allowed/a.py', 'owned: tools/other/b.py', 'owned-paths: ok'],
+        )
+        self.verdict('cli-closed-details-before-summary', s)
+
 
 if __name__ == '__main__':
     unittest.main()
