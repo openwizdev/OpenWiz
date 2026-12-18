@@ -297,18 +297,33 @@ class InstallPhrase(unittest.TestCase):
         self.assertEqual(pin_failures(section, guide, version), [])
         for needed in (SKILL_010, '`0.1.0`', 'docs/install.md#openwiz-010', '`v0.1.0`', MISSING_LOCK,
                        'including `v0.1.1`, `v0.1.2` and `v0.1.3`', 'openwiz=$(mktemp -d)',
-                       "not the `commit` in that tag's `wizskills.lock`", 'expect build identity `0.1.3`',
-                       'When `<version>` is not `0.1.3`, stop unless that guide expects `<version>`'):
+                       "not the `commit` in that tag's `wizskills.lock`", 'expect build identity `0.1.5`',
+                       'When `<version>` is not `0.1.5`, stop unless that guide expects `<version>`'):
             self.assertIn(needed, section)
         self.assertNotEqual(commit, SKILL_010_COMMIT)
         self.assertNotIn('blob/%s/' % commit, section)
         self.assertNotIn('blob/%s/' % commit, guide)
-        for needed in ('command reference for OpenWiz 0.1.3', 'ARM64 (aarch64)',
+        for needed in ('command reference for OpenWiz 0.1.5', 'ARM64 (aarch64)',
                        'hard `GLIBC_2.39` requirement does not start'):
             self.assertIn(needed, guide)
         self.assertNotIn('command reference for that same tag', guide)
         self.assertNotIn('Linux on ARM is not supported', guide)
         self.assertIn('docs/install.md#openwiz-010', (ROOT / 'README.md').read_text(encoding='utf-8'))
+
+    def test_014_uses_the_pinned_skill_before_015_becomes_latest(self):
+        guide = (ROOT / 'docs/install.md').read_text(encoding='utf-8')
+        for text in (self.section(), guide):
+            marker = 'If Latest selects `v0.1.4`'
+            self.assertIn(marker, text)
+            route = text.split(marker, 1)[1].split('\n\n', 1)[0]
+            for step in ("use the install skill pinned by `wizskills.lock` in that tag",
+                         'stop if the skill is unreadable', DOWNLOAD_PIN,
+                         'Before activation', '`download` result', '`openwiz-<target>.manifest.json`',
+                         'both report `"version": "0.1.4"`', 'Otherwise stop',
+                         '`install install`', '`<root>/current/openwiz --build-identity`', '`0.1.4`'):
+                self.assertIn(step, route)
+                route = route.split(step, 1)[1]
+        self.assertEqual(release_pin_failures(self.section(), guide, '', ['0.1.5.md']), [])
 
     def test_documented_skill_url_derives_commit_from_lock(self):
         version, commit = lock_pin()
