@@ -58,8 +58,8 @@ REFUSAL = re.compile(DIAGNOSTIC_LINE % '|'.join((
 LSOF_COULD_NOT_CHECK = []
 STOP_NOTES = []
 NO_LSOF = ('driver: lsof could not run or failed, so the driver could not check which processes hold this '
-           "run's output file open; it ended only the turns' process groups and the processes their "
-           'supervisors recorded')
+           "run's output file open or work in its clone; it ended only the turns' process groups and the processes "
+           'their supervisors recorded')
 LIMIT_TAIL_BYTES = 65536
 LIMIT_TAIL_LINES = 50
 LIMIT_BUFFER_SECONDS = 15
@@ -700,7 +700,7 @@ LOOKS_PER_OUTPUT_CHECK = 5
 
 
 # PRIVACY: reads only ps's process table (pid, parent, group, state, start time), never any environment.
-def members(roots, recorded, writers=()):
+def members(roots, recorded, writers=(), working=()):
     rows, me = ps('-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat=', '-o', 'lstart=')
     started, children, found = {}, {}, set()
     for row in rows:
@@ -710,7 +710,7 @@ def members(roots, recorded, writers=()):
         pid, ppid, group = int(f[0]), int(f[1]), int(f[2])
         started[pid] = f[4].strip()
         children.setdefault(ppid, []).append(pid)
-        if group in roots or recorded.get(pid) == started[pid] or pid in writers:
+        if group in roots or recorded.get(pid) == started[pid] or pid in writers or pid in working and ppid == 1:
             found.add(pid)
     todo = list(roots) + list(found)
     while todo:
@@ -738,6 +738,26 @@ def writing_to(path):
         if field[:1] == 'p' and field[1:].isdigit():
             pid = int(field[1:])
         elif field[:1] == 'a' and field[1:2] in ('w', 'u') and pid is not None:
+            found.add(pid)
+    return found
+
+
+# PRIVACY: asks lsof only for the working folders of the owner's own processes, never any environment; each folder
+# is only compared with this run's own clone, and lsof's own text is never repeated.
+def working_in(folder):
+    try:
+        p = subprocess.run(['lsof', '-w', '-a', '-u', str(os.getuid()), '-d', 'cwd', '-F', 'pn'],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        p = None
+    if p is None or p.returncode not in (0, 1) or p.returncode == 1 and p.stderr.strip():
+        LSOF_COULD_NOT_CHECK.append(folder)
+        return set()
+    clone, found, pid = os.path.realpath(folder), set(), None
+    for field in p.stdout.splitlines():
+        if field[:1] == 'p' and field[1:].isdigit():
+            pid = int(field[1:])
+        elif field[:1] == 'n' and pid is not None and (field[1:] == clone or field[1:].startswith(clone + os.sep)):
             found.add(pid)
     return found
 
@@ -1375,17 +1395,20 @@ def end(turns, run):
     kept = list(dict.fromkeys((t['supervisor'], t['supervisor_since']) for t in turns if t and t['supervisor_since'] is not None))
     if lsof_failed_in(run, kept):
         LSOF_COULD_NOT_CHECK.append(run)
+    if not kept:
+        return
+    targets = set()
     for sig, wait in ((signal.SIGTERM, GRACE), (signal.SIGKILL, 2)):
         sent, deadline = set(), time.monotonic() + wait
         while time.monotonic() < deadline:
             kept = [(p, t) for p, t in kept if since(p) == t]
-            if not kept:
-                return
             if not LINUX:
-                targets = set(members({s for s, _ in kept}, recorded_by(run, kept), writing_to(log_path(run))))
-                if not targets:
-                    targets = {s for s, _ in kept}
-                for p in targets - sent:
+                # An orphan working in the run's clone is the run's, even once every supervisor has exited.
+                targets = set(members({s for s, _ in kept}, recorded_by(run, kept), writing_to(log_path(run)),
+                                      working_in(work(run))))
+                if not kept and not targets:
+                    return
+                for p in (targets or {s for s, _ in kept}) - sent:
                     try:
                         os.kill(p, sig)
                         sent.add(p)
@@ -1393,6 +1416,8 @@ def end(turns, run):
                         pass
                 time.sleep(0.1)
                 continue
+            if not kept:
+                return
             under = set().union(*(descendants(s) for s, _ in kept))
             idle = {s for s, _ in kept if not descendants(s)}
             pinned = {}
@@ -1414,7 +1439,7 @@ def end(turns, run):
             time.sleep(0.1)
     raise Refused('run %s still has processes after stop' % run,
                   'stop it again, or end its processes by hand: they run under process %s'
-                  % ', '.join(str(p) for p, _ in kept))
+                  % ', '.join(str(p) for p in [p for p, _ in kept] or sorted(targets)))
 
 
 def lock(run):

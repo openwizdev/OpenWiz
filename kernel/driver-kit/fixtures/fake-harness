@@ -7,7 +7,7 @@ if not os.environ.get('FAKE_WORKER'):
         with open(os.environ['FAKE_ARGS'], 'a') as f:
             f.write(json.dumps(args) + '\n')
     subprocess.Popen([sys.executable] + sys.argv, env=dict(os.environ, FAKE_WORKER=str(os.getpid())),
-                     start_new_session=not os.environ.get('FAKE_SAME_GROUP'))
+                     start_new_session=not os.environ.get('FAKE_SAME_GROUP'), cwd=os.environ.get('FAKE_FOLDER'))
     sys.exit(0)
 while os.getppid() == int(os.environ['FAKE_WORKER']):
     time.sleep(0.01)
@@ -30,4 +30,16 @@ else:
 with open(path + '.%d' % os.getpid(), 'w') as f:
     json.dump(tracker, f)
 os.replace(path + '.%d' % os.getpid(), path)
+if os.environ.get('FAKE_DETACH'):
+    # A daemon's double fork: a sleep in its own session, its output on /dev/null, orphaned at once.
+    middle = os.fork()
+    if middle == 0:
+        os.setsid()
+        if os.fork() == 0:
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.execvp('sleep', ['sleep', '120'])
+        os._exit(0)
+    os.waitpid(middle, 0)
 time.sleep(120)

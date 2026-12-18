@@ -436,6 +436,7 @@ class Kit:
         self.runtime, self.listed_pids, self.active, self.hidden = set(), set(), set(), set()
         self.since = started_at('self') if PROC else 0
         self.seen = PROC
+        self.folders, self.asked, self.learners, self.no_folders = set(), set(), [], False
         self.blind = None if PROC else self.unseen()
         self.stubs = None
         if holds_template_command(args.driver):
@@ -785,12 +786,58 @@ class Kit:
                 if marked:
                     self.note_marked(pid, group, session, None)
                 found[pid] = (group, cmd, text, marked)
+        self.learn([pid for pid, (_, _, _, marked) in found.items() if marked])
         for pid, (group, cmd, text, marked) in found.items():
             if marked or group in self.groups:
                 self.listed_pids.add(pid)
                 for k, v in self.env.items():
                     text = re.sub(r'(?<=\s)%s(?=\s|$)' % re.escape('%s=%s' % (k, v)), '', text)
                 yield [cmd], [e.strip() for e in re.split(r'\s(?=[A-Za-z_][A-Za-z0-9_]*=)', text) if e.strip()]
+
+    # PRIVACY: lsof gives only working folders, never an environment, and the kit never shows a folder it reads.
+    def working_folders(self, pids=None):
+        which = ['-p', ','.join(str(p) for p in pids)] if pids else ['-u', str(os.getuid())]
+        try:
+            p = subprocess.run(['lsof', '-w', '-a', '-d', 'cwd', '-F', 'pn'] + which, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, errors='replace', timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            p = None
+        if p is None or p.returncode not in (0, 1) or p.returncode == 1 and p.stderr.strip():
+            self.no_folders = True
+            return {}
+        found, pid = {}, None
+        for field in p.stdout.splitlines():
+            if field[:1] == 'p' and field[1:].isdigit():
+                pid = int(field[1:])
+            elif field[:1] == 'n' and pid is not None:
+                found[pid] = field[1:]
+        return found
+
+    # A folder where a marked process of the run worked, other than the kit's own folder, the home or temporary
+    # folder, or a folder above one of them.
+    def learn(self, pids):
+        pids = [p for p in pids if p not in self.asked]
+        if not pids:
+            return
+        self.asked.update(pids)
+        mine = [os.path.realpath(f) for f in (os.getcwd(), os.path.expanduser('~'), tempfile.gettempdir(), '/tmp')]
+
+        def ask():
+            for folder in self.working_folders(pids).values():
+                if not any(f == folder or f.startswith(folder.rstrip('/') + '/') for f in mine):
+                    self.folders.add(folder)
+        # Off the sampling thread: lsof is far slower than a 5 ms sample.
+        learner = threading.Thread(target=ask, daemon=True)
+        self.learners.append(learner)
+        learner.start()
+
+    def left_behind(self):
+        for learner in list(self.learners):
+            learner.join()
+        if PROC or not self.folders:
+            return []
+        return [pid for pid, folder in self.working_folders().items() if pid != os.getpid() and any(
+            folder == f or folder.startswith(f.rstrip('/') + '/') for f in tuple(self.folders))]
 
     def unverified(self):
         if self.blind or self.seen:
@@ -1058,8 +1105,11 @@ class Kit:
             return 'fail', 'a wake after stop was taken'
         if kind == 'bad':
             return 'fail', v
-        if not self.wait(lambda: not any(True for _ in self.started())):
+        if not self.wait(lambda: not any(True for _ in self.started()) and not self.left_behind()):
             return 'fail', 'a process the run started still runs after stop'
+        if self.no_folders:
+            return 'fail', ("lsof could not list processes' working folders, so the kit cannot tell whether the run "
+                            "left a process behind")
         return 'pass', 'the run ended, and a wake after it is refused'
 
     def token(self):
