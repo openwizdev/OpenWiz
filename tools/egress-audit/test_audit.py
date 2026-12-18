@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -138,17 +139,32 @@ class Audit(unittest.TestCase):
 
     def test_failed_read_does_not_change_inventory_and_retry_still_passes(self):
         rows = self.allowed()
-        manifest = self.root / "inventory.json"
+        for root in ("adapters", "kernel"):
+            (self.root / root).mkdir()
+        manifest = self.root / "tools/egress-audit/allowed.json"
+        manifest.parent.mkdir()
+        policy = self.root / "contracts/telemetry.v1.md"
+        policy.parent.mkdir()
+        shutil.copyfile(POLICY, policy)
         data = json.dumps(rows).encode()
         manifest.write_bytes(data)
         path = self.root / "tools/requests.py"
         original = path.read_bytes()
+        command = [sys.executable, "-I", str(HERE / "audit.py"), "--root", str(self.root)]
+
         path.write_bytes(b"\xff")
-        with self.assertRaises(audit.AuditError):
-            self.findings()
+        failed = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual(failed.stdout, "")
+        self.assertEqual(failed.stderr, "egress audit: tools/requests.py: cannot read source\n")
         self.assertEqual(manifest.read_bytes(), data)
+
         path.write_bytes(original)
-        self.assertEqual(audit.compare(self.findings(), json.loads(manifest.read_bytes()), POLICY), [])
+        retried = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(retried.stdout, f"egress audit: {len(rows)} call sites checked\n")
+        self.assertEqual(retried.stderr, "")
+        self.assertEqual(manifest.read_bytes(), data)
 
 
 if __name__ == "__main__":

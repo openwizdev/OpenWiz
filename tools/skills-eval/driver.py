@@ -29,6 +29,22 @@ TOOL = {'name': 'shell', 'description': 'Run one shell command in the sandbox; r
         'input_schema': {'type': 'object', 'additionalProperties': False, 'required': ['command'],
                          'properties': {'command': {'type': 'string', 'description': 'The command to run.'}}}}
 OUT_LIMIT = 30000
+HTTP_READ_LIMIT = 16 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect())
+
+
+def _read_limited(stream, limit=HTTP_READ_LIMIT):
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('response exceeded read limit')
+    return data
 
 
 class TransportError(Exception):
@@ -47,8 +63,8 @@ def http_post(key, version):
             headers = {'x-api-key': key, 'anthropic-version': version, 'content-type': 'application/json'}
         req = urllib.request.Request(url, data=json.dumps(body).encode(), method='POST', headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=600) as r:
-                return json.loads(r.read())
+            with _NO_REDIRECT.open(req, timeout=600) as r:
+                return json.loads(_read_limited(r))
         except urllib.error.HTTPError as e:
             raise TransportError(f'HTTP {e.code}', retryable=version != 'openrouter' and e.code in (429, 529),
                                  uncertain=version == 'openrouter' or (e.code >= 500 and e.code != 529)) from None
@@ -452,8 +468,8 @@ class ModelProxy:
             return self._reply(handler, 404, {'error': {'message': 'skills-eval proxy: not found'}})
         try:
             req = urllib.request.Request(self.h['upstream'].rstrip('/') + '/models', headers=self._headers(handler, 'application/json'))
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return self._reply(handler, r.status, json.loads(r.read()))
+            with _NO_REDIRECT.open(req, timeout=60) as r:
+                return self._reply(handler, r.status, json.loads(_read_limited(r)))
         except Exception:
             return self._reply(handler, 502, {'error': {'message': 'skills-eval proxy: upstream listing failed'}})
 
@@ -500,11 +516,11 @@ class ModelProxy:
         req = urllib.request.Request(self.h['upstream'].rstrip('/') + '/chat/completions', data=data, method='POST',
                                      headers=self._headers(handler, accept))
         try:
-            resp = urllib.request.urlopen(req, timeout=self.h['timeout_s'])
+            resp = _NO_REDIRECT.open(req, timeout=self.h['timeout_s'])
         except urllib.error.HTTPError as e:
             attempt['status'] = e.code
             try:
-                payload = json.loads(e.read() or b'{}')
+                payload = json.loads(_read_limited(e) or b'{}')
             except ValueError:
                 payload = {'error': {'message': f'upstream HTTP {e.code}'}}
             return self._reply(handler, e.code, payload)
