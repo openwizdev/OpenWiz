@@ -3,16 +3,14 @@ use crate::{Sandbox, discovered};
 #[test]
 fn command_stub() {
     let sandbox = Sandbox::new();
-    for word in ["doctor"] {
-        let output = sandbox.run(&[word]);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "catches: {word} succeeds before implementation"
-        );
-        assert!(output.stdout.is_empty());
-        assert_eq!(output.stderr, b"openwiz doctor: not built yet\n");
-    }
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "catches: doctor succeeds before implementation"
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"openwiz doctor: not built yet\n");
     assert!(!sandbox.0.join("calls").exists());
     assert!(!sandbox.0.join("state").exists());
     let catalogue = discovered();
