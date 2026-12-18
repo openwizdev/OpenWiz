@@ -66,7 +66,8 @@ impl Env {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        ch.stdin.take().unwrap().write_all(input).unwrap();
+        // Child may exit before reading stdin (non-TTY preview); ignore BrokenPipe.
+        let _ = ch.stdin.take().unwrap().write_all(input);
         ch.wait_with_output().unwrap()
     }
 

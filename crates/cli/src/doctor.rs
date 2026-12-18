@@ -1262,11 +1262,7 @@ fn render_text(report: &Report, footer: Option<&str>) -> String {
         };
         let _ = writeln!(out, "  {:<12} {:<8} {}", check.id, state, check.detail);
         if let Some(fix) = &check.fix {
-            let kind = match fix.kind {
-                FixKind::Auto => "auto",
-                FixKind::Command => "command",
-                FixKind::Manual => "manual",
-            };
+            let kind = format!("{:?}", fix.kind).to_ascii_lowercase();
             let _ = writeln!(out, "    fix ({kind}): {}", clean(&fix.command));
         }
     }
