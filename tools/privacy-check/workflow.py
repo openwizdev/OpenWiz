@@ -173,7 +173,8 @@ def allowed_runner(value, job):
         return False
     if value in HOSTED:
         return True
-    fallback = re.fullmatch(r"\$\{\{\s*vars\.(CI_RUNS_ON|CI_RUST_RUNS_ON)\s*\|\|\s*'([^']+)'\s*\}\}", value)
+    fallback = re.fullmatch(
+        r"\$\{\{\s*vars\.(CI_RUNS_ON|CI_RUST_RUNS_ON|OPENWIZ_RUNS_ON)\s*\|\|\s*'([^']+)'\s*\}\}", value)
     if fallback:
         return fallback[2] in HOSTED
     private_route = re.fullmatch(
