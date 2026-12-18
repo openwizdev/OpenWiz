@@ -469,21 +469,30 @@ fn b5_review_r3b_due_reads_one_inventory_and_one_repository_comment_snapshot() {
         "fleet #9: candidate #10\n"
     );
     let calls = w.calls();
-    for pair in [["repo", "view"], ["issue", "list"], ["pr", "list"]] {
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(tool, a)| tool == "gh"
+                && a.first().map(String::as_str) == Some("repo")
+                && a.get(1).map(String::as_str) == Some("view"))
+            .count(),
+        4,
+        "{calls:?}"
+    );
+    for needle in ["issues(first:100", "pullRequests(first:100"] {
         assert_eq!(
             calls
                 .iter()
-                .filter(|(tool, a)| tool == "gh"
-                    && a.first().map(String::as_str) == Some(pair[0])
-                    && a.get(1).map(String::as_str) == Some(pair[1]))
+                .filter(|(tool, a)| tool == "gh" && a.iter().any(|arg| arg.contains(needle)))
                 .count(),
-            if pair == ["repo", "view"] { 2 } else { 1 },
-            "{pair:?}: {calls:?}"
+            1,
+            "{needle}: {calls:?}"
         );
     }
-    for fields in [
-        "defaultBranchRef,nameWithOwner,url",
-        "nameWithOwner,isPrivate",
+    for (fields, n) in [
+        ("defaultBranchRef,nameWithOwner,url", 1),
+        ("nameWithOwner", 2),
+        ("nameWithOwner,isPrivate", 1),
     ] {
         assert_eq!(
             calls
@@ -494,7 +503,7 @@ fn b5_review_r3b_due_reads_one_inventory_and_one_repository_comment_snapshot() {
                         .map(String::as_str)
                         .eq(["repo", "view", "--json", fields]))
                 .count(),
-            1,
+            n,
             "{fields}: {calls:?}"
         );
     }

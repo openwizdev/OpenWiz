@@ -9,13 +9,23 @@ use serde_json::json;
 fn b5_due_empty_repository_is_silent_and_never_reads_cloudroom() {
     let (dir, path) = crate::support::fakes_on_path("b5_due_empty");
     let scenario = dir.join("scenario.json");
+    let issue_argv = crate::a4_fleets::inventory_argv(
+        crate::a4_fleets::ISSUE_QUERY,
+        "synthetic",
+        "example",
+        None,
+    );
+    let pr_argv =
+        crate::a4_fleets::inventory_argv(crate::a4_fleets::PR_QUERY, "synthetic", "example", None);
     fs::write(&scenario, serde_json::to_vec(&json!({
         "synthetic_assumptions": ["An empty synthetic repository, no fleet or CloudRoom read"],
         "responses": [
             {"argv": ["repo", "view", "--json", "defaultBranchRef,nameWithOwner,url"],
              "stdout": "{\"defaultBranchRef\":{\"name\":\"main\"},\"nameWithOwner\":\"synthetic/example\",\"url\":\"https://example.invalid/synthetic/example\"}"},
-            {"argv": ["issue", "list", "--state", "all", "--limit", "1000", "--json", "blockedBy,body,id,labels,milestone,number,state,subIssues,title"], "stdout": "[]"},
-            {"argv": ["pr", "list", "--state", "all", "--limit", "1000", "--json", "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title"], "stdout": "[]"}
+            {"argv": ["repo", "view", "--json", "nameWithOwner"],
+             "stdout": "{\"nameWithOwner\":\"synthetic/example\"}"},
+            {"argv": issue_argv, "stdout": crate::a4_fleets::issue_page_stdout(&[], false, None)},
+            {"argv": pr_argv, "stdout": crate::a4_fleets::pr_page_stdout(&[], false, None)}
         ]
     })).unwrap()).unwrap();
     fs::write(dir.join("fake-gh.scenario"), scenario.to_str().unwrap()).unwrap();
@@ -37,7 +47,7 @@ fn b5_due_empty_repository_is_silent_and_never_reads_cloudroom() {
     assert!(!dir.join("room-invocations.log").exists());
     assert!(!dir.join("invocations.log").exists());
     let calls = fs::read_to_string(dir.join("gh-invocations.log")).unwrap();
-    assert_eq!(calls.lines().count(), 3, "{calls}");
+    assert_eq!(calls.lines().count(), 5, "{calls}");
 }
 
 #[path = "b5_fake.rs"]

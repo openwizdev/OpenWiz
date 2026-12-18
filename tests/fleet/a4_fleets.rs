@@ -20,26 +20,123 @@ use crate::support::{FIXTURES, fakes_on_path, in_process, left_behind, openwiz_r
 
 const CONTRACT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/fleet.v1.md");
 
-const ISSUE_LIST: &[&str] = &[
-    "issue",
-    "list",
-    "--state",
-    "all",
-    "--limit",
-    "1000",
-    "--json",
-    "blockedBy,body,id,labels,milestone,number,state,subIssues,title",
-];
-const PR_LIST: &[&str] = &[
-    "pr",
-    "list",
-    "--state",
-    "all",
-    "--limit",
-    "1000",
-    "--json",
-    "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title",
-];
+pub(crate) const ISSUE_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,states:[OPEN,CLOSED]){pageInfo{hasNextPage endCursor}nodes{number title body state id milestone{number title description dueOn}labels(first:100){pageInfo{hasNextPage}nodes{id name color description}}blockedBy(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}subIssues(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}}}}}";
+pub(crate) const PR_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(first:100,after:$after,states:[OPEN,CLOSED,MERGED]){pageInfo{hasNextPage endCursor}nodes{number title state isDraft baseRefName headRefName headRefOid mergeCommit{oid} mergedAt closingIssuesReferences(first:100){pageInfo{hasNextPage}nodes{id number url repository{id name owner{id login}}}}}}}}";
+
+pub(crate) fn inventory_argv(
+    query: &str,
+    owner: &str,
+    name: &str,
+    after: Option<&str>,
+) -> Vec<String> {
+    let mut argv = vec![
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={query}"),
+        "-F".to_owned(),
+        format!("owner={owner}"),
+        "-F".to_owned(),
+        format!("name={name}"),
+    ];
+    if let Some(cursor) = after {
+        argv.push("-F".to_owned());
+        argv.push(format!("after={cursor}"));
+    }
+    argv
+}
+
+pub(crate) fn issue_inventory_argv(after: Option<&str>) -> Vec<String> {
+    inventory_argv(ISSUE_QUERY, "syn-owner", "syn-example-repo", after)
+}
+
+pub(crate) fn pr_inventory_argv(after: Option<&str>) -> Vec<String> {
+    inventory_argv(PR_QUERY, "syn-owner", "syn-example-repo", after)
+}
+
+pub(crate) fn issue_page_stdout(
+    rows: &[Value],
+    has_next: bool,
+    end_cursor: Option<&str>,
+) -> String {
+    let nodes: Vec<Value> = rows.iter().cloned().map(graphql_issue).collect();
+    json!({"data":{"repository":{"issues":{
+        "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+        "nodes": nodes
+    }}}})
+    .to_string()
+}
+
+pub(crate) fn pr_page_stdout(rows: &[Value], has_next: bool, end_cursor: Option<&str>) -> String {
+    let nodes: Vec<Value> = rows.iter().cloned().map(graphql_pr).collect();
+    json!({"data":{"repository":{"pullRequests":{
+        "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+        "nodes": nodes
+    }}}})
+    .to_string()
+}
+
+pub(crate) fn flat_issue_rows(text: &str) -> Vec<Value> {
+    flat_nodes(text, "/data/repository/issues/nodes", flat_issue)
+}
+
+pub(crate) fn flat_pr_rows(text: &str) -> Vec<Value> {
+    flat_nodes(text, "/data/repository/pullRequests/nodes", flat_pr)
+}
+
+fn flat_nodes(text: &str, pointer: &str, flat: fn(Value) -> Value) -> Vec<Value> {
+    let value: Value = serde_json::from_str(text).expect("fixture JSON");
+    let nodes = value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| value.as_array().cloned())
+        .expect("issue or pull request nodes");
+    nodes.into_iter().map(flat).collect()
+}
+
+fn flat_issue(mut row: Value) -> Value {
+    if let Some(nodes) = row.pointer("/labels/nodes").cloned() {
+        row["labels"] = nodes;
+    }
+    for key in ["blockedBy", "subIssues"] {
+        if let Some(obj) = row.get_mut(key).and_then(Value::as_object_mut) {
+            obj.remove("pageInfo");
+        }
+    }
+    row
+}
+
+fn flat_pr(mut row: Value) -> Value {
+    if let Some(nodes) = row.pointer("/closingIssuesReferences/nodes").cloned() {
+        row["closingIssuesReferences"] = nodes;
+    }
+    row
+}
+
+fn graphql_issue(mut row: Value) -> Value {
+    if row["labels"].is_array() {
+        let labels = row["labels"].take();
+        row["labels"] = json!({"pageInfo": {"hasNextPage": false}, "nodes": labels});
+    }
+    for key in ["blockedBy", "subIssues"] {
+        if row[key].is_object() && row[key].get("pageInfo").is_none() {
+            let nodes = row[key]["nodes"].take();
+            let total = row[key]["totalCount"].take();
+            row[key] =
+                json!({"pageInfo": {"hasNextPage": false}, "nodes": nodes, "totalCount": total});
+        }
+    }
+    row
+}
+
+fn graphql_pr(mut row: Value) -> Value {
+    if row["closingIssuesReferences"].is_array() {
+        let refs = row["closingIssuesReferences"].take();
+        row["closingIssuesReferences"] = json!({"pageInfo": {"hasNextPage": false}, "nodes": refs});
+    }
+    row
+}
 
 fn checks_argv(pr: u64) -> Vec<String> {
     words(&["pr", "checks", &pr.to_string(), "--json", "bucket,name"])
@@ -381,12 +478,7 @@ fn retry_after_a_failed_read_preserves_existing_data() {
 
 #[test]
 fn only_the_allowlisted_reads_run_once_each_and_never_room_cli() {
-    let mut want: Vec<Vec<String>> = vec![
-        words(&["--version"]),
-        words(&["repo", "view", "--json", "nameWithOwner"]),
-        words(ISSUE_LIST),
-        words(PR_LIST),
-    ];
+    let mut want = want_first();
     for pr in [952, 953, 954, 955] {
         want.push(checks_argv(pr));
         want.push(comments_argv(pr));
@@ -398,7 +490,7 @@ fn only_the_allowlisted_reads_run_once_each_and_never_room_cli() {
     for args in [&["--json"][..], &[]] {
         let ran = run("allowlisted", "complete", vec![], args);
         assert_eq!(ran.code, Some(0), "{}", ran.stderr);
-        assert_eq!(ran.gh[..4], want_first(), "{args:?}");
+        assert_eq!(ran.gh[..want_first().len()], want_first(), "{args:?}");
         let mut got = ran.gh.clone();
         got.sort();
         assert_eq!(got, want, "{args:?}");
@@ -411,11 +503,14 @@ fn only_the_allowlisted_reads_run_once_each_and_never_room_cli() {
 }
 
 fn want_first() -> Vec<Vec<String>> {
+    let repo = words(&["repo", "view", "--json", "nameWithOwner"]);
     vec![
         words(&["--version"]),
-        words(&["repo", "view", "--json", "nameWithOwner"]),
-        words(ISSUE_LIST),
-        words(PR_LIST),
+        repo.clone(),
+        repo.clone(),
+        issue_inventory_argv(None),
+        repo,
+        pr_inventory_argv(None),
     ]
 }
 
@@ -636,7 +731,7 @@ fn without_the_issue_list_no_fleet_is_shown_and_needs_you_is_unread() {
         assert_eq!(doc["coverage"], json!({"state": "partial"}));
         assert_eq!(
             ran.gh,
-            want_first()[..3],
+            want_first()[..4],
             "{scenario}: no pull request read"
         );
     }
@@ -664,7 +759,7 @@ fn an_unreadable_version_is_reported_and_never_a_gate() {
             "freshness/snapshot_at",
         ],
     );
-    assert_eq!(ran.gh.len(), 13);
+    assert_eq!(ran.gh.len(), 15);
 }
 
 #[test]
@@ -777,12 +872,12 @@ fn a_usage_error_reads_nothing() {
 fn no_checks_reported_keeps_the_ticket_building_and_fleet_progress_known() {
     let response = json!({"argv": checks_argv(954), "exit": 1,
         "stderr": "no checks reported on the 'room/syn-a5-0005' branch\n"});
-    let mut prs: Vec<Value> = serde_json::from_str(
+    let mut prs = flat_pr_rows(
         &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/prs.json")).unwrap(),
-    )
-    .unwrap();
+    );
     prs.iter_mut().find(|p| p["number"] == 954).unwrap()["isDraft"] = json!(false);
-    let list = json!({"argv": PR_LIST, "stdout": serde_json::to_string(&prs).unwrap()});
+    let list =
+        json!({"argv": pr_inventory_argv(None), "stdout": pr_page_stdout(&prs, false, None)});
     let (doc, ran) = json_run("no-checks-reported", "complete", vec![response, list]);
     assert_eq!(
         read(&doc, "checks", "pr", json!(954))["outcome"],

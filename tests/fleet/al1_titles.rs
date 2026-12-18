@@ -16,18 +16,13 @@ fn al1_recorded_pr_list_retains_title_as_stock_evidence_without_closing_referenc
         "al1-title-evidence",
         &Path::new(FIXTURES).join("fleets/complete/scenario.json"),
     );
-    let argv = [
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title",
-    ];
+    let argv = crate::a4_fleets::pr_inventory_argv(None);
+    let repo = json!(["repo", "view", "--json", "nameWithOwner"]);
     let rows = json!([{"baseRefName":"main","closingIssuesReferences":[],"headRefName":"room/synthetic-al1","headRefOid":"1111111111111111111111111111111111111111","isDraft":false,"mergeCommit":null,"mergedAt":null,"number":95,"state":"OPEN","title":"#902: Synthetic title evidence"}]);
-    let scenario = json!({"scenario":"synthetic-al1","synthetic_assumptions":["Every identifier/title and response is synthetic; no live behavior is claimed."],"responses":[{"argv":argv,"stdout":rows.to_string()}]});
+    let scenario = json!({"scenario":"synthetic-al1","synthetic_assumptions":["Every identifier/title and response is synthetic; no live behavior is claimed."],"responses":[
+        {"argv": repo, "stdout": "{\"nameWithOwner\":\"syn-owner/syn-example-repo\"}"},
+        {"argv":argv,"stdout":crate::a4_fleets::pr_page_stdout(rows.as_array().unwrap(), false, None)}
+    ]});
     let path = fake.dir.join("al1.json");
     fs::write(&path, scenario.to_string()).unwrap();
     fake.set_scenario(&path);
@@ -46,7 +41,18 @@ fn al1_recorded_pr_list_retains_title_as_stock_evidence_without_closing_referenc
     };
     assert_eq!(pr.number.get(), 95);
     assert!(pr.closes.is_empty());
-    assert_eq!(fake.invocations(), vec![argv.map(str::to_owned).to_vec()]);
+    assert_eq!(
+        fake.invocations(),
+        vec![
+            vec![
+                "repo".to_owned(),
+                "view".to_owned(),
+                "--json".to_owned(),
+                "nameWithOwner".to_owned(),
+            ],
+            argv,
+        ]
+    );
 }
 
 #[test]
@@ -55,20 +61,14 @@ fn al1_tick_inventory_accepts_the_title_list_without_changing_pr_view_records() 
         "al1-tick-title",
         &Path::new(FIXTURES).join("fleets/complete/scenario.json"),
     );
-    let argv = [
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title",
-    ];
+    let argv = crate::a4_fleets::pr_inventory_argv(None);
     let row = json!({"baseRefName":"main","closingIssuesReferences":[],"headRefName":"room/synthetic-al1","headRefOid":"1111111111111111111111111111111111111111","isDraft":false,"mergeCommit":null,"mergedAt":null,"number":95,"state":"OPEN","title":"Synthetic title"});
     let path = fake.dir.join("al1-tick.json");
     let write = |row: serde_json::Value| {
-        fs::write(&path,json!({"scenario":"synthetic-al1-tick","synthetic_assumptions":["Every field is synthetic; no live behavior is claimed."],"responses":[{"argv":argv,"stdout":json!([row]).to_string()}]}).to_string()).unwrap()
+        fs::write(&path,json!({"scenario":"synthetic-al1-tick","synthetic_assumptions":["Every field is synthetic; no live behavior is claimed."],"responses":[
+            {"argv": ["repo", "view", "--json", "nameWithOwner"], "stdout": "{\"nameWithOwner\":\"syn-owner/syn-example-repo\"}"},
+            {"argv": &argv, "stdout": crate::a4_fleets::pr_page_stdout(std::slice::from_ref(&row), false, None)}
+        ]}).to_string()).unwrap()
     };
     write(row.clone());
     fake.set_scenario(&path);

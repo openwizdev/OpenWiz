@@ -173,15 +173,28 @@ fn world(fleets: u64, tickets_per_fleet: u64) -> Vec<(String, String)> {
     let base = "b".repeat(40);
     let mut answers = vec![
         ("repo view defaultBranchRef,nameWithOwner,url".to_owned(), json!({"defaultBranchRef": {"name": "main"}, "nameWithOwner": REPO, "url": URL}).to_string()),
+        ("repo view nameWithOwner".to_owned(), json!({"nameWithOwner": REPO}).to_string()),
         ("repo view nameWithOwner,isPrivate".to_owned(), json!({"nameWithOwner": REPO, "isPrivate": true}).to_string()),
         ("issue list".to_owned(), Value::Array(issues).to_string()),
         ("git/ref/heads/main".to_owned(), json!({"sha": base}).to_string()),
         ("contents/docs/agents/fleet.md".to_owned(), RULES.to_owned()),
-        ("pr list".to_owned(), Value::Array(prs.iter().map(|p| json!({
-            "baseRefName": "main", "closingIssuesReferences": closing(p.ticket), "headRefName": format!("synthetic-branch-{}", p.ticket),
-            "headRefOid": p.head, "isDraft": false, "mergeCommit": null, "mergedAt": null, "number": p.number, "state": "OPEN",
-            "title": format!("Synthetic PR {}", p.number)
-        })).collect()).to_string()),
+        ("api graphql".to_owned(), json!({
+            "data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": prs.iter().map(|p| json!({
+                    "baseRefName": "main",
+                    "closingIssuesReferences": {"pageInfo": {"hasNextPage": false}, "nodes": closing(p.ticket)},
+                    "headRefName": format!("synthetic-branch-{}", p.ticket),
+                    "headRefOid": p.head,
+                    "isDraft": false,
+                    "mergeCommit": null,
+                    "mergedAt": null,
+                    "number": p.number,
+                    "state": "OPEN",
+                    "title": format!("Synthetic PR {}", p.number),
+                })).collect::<Vec<_>>(),
+            }}},
+        }).to_string()),
     ];
     let rows = comments.into_iter().map(|(_, c)| c).collect::<Vec<_>>();
     let pages = rows.len() / 100 + 1;
@@ -214,6 +227,7 @@ fn world(fleets: u64, tickets_per_fleet: u64) -> Vec<(String, String)> {
 
 fn key(argv: &[String]) -> String {
     match argv.first().map(String::as_str) {
+        Some("api") if argv.get(1).is_some_and(|a| a == "graphql") => "api graphql".to_owned(),
         Some("api") => argv[1]
             .trim_start_matches("repos/{owner}/{repo}/")
             .split("?ref=")
@@ -222,7 +236,6 @@ fn key(argv: &[String]) -> String {
             .to_owned(),
         Some("repo") => format!("repo view {}", argv.get(3).map_or("", String::as_str)),
         Some("issue") => "issue list".to_owned(),
-        Some("pr") if argv.get(1).is_some_and(|a| a == "list") => "pr list".to_owned(),
         _ => argv.iter().take(3).cloned().collect::<Vec<_>>().join(" "),
     }
 }

@@ -17,24 +17,41 @@ use openwiz_core::model::Timestamp;
 use openwiz_core::ops::Clock;
 
 use super::{
-    FIXTURES, ISSUE_LIST, PR_LIST, checks_argv, comments_argv, commit, fleet, json_run, read,
+    FIXTURES, checks_argv, comments_argv, commit, flat_issue_rows, flat_pr_rows, fleet,
+    issue_inventory_argv, issue_page_stdout, json_run, pr_inventory_argv, pr_page_stdout, read,
     stage, ticket,
 };
 use crate::schema::{load_schema, validate};
 use crate::support::FakeGh;
 
 fn pr_list(edit: impl FnOnce(&mut Vec<Value>)) -> Value {
+    pr_rows_response(edit, false, None)
+}
+
+fn pr_rows_response(
+    edit: impl FnOnce(&mut Vec<Value>),
+    has_next: bool,
+    end_cursor: Option<&str>,
+) -> Value {
     let path = Path::new(FIXTURES).join("fleets/complete/prs.json");
-    let mut prs: Vec<Value> = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let mut prs = flat_pr_rows(&fs::read_to_string(path).unwrap());
     edit(&mut prs);
-    json!({"argv": PR_LIST, "stdout": serde_json::to_string(&prs).unwrap()})
+    json!({"argv": pr_inventory_argv(None), "stdout": pr_page_stdout(&prs, has_next, end_cursor)})
 }
 
 fn issue_list(edit: impl FnOnce(&mut Vec<Value>)) -> Value {
+    issue_rows_response(edit, false, None)
+}
+
+fn issue_rows_response(
+    edit: impl FnOnce(&mut Vec<Value>),
+    has_next: bool,
+    end_cursor: Option<&str>,
+) -> Value {
     let path = Path::new(FIXTURES).join("fleets/complete/issues.json");
-    let mut rows: Vec<Value> = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let mut rows = flat_issue_rows(&fs::read_to_string(path).unwrap());
     edit(&mut rows);
-    json!({"argv": ISSUE_LIST, "stdout": serde_json::to_string(&rows).unwrap()})
+    json!({"argv": issue_inventory_argv(None), "stdout": issue_page_stdout(&rows, has_next, end_cursor)})
 }
 
 fn pr_row(number: u64, state: &str, head: char, closes: &[u64], merge: Option<char>) -> Value {
@@ -253,38 +270,30 @@ fn a_closing_reference_to_another_repository_fails_the_read() {
 
 #[test]
 fn an_issue_list_of_1000_rows_is_cut_short() {
-    let list = issue_list(|rows| {
-        let filler = rows.iter().find(|r| r["number"] == 941).unwrap().clone();
-        for n in 0..(1000 - rows.len()) {
-            let mut row = filler.clone();
-            let number = 2000 + n;
-            row["number"] = json!(number);
-            row["id"] = json!(format!("syn-issue-{number:04}"));
-            rows.push(row);
-        }
-        assert_eq!(rows.len(), 1000);
-    });
-    let (doc, _) = json_run("issues-cut-short", "complete", vec![list]);
+    let list = issue_rows_response(|rows| assert_eq!(rows.len(), 18), true, Some("synPage2"));
+    let (doc, ran) = json_run("issues-cut-short", "complete", vec![list]);
     assert_eq!(
         read(&doc, "spec_list", "", Value::Null)["outcome"],
-        json!({"state": "partial", "gap": "truncated",
-               "reason": "GitHub listed 1000 issues, the most one read asks for: there may be more",
-               "value": [901, 930]})
+        json!({"state": "failed", "gap": "command_failed",
+               "reason": "gh issue list exited 97: gh error (detail withheld)"})
     );
-    assert_eq!(doc["data"]["needs_you"], json!({"unread": ["r3"]}));
-    for b in doc["data"]["blockers"].as_array().unwrap() {
-        assert_eq!(b["fleet"], json!({"unread": ["r3"]}), "{b}");
-    }
-    assert_eq!(fleet(&doc, 901)["progress"]["known"]["tickets"], 9);
+    assert_eq!(
+        doc["data"],
+        json!({"view": "fleets", "repository": "r2", "specs": "r3", "fleets": [],
+               "tickets": [], "blockers": [], "needs_you": {"unread": ["r3"]}})
+    );
+    assert!(
+        ran.gh
+            .iter()
+            .any(|argv| argv.iter().any(|a| a == "after=synPage2")),
+        "the unread next page was requested: {:?}",
+        ran.gh
+    );
 }
 
 #[test]
 fn a_pull_request_list_of_1000_rows_is_cut_short() {
-    let list = pr_list(|prs| {
-        for n in 0..(1000 - prs.len()) {
-            prs.push(pr_row(3000 + n as u64, "CLOSED", 'e', &[], None));
-        }
-    });
+    let list = pr_rows_response(|prs| assert_eq!(prs.len(), 9), true, Some("synPage2"));
     let (doc, ran) = json_run("prs-cut-short", "complete", vec![list]);
     let discoveries = doc["reads"]
         .as_array()
@@ -295,15 +304,59 @@ fn a_pull_request_list_of_1000_rows_is_cut_short() {
     assert_eq!(discoveries, 13, "#902-#910, #931, #932, #811 and #812");
     for r in doc["reads"].as_array().unwrap() {
         if r["kind"] == "pr_discovery" {
-            let n = r["issue"].as_u64().unwrap();
             assert_eq!(
                 r["outcome"],
-                json!({"state": "failed", "gap": "budget_exhausted",
-                       "reason": format!("GitHub listed 1000 pull requests, the most one read asks for: one that closes #{n} may be missing")})
+                json!({"state": "failed", "gap": "command_failed",
+                       "reason": "gh pr list exited 97: gh error (detail withheld)"})
             );
         }
     }
-    assert_eq!(ran.gh.len(), 4, "no per-pull-request read");
+    assert!(
+        ran.gh.iter().all(|argv| {
+            !matches!(
+                argv.get(..2).map(|p| (p[0].as_str(), p[1].as_str())),
+                Some(("pr", "checks") | ("pr", "view"))
+            )
+        }),
+        "no per-pull-request read: {:?}",
+        ran.gh
+    );
+}
+
+#[test]
+fn two_finished_pages_keep_rows_from_both() {
+    let cursor = "synPage2";
+    let mut issues = flat_issue_rows(
+        &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/issues.json")).unwrap(),
+    );
+    let page2_issues: Vec<Value> = issues
+        .extract_if(.., |row| matches!(row["number"].as_u64(), Some(930..=932)))
+        .collect();
+    let mut prs = flat_pr_rows(
+        &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/prs.json")).unwrap(),
+    );
+    let page2_prs: Vec<Value> = prs
+        .extract_if(.., |row| row["number"].as_u64() == Some(951))
+        .collect();
+    let (doc, _) = json_run(
+        "two-pages",
+        "complete",
+        vec![
+            json!({"argv": issue_inventory_argv(None), "stdout": issue_page_stdout(&issues, true, Some(cursor))}),
+            json!({"argv": issue_inventory_argv(Some(cursor)), "stdout": issue_page_stdout(&page2_issues, false, None)}),
+            json!({"argv": pr_inventory_argv(None), "stdout": pr_page_stdout(&prs, true, Some(cursor))}),
+            json!({"argv": pr_inventory_argv(Some(cursor)), "stdout": pr_page_stdout(&page2_prs, false, None)}),
+        ],
+    );
+    assert_eq!(
+        read(&doc, "spec_list", "", Value::Null)["outcome"],
+        json!({"state": "complete", "value": [901, 930]})
+    );
+    assert_eq!(fleet(&doc, 930)["progress"]["known"]["tickets"], 2);
+    let discovered = &read(&doc, "pr_discovery", "issue", json!(902))["outcome"];
+    assert_eq!(discovered["state"], "complete");
+    assert_eq!(discovered["value"]["number"], 951);
+    assert_eq!(doc["coverage"], json!({"state": "complete"}));
 }
 
 #[test]
@@ -408,7 +461,7 @@ fn reads_the_budget_leaves_are_recorded_as_not_read() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let clock = OutOfBudgetAfter {
         log: fake.dir.join("gh-invocations.log"),
-        starts: 8,
+        starts: 10,
         far: Instant::now() + Duration::from_secs(86_400),
     };
     let code = fleets::run_with(
@@ -456,7 +509,7 @@ fn reads_the_budget_leaves_are_recorded_as_not_read() {
         assert_eq!(r["outcome"]["reason"], "not read: budget");
     }
     let started: Vec<Vec<String>> = fake.invocations();
-    assert_eq!(started.len(), 8, "{started:?}");
+    assert_eq!(started.len(), 10, "{started:?}");
     for argv in &started {
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         assert!(
@@ -478,29 +531,27 @@ fn a_failed_version_read_is_an_untested_version() {
                "reason": "gh --version exited 1: gh error (detail withheld)"})
     );
     assert_eq!(doc["sources"]["github"]["version_tested"], false);
-    assert_eq!(ran.gh.len(), 13, "every other read still runs");
+    assert_eq!(ran.gh.len(), 15, "every other read still runs");
 }
 
 #[test]
 fn a_link_a_cut_short_list_does_not_hold_fails_its_read() {
-    let list = issue_list(|rows| {
-        rows.retain(|r| r["number"] != 811);
-        let filler = rows.iter().find(|r| r["number"] == 941).unwrap().clone();
-        for n in 0..(1000 - rows.len()) {
-            let mut row = filler.clone();
-            let number = 2000 + n;
-            row["number"] = json!(number);
-            row["id"] = json!(format!("syn-issue-{number:04}"));
-            rows.push(row);
-        }
-    });
+    let list = issue_rows_response(
+        |rows| {
+            rows.retain(|r| r["number"] != 811);
+            assert_eq!(rows.len(), 17);
+        },
+        true,
+        Some("synPage2"),
+    );
     let (doc, _) = json_run("unknown-link", "complete", vec![list]);
     assert_eq!(
-        read(&doc, "blocked_by", "ticket", json!(908))["outcome"],
-        json!({"state": "failed", "gap": "budget_exhausted",
-               "reason": "#908's blocker #811 isn't among the 1000 issues GitHub listed, the most one read asks for"})
+        read(&doc, "spec_list", "", Value::Null)["outcome"],
+        json!({"state": "failed", "gap": "command_failed",
+               "reason": "gh issue list exited 97: gh error (detail withheld)"})
     );
-    assert_eq!(ticket(&doc, 908)["state"], json!({"unread": ["r32"]}));
+    assert_eq!(doc["data"]["fleets"], json!([]));
+    assert_eq!(doc["data"]["needs_you"], json!({"unread": ["r3"]}));
 }
 
 #[test]
@@ -638,7 +689,7 @@ fn a_pull_request_list_naming_one_twice_is_never_taken() {
                 "{name}: {r}"
             );
         }
-        assert_eq!(ran.gh.len(), 4, "{name}: no per-pull-request read");
+        assert_eq!(ran.gh.len(), 6, "{name}: no per-pull-request read");
     }
 }
 
@@ -680,10 +731,9 @@ fn batch_value(head: &str) -> Value {
 }
 
 fn scale_scenario(name: &str, latency: u64) -> std::path::PathBuf {
-    let seed: Vec<Value> = serde_json::from_str(
+    let seed = flat_issue_rows(
         &fs::read_to_string(Path::new(FIXTURES).join("fleets/complete/issues.json")).unwrap(),
-    )
-    .unwrap();
+    );
     let template = seed.iter().find(|v| v["number"] == 902).unwrap();
     let node = |n: u64| json!({"id":format!("syn-issue-{n:04}"),"number":n,"state":"OPEN","title":"Synthetic","url":format!("https://example.invalid/synthetic/issues/{n}")});
     let mut issues = Vec::new();
@@ -714,7 +764,7 @@ fn scale_scenario(name: &str, latency: u64) -> std::path::PathBuf {
     let mut responses = vec![
         json!({"argv":["--version"],"stdout":"gh version 2.100.0"}),
         json!({"argv":["repo","view","--json","nameWithOwner"],"stdout":"{\"nameWithOwner\":\"syn-owner/syn-repo\"}"}),
-        json!({"argv":ISSUE_LIST,"stdout":serde_json::to_string(&issues).unwrap()}),
+        json!({"argv":super::inventory_argv(super::ISSUE_QUERY,"syn-owner","syn-repo",None),"stdout":issue_page_stdout(&issues,false,None)}),
     ];
     let mut pairs = Vec::new();
     for i in 0..79_u64 {
@@ -736,7 +786,7 @@ fn scale_scenario(name: &str, latency: u64) -> std::path::PathBuf {
         }
         prs.push(pr);
     }
-    responses.push(json!({"argv":PR_LIST,"stdout":serde_json::to_string(&prs).unwrap()}));
+    responses.push(json!({"argv":super::inventory_argv(super::PR_QUERY,"syn-owner","syn-repo",None),"stdout":pr_page_stdout(&prs,false,None)}));
     pairs.sort_by_key(|(_, sha)| {
         let n = u64::from_str_radix(sha, 16).unwrap();
         (n % 16, n)
@@ -808,7 +858,11 @@ fn scale_run_paced(
     assert_eq!(validate(&load_schema(), &doc), Vec::<String>::new());
     let calls = fake.invocations().len();
     if transport.is_some() {
-        assert_eq!(source.answered.load(Ordering::SeqCst), calls);
+        let inventory_repo_views = 2;
+        assert_eq!(
+            source.answered.load(Ordering::SeqCst) + inventory_repo_views,
+            calls
+        );
     }
     let peak = source.peak.load(std::sync::atomic::Ordering::SeqCst);
     assert!(peak <= 4, "peak={peak}");
@@ -832,7 +886,7 @@ fn a7_scale_completes_with_twenty_calls_inside_the_scaled_budget() {
     };
     let (doc, calls, _) = scale_run_paced("scaled", &path, Duration::from_secs(1), 553, pace);
     assert_eq!(doc["coverage"]["state"], "complete");
-    assert_eq!(calls, 20);
+    assert_eq!(calls, 22);
     for n in 1073..1079 {
         assert_eq!(ticket(&doc, n)["state"], json!({"known":"building"}));
     }
@@ -862,7 +916,7 @@ fn a7_scale_transport_clock_spends_its_budget() {
         pace,
     );
     assert_eq!(doc["coverage"]["state"], "partial");
-    assert!((7..=16).contains(&calls), "calls={calls}");
+    assert!((9..=18).contains(&calls), "calls={calls}");
 }
 
 use openwiz_core::fleet::fleets::{FleetsSource, IssueRow, Listed, PrRow};
@@ -1180,28 +1234,40 @@ fn a7_shared_prs_and_merge_pairs_keep_their_own_read_records() {
     let path = scale_scenario("shared", 0);
     let mut scenario: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let responses = scenario["responses"].as_array_mut().unwrap();
+    let pr_argv = super::inventory_argv(super::PR_QUERY, "syn-owner", "syn-repo", None);
     let pr_response = responses
         .iter_mut()
-        .find(|v| v["argv"] == json!(PR_LIST))
+        .find(|v| v["argv"] == json!(pr_argv))
         .unwrap();
-    let mut prs: Vec<Value> =
-        serde_json::from_str(pr_response["stdout"].as_str().unwrap()).unwrap();
-    let shared = prs[1]["closingIssuesReferences"][0].clone();
-    prs[0]["closingIssuesReferences"]
-        .as_array_mut()
-        .unwrap()
-        .push(shared);
-    prs.remove(1);
-    for pr in &mut prs {
-        if pr["state"] == "MERGED" {
-            pr["mergeCommit"]["oid"] = json!(commit('b'));
-            if pr["number"].as_u64().unwrap() >= 3036 {
-                pr["baseRefName"] = json!("release/syn");
+    let mut page: Value = serde_json::from_str(pr_response["stdout"].as_str().unwrap()).unwrap();
+    {
+        let prs = page["data"]["repository"]["pullRequests"]["nodes"]
+            .as_array_mut()
+            .unwrap();
+        let shared = prs[1]["closingIssuesReferences"]["nodes"][0].clone();
+        prs[0]["closingIssuesReferences"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(shared);
+        prs.remove(1);
+        for pr in prs.iter_mut() {
+            if pr["state"] == "MERGED" {
+                pr["mergeCommit"]["oid"] = json!(commit('b'));
+                if pr["number"].as_u64().unwrap() >= 3036 {
+                    pr["baseRefName"] = json!("release/syn");
+                }
             }
         }
     }
-    pr_response["stdout"] = json!(serde_json::to_string(&prs).unwrap());
-    responses.retain(|v| v["argv"][0] != "api");
+    pr_response["stdout"] = json!(page.to_string());
+    responses.retain(|v| {
+        let argv = v["argv"].as_array().unwrap();
+        argv.iter().any(|arg| {
+            arg.as_str().is_some_and(|text| {
+                text.contains("issues(first:100") || text.contains("pullRequests(first:100")
+            })
+        }) || argv.first().and_then(Value::as_str) != Some("api")
+    });
     let pairs = vec![
         ("main".into(), commit('b')),
         ("release/syn".into(), commit('b')),
@@ -1214,8 +1280,8 @@ fn a7_shared_prs_and_merge_pairs_keep_their_own_read_records() {
     fs::write(&path, scenario.to_string()).unwrap();
     let (doc, calls, _) = scale_run_at("shared", &path, Duration::from_secs(5), 552);
     assert_eq!(
-        calls, 17,
-        "four initial + twelve open-PR + one distinct-pair batch"
+        calls, 19,
+        "version, three repository views, two inventory pages, twelve open-PR reads, one batch"
     );
     assert_eq!(doc["coverage"]["state"], "complete");
     for n in [1000, 1001, 1016, 1035] {
@@ -1243,7 +1309,12 @@ fn a7_failed_batches_and_exhausted_budget_retain_all_required_records() {
         let mut scenario: Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         for response in scenario["responses"].as_array_mut().unwrap() {
-            if response["argv"][1] == "graphql" {
+            let batch = response["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg.as_str().is_some_and(|text| text.starts_with("base0=")));
+            if batch {
                 response["stdout"] =
                     json!("{\"data\":null,\"errors\":[{\"message\":\"synthetic\"}]}");
             }
@@ -1259,7 +1330,7 @@ fn a7_failed_batches_and_exhausted_budget_retain_all_required_records() {
             let source = GitHubFleets::with_program(fake.program());
             let clock = OutOfBudgetAfter {
                 log: fake.dir.join("gh-invocations.log"),
-                starts: 4,
+                starts: 6,
                 far: Instant::now() + Duration::from_secs(86400),
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1276,7 +1347,7 @@ fn a7_failed_batches_and_exhausted_budget_retain_all_required_records() {
             );
             let doc: Value = serde_json::from_slice(&out).unwrap();
             assert_eq!(doc["reads"].as_array().unwrap().len(), 553);
-            assert_eq!(fake.invocations().len(), 4);
+            assert_eq!(fake.invocations().len(), 6);
             for r in doc["reads"].as_array().unwrap().iter().filter(|r| {
                 matches!(
                     r["kind"].as_str(),
@@ -1287,7 +1358,7 @@ fn a7_failed_batches_and_exhausted_budget_retain_all_required_records() {
             }
         } else {
             let (doc, calls, _) = scale_run_at(name, &path, budget, 553);
-            assert_eq!(calls, 20);
+            assert_eq!(calls, 22);
             assert_eq!(doc["coverage"]["state"], "partial");
             assert_eq!(
                 doc["reads"]

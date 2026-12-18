@@ -337,16 +337,18 @@ fn c10_detail_reads_comment_facts_and_the_fleets_list_keeps_its_query() {
         "only the four GitHub reads"
     );
 
-    let list_args = [
-        "issue",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "1000",
-        "--json",
-        "blockedBy,body,id,labels,milestone,number,state,subIssues,title",
-    ];
+    let list_args = crate::a4_fleets::inventory_argv(
+        crate::a4_fleets::ISSUE_QUERY,
+        "synthetic-owner",
+        "example-repo",
+        None,
+    );
+    let pr_args = crate::a4_fleets::inventory_argv(
+        crate::a4_fleets::PR_QUERY,
+        "synthetic-owner",
+        "example-repo",
+        None,
+    );
     let mut row = issue_document(&["needs-info", "live"], vec![]);
     for key in ["closedByPullRequestsReferences", "comments"] {
         row.as_object_mut().unwrap().remove(key);
@@ -364,9 +366,8 @@ fn c10_detail_reads_comment_facts_and_the_fleets_list_keeps_its_query() {
     ], "responses": [
         {"argv": ["--version"], "stdout": "gh version 2.100.0 (2026-09-03)\n"},
         {"argv": ["repo", "view", "--json", "nameWithOwner"], "stdout": "{\"nameWithOwner\":\"synthetic-owner/example-repo\"}"},
-        {"argv": list_args, "stdout": json!([spec, row]).to_string()},
-        {"argv": ["pr", "list", "--state", "all", "--limit", "1000", "--json",
-            "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title"], "stdout": "[]"}
+        {"argv": list_args, "stdout": crate::a4_fleets::issue_page_stdout(&[spec, row], false, None)},
+        {"argv": pr_args, "stdout": crate::a4_fleets::pr_page_stdout(&[], false, None)}
     ]});
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("c10-comment-sources.json");
     fs::write(&path, scenario.to_string()).unwrap();
@@ -377,7 +378,7 @@ fn c10_detail_reads_comment_facts_and_the_fleets_list_keeps_its_query() {
         Duration::from_secs(30),
     ))
     .unwrap();
-    assert_eq!(fake.invocations().len(), 4, "no read was added to fleets");
+    assert_eq!(fake.invocations().len(), 6, "no read was added to fleets");
     let not_read =
         "the fleets view does not read comments; openwiz fleet <spec> reads the question";
     let expected = [

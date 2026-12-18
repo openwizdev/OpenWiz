@@ -108,10 +108,30 @@ fn report(out: &Output, code: i32, file: &str, def: &str, id: &str) -> Value {
 }
 
 fn empty_github() -> Value {
+    const ISSUE_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){issues(first:100,after:$after,states:[OPEN,CLOSED]){pageInfo{hasNextPage endCursor}nodes{number title body state id milestone{number title description dueOn}labels(first:100){pageInfo{hasNextPage}nodes{id name color description}}blockedBy(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}subIssues(first:100){pageInfo{hasNextPage}totalCount nodes{id number state title url}}}}}}";
+    const PR_QUERY: &str = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(first:100,after:$after,states:[OPEN,CLOSED,MERGED]){pageInfo{hasNextPage endCursor}nodes{number title state isDraft baseRefName headRefName headRefOid mergeCommit{oid} mergedAt closingIssuesReferences(first:100){pageInfo{hasNextPage}nodes{id number url repository{id name owner{id login}}}}}}}}";
+    let page = |field: &str| {
+        format!(
+            r#"{{"data":{{"repository":{{"{field}":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}"#
+        )
+    };
+    let argv = |query: &str| -> Vec<String> {
+        vec![
+            "api".to_owned(),
+            "graphql".to_owned(),
+            "-f".to_owned(),
+            format!("query={query}"),
+            "-F".to_owned(),
+            "owner=synthetic".to_owned(),
+            "-F".to_owned(),
+            "name=example".to_owned(),
+        ]
+    };
     json!([
         {"argv":["repo","view","--json","defaultBranchRef,nameWithOwner,url"], "stdout":"{\"defaultBranchRef\":{\"name\":\"main\"},\"nameWithOwner\":\"synthetic/example\",\"url\":\"https://example.invalid/synthetic/example\"}"},
-        {"argv":["issue","list","--state","all","--limit","1000","--json","blockedBy,body,id,labels,milestone,number,state,subIssues,title"],"stdout":"[]"},
-        {"argv":["pr","list","--state","all","--limit","1000","--json","baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title"],"stdout":"[]"}
+        {"argv":["repo","view","--json","nameWithOwner"], "stdout":"{\"nameWithOwner\":\"synthetic/example\"}"},
+        {"argv": argv(ISSUE_QUERY), "stdout": page("issues")},
+        {"argv": argv(PR_QUERY), "stdout": page("pullRequests")}
     ])
 }
 
@@ -131,7 +151,7 @@ fn cp2_due_has_a_json_empty_result_without_room_or_state() {
     assert!(!f.0.0.join("state").exists());
     assert!(f.run(&["fleet", "due", "--github-only"]).stdout.is_empty());
     let gh_calls = fs::read_to_string(f.0.0.join("gh-invocations.log")).unwrap();
-    assert_eq!(gh_calls.lines().count(), 6);
+    assert_eq!(gh_calls.lines().count(), 10);
 }
 
 #[test]
