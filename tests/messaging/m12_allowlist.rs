@@ -251,6 +251,37 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn cli_update_name_only(path: &Path, text: &str) -> bool {
+    path == Path::new(ROOT)
+        .join("crates/cli/src/update.rs")
+        .canonicalize()
+        .unwrap()
+        && text.matches("\"update\"").count() == 1
+        && text
+            .lines()
+            .any(|line| line == r#"pub const COMMAND: &str = "update";"#)
+}
+
+#[test]
+fn cli_update_exception_refuses_argv() {
+    let path = Path::new(ROOT)
+        .join("crates/cli/src/update.rs")
+        .canonicalize()
+        .unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(cli_update_name_only(&path, &text));
+    let argv = r#"let args = ["thread", "update"];"#;
+    assert!(
+        !cli_update_name_only(&path, &format!("{text}\n{argv}")),
+        "catches: an extra update argv in the stub"
+    );
+    assert!(!cli_update_name_only(&path, argv));
+    assert!(!cli_update_name_only(
+        &path.with_file_name("other.rs"),
+        &text
+    ));
+}
+
 #[test]
 fn no_product_source_spells_an_excluded_flag_or_another_write() {
     let mut files = Vec::new();
@@ -319,6 +350,9 @@ fn no_product_source_spells_an_excluded_flag_or_another_write() {
         }
         for word in MUTATING {
             let literal = format!("\"{word}\"");
+            if *word == "update" && cli_update_name_only(&canonical, &text) {
+                continue;
+            }
             if matches!(*word, "create" | "update") && canonical == allowlist {
                 assert!(
                     loop_write_arms_only(&canonical, &allowlist, &text, word),

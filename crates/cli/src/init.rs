@@ -351,7 +351,7 @@ fn init_process(args: &[OsString]) -> Option<std::process::Output> {
     command.stdin(std::process::Stdio::null()).output().ok()
 }
 
-fn login_status_process(
+pub(crate) fn login_status_process(
     tool: LoginTool,
     deadline: std::time::Instant,
 ) -> Option<std::process::ExitStatus> {
