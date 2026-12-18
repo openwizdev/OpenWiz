@@ -18,8 +18,6 @@
     "--trust",
     "--resume",
     "{session}",
-    "--model",
-    "{model}",
     "{mode}",
     "{prompt}"
   ],
@@ -38,7 +36,10 @@
   "login": "agent's own login: `agent login` saves it locally (the macOS keychain, or ~/.config/cursor/auth.json on Linux), or the CURSOR_API_KEY the user set for the CLI; the driver never reads or passes it",
   "daemon": "agent runs each shell tool command as its own detached process group under the turn, and may keep background shells after its last message; stop ends them with the process tree",
   "signed_out": [
-    "please run '(?:agent|cursor-agent) login'"
+    "^[ \\t]*(?:Error:[ \\t]*)?Authentication required\\b.*please run '(?:agent|cursor-agent) login'",
+    "^[ \\t]*(?:Error:[ \\t]*)?Not authenticated\\b"
   ],
-  "login_command": "agent login"
+  "login_command": "agent login",
+  "login_env": "CURSOR_API_KEY",
+  "limit": "^(?:ConnectError:\\s*\\[resource_exhausted\\]|(?:Error:\\s*)?(?:You(?:'ve| have) hit your usage limit|Rate limit exceeded|Usage limit exceeded)\\b)"
 }
