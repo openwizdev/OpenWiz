@@ -15,6 +15,33 @@ python3 tools/release/review_mutants.py
 python3 -I tools/release/test_package.py
 ```
 
+## Release gates
+
+Use `python3 -I tools/release/gates.py 0.2.0 --phase pre-candidate` before
+preparing a candidate. Use `--phase pre-ship` after the candidate and its
+clean-machine runs, and `--phase post-ship` for checks that need publication.
+Recheck earlier gates in each later phase. The check exits 1 for any required
+`fail` or `unknown`. Later gates remain visible as `deferred`. Add `--json` for
+one object per line with the gate, earliest required phase, status and reason.
+
+The gate list is in [gates/0.2.0.json](gates/0.2.0.json). The check discovers
+the version milestone's specs and their `## Done by` sub-issues on each run.
+A completed live check or clean-machine ticket needs the fleet's
+`launch-fleet: complete:` record with evidence. On the driver bar ticket, a
+record author writes `Driver release bar: pass` or `Driver release bar: fail`
+as the first line of a comment. The video ticket records an HTTPS link on a
+`Video:` line. The candidate ticket records `Release check report:` followed
+by the relative path to its `report.json`. Run from the evidence directory or
+its parent as appropriate, passing the path to the gate script. Use only a
+portable relative path in the ticket. The report stays on the operator's
+machine. Its schema, version and status must match the release check.
+
+The tool issues read-only GitHub API calls and HTTPS GETs. It writes no
+records and grants no release authority. The
+[release candidate contract](../../contracts/release-candidate.v1.md) and
+[ADR 0020](../../docs/adr/0020-release-on-demand.md) govern publication.
+The offline gate proof is `python3 -I tools/release/test_gates.py`.
+
 ## `release check`
 
 ```sh
