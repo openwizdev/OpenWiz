@@ -16,7 +16,7 @@ For `v0.1.5`, follow the numbered steps below. For other releases, follow [the r
 
 ## Platforms
 
-These platform levels apply to OpenWiz 0.1.5.
+These platform levels apply to OpenWiz 0.1.5. OpenWiz 0.1.3 documented the same levels.
 
 - **Supported.** macOS on Apple silicon and Intel, and Linux on x86_64 and aarch64 with glibc 2.34 or later. The release bar is a clean-machine install and first fleet on both operating systems.
 - **Community.** Windows through WSL uses the corresponding Linux build and requirements. It works for some users. The project does not test WSL.
