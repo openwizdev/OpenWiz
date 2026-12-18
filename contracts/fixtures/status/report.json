@@ -1,0 +1,10 @@
+{
+  "schema": "openwiz.status.v1",
+  "read": {"state":"incomplete","reason":"Ticket read capped"},
+  "page": {"offset":0,"limit":10,"total":"unknown"},
+  "specs": [{
+    "repo":"example/project","spec":12,"title_len_capped":"Improve search",
+    "tickets":{"merged":0,"total":"unknown","review":1,"building":2,"waiting":"unknown","needs_owner":0},
+    "agents_running":"unknown","last_activity":"2026-01-02T03:04:05Z"
+  }]
+}

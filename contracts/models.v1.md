@@ -307,7 +307,7 @@ effect.
 | Form | Effects | Sources |
 | --- | --- | --- |
 | `models.show` | `source_read` (`.openwiz/settings.json` when present, else `docs/agents/fleet.md`) | none |
-| `models.list` | `source_read`; with `--save`, `project_write` (`docs/agents/models-offered.json`) | `room-cli` |
+| `models.list` | `source_read`; with `--save`, `project_write` (`docs/agents/models-offered.json`) | Cloud uses `room-cli`. Other hosts check PATH for `claude`, `codex` and `opencode`. An executable `opencode` adds one `opencode` harness and provider with an empty model list, without running it or reading its config or login. |
 | `models.set` | `source_read`, `project_write` (`docs/agents/fleet.md`, `docs/agents/models-offered.json`) | `room-cli`, except `follows-builder` |
 
 `project_write` is a write to a file of the project checkout under the

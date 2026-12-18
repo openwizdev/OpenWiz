@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:openwiz:schema:doctor:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "checks"],
+  "properties": {
+    "schema": {"const": "openwiz.doctor.v1"},
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "state", "detail", "fix"],
+        "properties": {
+          "id": {"enum": ["path", "state-dir", "state-files", "git", "gh", "gh-login", "agents", "settings", "skills"]},
+          "state": {"enum": ["ok", "warn", "fail", "unknown"]},
+          "detail": {"enum": ["Check passed", "Missing", "Permissions too broad", "Wrong owner", "Different binary", "Signed out", "Invalid settings", "Could not verify"]},
+          "fix": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["kind", "command"],
+            "properties": {
+              "kind": {"enum": ["auto", "command", "manual"]},
+              "command": {"type": "string", "pattern": "\\S"}
+            }
+          }
+        },
+        "if": {"properties": {"fix": {"type": "object", "properties": {"kind": {"const": "auto"}}}}},
+        "then": {"properties": {"id": {"enum": ["state-dir", "state-files"]}}}
+      }
+    }
+  }
+}

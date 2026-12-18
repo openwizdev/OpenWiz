@@ -2087,6 +2087,7 @@ fn j306_models_lister_exception_rejects_planted_widening() {
         (r#"OS=="macos""#, r#"OS!="windows""#),
         ("Some(&macos_ls)", "Some(&|p: &Path| macos_ls(p))"),
         (r#"Command::new(codex)"#, r#"Command::new("/bin/sh")"#),
+        (r#"Command::new(codex)"#, r#"Command::new("opencode")"#),
         (r#".arg("app-server")"#, r#".arg("exec")"#),
         (
             r#".arg("app-server")"#,
@@ -2991,6 +2992,18 @@ fn market_search_exception_rejects_planted_widening() {
 fn install_source_problems(text: &str) -> Vec<String> {
     let code = l3_compact(text);
     let mut problems = Vec::new();
+    let driver_plan = l3_compact(
+        "Pinned::Driver { name, package } => {
+            build.driver_matches(package, &item.publisher).map_err(|e| e.to_string())?;
+            Package::Driver { name, package }
+        }",
+    );
+    if !code
+        .split_once("fetch_driver(yes,")
+        .is_some_and(|(before, _)| before.contains(&driver_plan))
+    {
+        problems.push("driver plan must check the installed driver before fetch".into());
+    }
     l3_counts(
         &mut problems,
         &code,
@@ -3083,6 +3096,16 @@ fn market_install_rejects_launcher_widening() {
     let text =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MARKET_INSTALL)).unwrap();
     assert_eq!(install_source_problems(&text), Vec::<String>::new());
+    let code = l3_compact(&text);
+    let ignored = code.replace(
+        "build.driver_matches(package,&item.publisher).map_err(|e|e.to_string())?;",
+        "let_=build.driver_matches(package,&item.publisher);",
+    );
+    assert_ne!(ignored, code);
+    assert!(
+        !install_source_problems(&ignored).is_empty(),
+        "driver fetch must not ignore a local precondition failure"
+    );
     for (before, after) in [
         ("/usr/bin/python3", "python3"),
         ("runtime/drivers/fetch.py", "other.py"),

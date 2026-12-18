@@ -397,3 +397,93 @@ fn packaged_cli_placement_avoids_executable_file_busy_under_concurrent_spawns() 
         panic!("iteration {iteration} failed to spawn packaged CLI: {error:?}");
     }
 }
+
+#[test]
+fn opencode_list_uses_only_executable_path_entries() {
+    let sandbox = project();
+    save_host(&sandbox, "local-without-cloudroom-ids");
+    let private_files = [
+        sandbox.0.join("home/.config/opencode/opencode.json"),
+        sandbox.0.join("home/.local/share/opencode/auth.json"),
+        sandbox.0.join("home/.local/share/opencode/opencode.db"),
+    ];
+    for path in &private_files {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "invalid").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
+            .unwrap();
+    }
+    let list = |code| {
+        report(
+            sandbox.run(&["models", "list", "--json"]),
+            code,
+            "models.v1.schema.json",
+            "list_report",
+        )
+    };
+    assert_eq!(list(13)["offered"]["harnesses"], json!([]));
+    let program = sandbox.0.join("bin/opencode");
+    fs::write(&program, "not executable").unwrap();
+    assert_eq!(list(13)["offered"]["harnesses"], json!([]));
+    fs::remove_file(program).unwrap();
+    install(&sandbox, "opencode");
+    let result = list(0);
+    assert_eq!(
+        result["offered"]["harnesses"],
+        json!([{"harness": "opencode", "provider": "opencode", "models": []}])
+    );
+    for path in private_files {
+        assert_eq!(
+            fs::metadata(path).unwrap().accessed().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+    }
+    assert!(result["saved"].is_null());
+    assert!(!sandbox.0.join(SNAPSHOT).exists());
+    assert!(
+        !sandbox.0.join("calls").exists(),
+        "catches: running OpenCode during discovery"
+    );
+}
+
+#[test]
+fn opencode_preserves_snapshot_until_catalogue_retry_succeeds() {
+    let sandbox = project();
+    save_host(&sandbox, "local-without-cloudroom-ids");
+    install(&sandbox, "claude");
+    let save = || {
+        report(
+            sandbox.run(&["models", "list", "--json", "--save"]),
+            0,
+            "models.v1.schema.json",
+            "list_report",
+        )
+    };
+    let fleet = fs::read(sandbox.0.join(FLEET)).unwrap();
+    let original = save();
+    let snapshot = sandbox.0.join(SNAPSHOT);
+    let bytes = fs::read(&snapshot).unwrap();
+    install(&sandbox, "opencode");
+    let codex = sandbox.0.join("bin/codex");
+    place::place_script(&codex, "#!/bin/sh\nexit 1\n");
+    let partial = save();
+    assert!(partial["saved"].is_null());
+    assert_eq!(partial["offered"]["unavailable"][0]["harness"], "codex");
+    assert_eq!(fs::read(&snapshot).unwrap(), bytes);
+    fs::remove_file(codex).unwrap();
+    install(&sandbox, "codex");
+    let retry = save();
+    let rows = retry["offered"]["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "catches: losing a harness after retry");
+    assert_eq!(rows[0], original["offered"]["harnesses"][0]);
+    assert_eq!(rows[1]["provider"], "codex");
+    assert_eq!(rows[2]["provider"], "opencode");
+    let saved: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+    assert_eq!(saved, retry["offered"]);
+    assert_eq!(fs::read(sandbox.0.join(FLEET)).unwrap(), fleet);
+    assert!(!sandbox.0.join("calls").exists());
+}

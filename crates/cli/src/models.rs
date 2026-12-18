@@ -12,8 +12,9 @@ use openwiz_core::models::{
 };
 use openwiz_core::new_thread::operation::NewThreadClient;
 use openwiz_core::new_thread::options::{
-    CloudOptions, J255_CLAUDE_MODEL, J255_CODEX_MODEL, J255_EFFORT, LocalHarnessModels,
-    ModelOption, OptionsSource, OptionsState, cloud_options, local_options_from_harnesses,
+    CloudOptions, HarnessOption, J255_CLAUDE_MODEL, J255_CODEX_MODEL, J255_EFFORT,
+    LocalHarnessModels, ModelOption, OptionsSource, OptionsState, cloud_options,
+    local_options_from_harnesses,
 };
 use openwiz_core::ops::Clock;
 use rustix::fd::{AsFd, OwnedFd};
@@ -184,7 +185,18 @@ fn read_options(
                 }
             }
         };
-        return local_options_from_harnesses(claude_installed, codex, clock.now());
+        let mut options = local_options_from_harnesses(claude_installed, codex, clock.now());
+        if find_program(path.as_deref(), "opencode").is_some() {
+            options.harnesses.push(HarnessOption {
+                harness: "opencode".to_owned(),
+                provider: "opencode".to_owned(),
+                models: Vec::new(),
+                attachments: None,
+                steer: None,
+            });
+            options.state = OptionsState::Offered;
+        }
+        return options;
     }
     read_cloud_options(client, clock)
 }

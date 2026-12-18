@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
+import concurrent.futures
 import hashlib
 import http.client
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
-from pathlib import Path
 import re
 import runpy
+import shlex
 import shutil
 import stat
 import subprocess
@@ -16,6 +18,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -214,8 +217,17 @@ class FakeHost(cloudroom.Host):
         self.web.update({API: json.dumps(release).encode(), RELEASE + 'SHA256SUMS.txt': sums, RELEASE + APPIMAGE: data})
 
 
+def durable(test):
+    test.durable = True
+    return test
+
+
 class Base(unittest.TestCase):
     def setUp(self):
+        if not getattr(getattr(self, self._testMethodName, None), 'durable', False):
+            sync = patch('os.fsync', lambda fd: None)
+            sync.start()
+            self.addCleanup(sync.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix='openwiz-cloudroom-')
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -443,6 +455,7 @@ class Install(Base):
         self.assertEqual(self.install()['operation']['operation_id'], operation['operation_id'])
         self.assertEqual(self.install(yes=True, operation=operation['operation_id'])['code'], 'cloudroom_installed')
 
+    @durable
     def test_an_interrupted_install_is_uncertain_then_reconciled_before_another_attempt(self):
         operation = self.preview()
         self.host.lose_download = True
@@ -636,6 +649,7 @@ class Install(Base):
         self.assertEqual(self.host.appimage().read_bytes(), b'the user installed their own copy meanwhile')
         self.assertNotIn(RELEASE + APPIMAGE, self.host.fetched)
 
+    @durable
     def test_the_record_and_its_folder_are_synced_before_any_effect(self):
         synced = []
         real = os.fsync
@@ -661,6 +675,7 @@ class Install(Base):
         self.assertNotIn(RELEASE + APPIMAGE, self.host.fetched, 'nothing is downloaded')
         self.assertFalse(self.host.appimage().exists())
 
+    @durable
     def test_a_fresh_nested_state_path_is_durable_before_any_effect(self):
         state = self.base / 'fresh/nested/state'
         real = os.fsync
@@ -693,6 +708,7 @@ class Install(Base):
         self.assertEqual(cloudroom.install(other, existing)['operation']['operation_id'], operation['operation_id'])
         self.assertEqual(stat.S_IMODE(os.stat(existing / 'cloudroom').st_mode), 0o700)
 
+    @durable
     def test_a_failed_parent_or_installing_record_sync_stops_before_any_effect(self):
         real = os.fsync
         for case in ('new parent', 'installing record'):
@@ -736,6 +752,7 @@ class Install(Base):
                     self.assertEqual((retry['operation']['operation_id'], retry['code']),
                                      (operation['operation_id'], 'cloudroom_installed'))
 
+    @durable
     def test_a_retry_after_a_failed_folder_sync_repairs_it_before_any_effect(self):
         real = os.fsync
         ids = lambda path: (os.stat(path).st_dev, os.stat(path).st_ino)
@@ -1151,23 +1168,24 @@ class Login(Base):
 
     def test_a_launch_that_outlives_the_wait_never_fills_a_file(self):
         go, wrote, pidfile, app = (self.base / name for name in ('go', 'wrote', 'pid', 'app'))
-        app.write_text(f'#!/bin/sh\necho $$ > {pidfile}\nwhile [ ! -e {go} ]; do sleep 0.05; done\n'
-                       f'head -c 4194304 /dev/zero\necho done > {wrote}\nexec sleep 60\n')
+        app.write_text(f'#!/bin/sh\necho $$ > {shlex.quote(str(pidfile))}\n'
+                       f'while [ ! -e {shlex.quote(str(go))} ]; do sleep 0.01; done\n'
+                       f'head -c 4194304 /dev/zero\necho done > {shlex.quote(str(wrote))}\nexec sleep 60\n')
         app.chmod(0o700)
         real = cloudroom.Host(system='Linux', machine='x86_64', home=self.host.home, root=self.host.root)
-        with patch.object(cloudroom, 'OPEN_WAIT', 0.5):
+        with patch.object(cloudroom, 'OPEN_WAIT', 0.15):
             self.assertEqual(real.open([str(app)]), (None, b''))
-        for _ in range(400):
+        for _ in range(2000):
             if pidfile.exists() and pidfile.read_text().strip():
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
         pid = int(pidfile.read_text())
         self.addCleanup(lambda: os.kill(pid, 9))
         go.touch()
-        for _ in range(400):
+        for _ in range(2000):
             if wrote.exists():
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.assertEqual(wrote.read_text(), 'done\n', 'later output is drained, never blocking the app')
         for fd in (1, 2):
             self.assertTrue(os.readlink(f'/proc/{pid}/fd/{fd}').startswith('pipe:'), 'no file holds its output')
@@ -1407,5 +1425,54 @@ class CloudThread(Base):
                 self.assertEqual(cloudroom.status(host, base / 'state')['code'], expected)
 
 
+def worker_count():
+    available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if quota != 'max':
+            available = min(available, int(quota) // int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, min(available, 8, int(os.environ.get('OPENWIZ_TEST_WORKERS') or 8)))
+
+
+def _case_ids(suite):
+    for case in suite:
+        if isinstance(case, unittest.TestSuite):
+            yield from _case_ids(case)
+        else:
+            yield case.id()
+
+
+def run_case(name):
+    suite = unittest.defaultTestLoader.loadTestsFromName(name)
+    log = io.StringIO()
+    result = unittest.TextTestRunner(stream=log).run(suite)
+    return result.testsRun == 1 and result.wasSuccessful() and not result.skipped, log.getvalue()
+
+
+def run_parallel():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = list(_case_ids(suite))
+    if not names or len(names) != len(set(names)):
+        raise RuntimeError('empty or duplicate test plan')
+    names.sort(key=lambda name: '.test_the_command_line_reports_status' not in name)
+    started = time.monotonic()
+    failures = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(names), worker_count()),
+                                                mp_context=multiprocessing.get_context('fork')) as pool:
+        for name, (ok, log) in zip(names, pool.map(run_case, names)):
+            if not ok:
+                failures.append((name, log))
+            print('.' if ok else 'F', end='', file=sys.stderr, flush=True)
+    for name, log in failures:
+        print(f'\n{name}\n{log}', file=sys.stderr)
+    print(f'\nRan {len(names)} tests in {time.monotonic() - started:.3f}s\n', file=sys.stderr)
+    print(f'FAILED (failures={len(failures)})' if failures else 'OK', file=sys.stderr)
+    return int(bool(failures))
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1 and sys.platform == 'linux' and 'fork' in multiprocessing.get_all_start_methods():
+        sys.exit(run_parallel())
     unittest.main()

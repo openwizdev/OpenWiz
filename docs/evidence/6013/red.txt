@@ -1,0 +1,11 @@
+cargo test -p openwiz-tests --test cli-agent models_local::opencode
+test models_local::opencode_list_uses_only_executable_path_entries ... FAILED
+test models_local::opencode_preserves_snapshot_until_catalogue_retry_succeeds ... FAILED
+---- models_local::opencode_list_uses_only_executable_path_entries stdout ----
+      "text": "neither claude nor codex was found on PATH"
+  left: Some(13)
+ right: Some(0)
+---- models_local::opencode_preserves_snapshot_until_catalogue_retry_succeeds stdout ----
+  left: 2
+ right: 3
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 249 filtered out; finished in 0.24s

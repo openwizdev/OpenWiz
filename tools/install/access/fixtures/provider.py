@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import hashlib
+from functools import lru_cache
 import time
 from urllib.parse import urlsplit
 
@@ -37,6 +38,11 @@ def jwt(email, expiry, **overrides):
     claims.update(overrides)
     message = (b64(b'{"alg":"RS256","kid":"rfc7515-example","typ":"JWT"}') + '.'
                + b64(json.dumps(claims).encode())).encode()
+    return signed_token(message)
+
+
+@lru_cache(maxsize=32)
+def signed_token(message):
     digest = bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(message).digest()
     encoded = b'\x00\x01' + b'\xff' * (256 - len(digest) - 3) + b'\x00' + digest
     number = lambda value: int.from_bytes(base64.urlsafe_b64decode(value + '=' * (-len(value) % 4)), 'big')
@@ -55,8 +61,11 @@ def selected(provider='cloudflare'):
     return common
 
 
+_ISSUED = int(time.time())
+
+
 def credentials(provider='cloudflare'):
-    now = time.time()
+    now = _ISSUED
     value = {'api_token': 'SyntheticAccessCredential'}
     if provider == 'cloudflare':
         value.update(owner=jwt(OWNER, now + 7200), expired=jwt(OWNER, now - 3600), foreign=jwt(FOREIGN, now + 7200))

@@ -25,6 +25,17 @@ CODEX = {'accounts': [{'label': 'main', 'harness': 'codex'}]}
 READ_ONLY = ['initialize', 'initialized', 'account/rateLimits/read']
 
 
+QUICK_USAGE = '''import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('local', importlib.machinery.SourceFileLoader('local', %r))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+assert mod.USAGE_WAIT == 20.0
+mod.USAGE_WAIT = 0.5
+mod.main()
+''' % DRIVER
+
+
 def synthetic_jwt(exp):
     part = base64.urlsafe_b64encode(json.dumps({'exp': exp}).encode()).decode().rstrip('=')
     return 'eyJhbGciOiJub25lIn0.' + part + '.synthetic'
@@ -72,8 +83,8 @@ class CodexUsageTests(unittest.TestCase):
         with open(self.log, encoding='utf-8') as f:
             return [r for r in (json.loads(line) for line in f if line.strip()) if 'start' in r]
 
-    def run_usage(self, body=CODEX, timeout=30, **extra):
-        proc = subprocess.run([sys.executable, '-I', DRIVER, 'usage'], input=json.dumps(body), capture_output=True,
+    def run_usage(self, body=CODEX, timeout=30, driver=(DRIVER,), **extra):
+        proc = subprocess.run([sys.executable, '-I', *driver, 'usage'], input=json.dumps(body), capture_output=True,
                               text=True, env=dict(self.env, **extra), timeout=timeout)
         self.assertEqual((proc.returncode, proc.stderr), (0, ''))
         out = json.loads(proc.stdout)
@@ -140,12 +151,19 @@ class CodexUsageTests(unittest.TestCase):
         self.assertEqual(out['lanes'][0]['windows'][1], {'label': 'Weekly', 'used_percent': 42, 'resets_at': None})
 
     def test_hang_is_bounded_and_leaves_no_process(self):
+        binary = os.path.join(self.tmp.name, 'bin')
+        os.mkdir(binary)
+        codex = os.path.join(binary, 'codex')
+        os.symlink(os.path.join(FAKE_CODEX, 'codex'), codex)
         started = time.monotonic()
-        out, _ = self.run_usage(FAKE_CODEX_MODE='hang', timeout=60)
-        self.assertLess(time.monotonic() - started, 40)
+        out, _ = self.run_usage(FAKE_CODEX_MODE='hang', timeout=10, driver=('-c', QUICK_USAGE),
+                                PATH=os.pathsep.join((binary, os.path.dirname(sys.executable))))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(len(self.starts()), 1)
         self.assertEqual(out['lanes'][0]['reason'], 'probe-failed')
-        ps = subprocess.run(['ps', '-eo', 'args'], capture_output=True, text=True).stdout
-        self.assertNotIn(os.path.join(FAKE_CODEX, 'codex'), ps)
+        ps = subprocess.run(['ps', '-eo', 'args'], capture_output=True, text=True, check=True, timeout=5).stdout
+        self.assertTrue(ps.strip())
+        self.assertNotIn(codex, ps)
 
     def test_claude_rows_and_state_are_unchanged_beside_codex(self):
         os.makedirs(self.state)

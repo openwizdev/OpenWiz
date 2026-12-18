@@ -20,6 +20,11 @@ const KIT: [&str; 7] = [
     "openwiz-build.txt",
 ];
 
+enum Pinned<'a> {
+    Skill { name: &'a str, source: &'a str },
+    Driver { name: &'a str, package: &'a Value },
+}
+
 enum Package<'a> {
     Skill(Skill),
     Driver { name: &'a str, package: &'a Value },
@@ -59,11 +64,7 @@ fn receipt_matches(receipt: &str, id: &str, commit: &str) -> bool {
         })
 }
 
-fn package<'a>(
-    item: &'a MarketListing,
-    build: &Build,
-    all: &[MarketListing],
-) -> Option<Package<'a>> {
+fn package<'a>(item: &'a MarketListing, all: &[MarketListing]) -> Option<Pinned<'a>> {
     let tagged = |tag| {
         item.category
             .as_deref()
@@ -78,10 +79,8 @@ fn package<'a>(
     if tagged("skill") && !item.has_package {
         let name = item.id.strip_prefix("wizskills-")?;
         let source = item.details["proof"]["skill"]["source"].as_str()?;
-        return name_ok(name)
-            .then(|| build.skill(name, source).ok())
-            .flatten()
-            .map(Package::Skill);
+        let pin = source.strip_prefix("openwizdev/WizSkills@")?;
+        return (name_ok(name) && is_hex40(pin)).then_some(Pinned::Skill { name, source });
     }
     let name = item.package_driver.as_deref()?;
     let p = &item.details["package"];
@@ -121,11 +120,10 @@ fn package<'a>(
         })
         || p["asset_url"]
             != format!("https://github.com/{repo}/releases/download/v{version}/driver.tar.gz")
-        || !build.driver_matches(p, &item.publisher)
     {
         return None;
     }
-    Some(Package::Driver { name, package: p })
+    Some(Pinned::Driver { name, package: p })
 }
 
 fn field(item: &MarketListing, key: &str) -> String {
@@ -148,10 +146,6 @@ pub(super) fn run(
         .iter()
         .find(|l| l.id == id)
         .ok_or("listing not found")?;
-    let build = Build::selected().ok();
-    let plan = build
-        .as_ref()
-        .and_then(|b| package(item, b, &index.listings));
     let status = if item.status == ListingStatus::Verified {
         "verified"
     } else {
@@ -169,13 +163,25 @@ pub(super) fn run(
         field(item, "money"),
         field(item, "cost")
     );
-    let (Some(build), Some(plan)) = (build, plan) else {
+    let Some(pinned) = package(item, &index.listings) else {
         if yes {
             return Err(REFUSAL.into());
         }
         return writeln!(out, "{card}Files: none\n{REFUSAL}")
             .and_then(|()| out.flush())
             .map_err(|e| e.to_string());
+    };
+    let build = Build::selected().map_err(|e| e.to_string())?;
+    let plan = match pinned {
+        Pinned::Skill { name, source } => {
+            Package::Skill(build.skill(name, source).map_err(|e| e.to_string())?)
+        }
+        Pinned::Driver { name, package } => {
+            build
+                .driver_matches(package, &item.publisher)
+                .map_err(|e| e.to_string())?;
+            Package::Driver { name, package }
+        }
     };
     let log = build.state.join("market/installs.jsonl");
     let mut paths = Vec::new();

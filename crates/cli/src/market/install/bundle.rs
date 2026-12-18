@@ -148,47 +148,50 @@ impl Build {
         Ok(bytes)
     }
 
-    fn same_driver(&self, target: &Path, package: &Value, publisher: &str) -> bool {
-        directory(target).is_ok()
-            && checked_file(&target.join("approval.json"))
-                .and_then(|bytes| json(&bytes))
-                .is_ok_and(|approval| {
-                    approval["publisher"] == publisher
-                        && approval["repository"] == package["repository"]
-                        && approval["version"] == package["version"]
-                        && approval["sha256"] == package["sha256"]
-                })
-    }
-
-    pub(super) fn driver_matches(&self, p: &Value, publisher: &str) -> bool {
+    pub(super) fn driver_matches(&self, p: &Value, publisher: &str) -> io::Result<()> {
         let pins = "runtime/pins.json";
         let driver = p["driver"].as_str().unwrap();
         let target = self.root.join("drivers").join(driver);
-        if target.try_exists().unwrap_or(true) && !self.same_driver(&target, p, publisher) {
-            return false;
+        match fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                directory(&target)?;
+                let approval = json(&checked_file(&target.join("approval.json"))?)?;
+                if approval["publisher"] != publisher
+                    || approval["repository"] != p["repository"]
+                    || approval["version"] != p["version"]
+                    || approval["sha256"] != p["sha256"]
+                {
+                    return Err(io::Error::other(
+                        "installed driver differs from the verified package",
+                    ));
+                }
+            }
         }
-        if self.asset("runtime/drivers/fetch.py").is_err() {
-            return false;
-        }
+        self.asset("runtime/drivers/fetch.py")?;
         if !self.manifest["assets"]
             .as_array()
             .unwrap()
             .iter()
             .any(|a| a["path"] == pins)
         {
-            return fs::symlink_metadata(self.path.join(pins))
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            return match fs::symlink_metadata(self.path.join(pins)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+                Ok(_) => Err(io::Error::other("unverified local driver pins")),
+            };
         }
-        self.asset(pins)
-            .and_then(|bytes| json(&bytes))
-            .is_ok_and(|data| {
-                data["pins"].as_array().is_some_and(|pins| {
-                    pins.iter().all(|entry| {
-                        entry["package"]["driver"] != p["driver"]
-                            || (entry["publisher"] == publisher && entry["package"] == *p)
-                    })
-                })
+        let data = json(&self.asset(pins)?)?;
+        if !data["pins"].as_array().is_some_and(|pins| {
+            pins.iter().all(|entry| {
+                entry["package"]["driver"] != p["driver"]
+                    || (entry["publisher"] == publisher && entry["package"] == *p)
             })
+        }) {
+            return Err(io::Error::other("driver package does not match local pins"));
+        }
+        Ok(())
     }
 
     pub(super) fn skill(&self, name: &str, source: &str) -> io::Result<Skill> {
@@ -239,16 +242,28 @@ impl Build {
             {
                 base = custom.into();
             }
-            if base.try_exists()? {
-                directory(&base)?;
-                require(fs::metadata(&base)?.uid() == fs::metadata(&self.path)?.uid())?;
-                let target = base.join("skills").join(name);
-                if !targets.contains(&target) {
-                    targets.push(target);
+            match fs::symlink_metadata(&base) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    directory(&base).map_err(|_| {
+                        io::Error::other(
+                            "agent directory must be a real directory without symlinks",
+                        )
+                    })?;
+                    require(fs::metadata(&base)?.uid() == fs::metadata(&self.path)?.uid())?;
+                    let target = base.join("skills").join(name);
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
                 }
             }
         }
-        require(!targets.is_empty())?;
+        if targets.is_empty() {
+            return Err(io::Error::other(
+                "no agent directory found for installing skills",
+            ));
+        }
         targets.push(self.root.join("skills").join(name));
         Ok(Skill {
             version: version.into(),

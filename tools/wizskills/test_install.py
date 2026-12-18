@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import concurrent.futures
+import contextlib
 import hashlib
 import io
 import itertools
@@ -7,12 +8,14 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -159,16 +162,32 @@ class Fixture(unittest.TestCase):
         text = value if isinstance(value, str) else json.dumps(value) + '\n'
         (self.root / 'wizskills.lock').write_text(text)
 
-    def run_tool(self, tool):
-        return subprocess.run(['python3', '-I', str(tool), '--root', str(self.root)],
-                              env=self.env, capture_output=True, text=True, timeout=120)
+    def run_tool(self, tool, *, via_subprocess=False):
+        argv = [str(tool), '--root', str(self.root)]
+        if via_subprocess:
+            return subprocess.run(['python3', '-I', *argv], env=self.env,
+                                  capture_output=True, text=True, timeout=120)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'argv', argv), \
+                patch.object(sys, 'dont_write_bytecode', True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                runpy.run_path(str(tool), run_name='__main__')
+            except SystemExit as stop:
+                code = 0 if stop.code is None else stop.code
+                if not isinstance(code, int):
+                    print(code, file=err)
+                    code = 1
+            else:
+                code = 0
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
 
     def install(self):
         return self.run_tool(INSTALL)
 
-    def installed(self, pin):
+    def installed(self, pin, *, via_subprocess=False):
         self.lock(pin)
-        result = self.install()
+        result = self.run_tool(INSTALL, via_subprocess=via_subprocess)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
@@ -187,7 +206,7 @@ class Install(Fixture):
     def test_missing_install_is_the_pinned_release_tree(self):
         pin = self.release('0.1.0')
         self.release('0.2.0', {'skills/alpha/SKILL.md': 'newer\n'})
-        self.installed(pin)
+        self.installed(pin, via_subprocess=True)
         self.assertEqual(git('-C', str(self.dest), 'rev-parse', 'HEAD', env=self.env), pin['commit'])
         self.assertEqual(git('-C', str(self.dest), 'rev-parse', 'HEAD^{tree}', env=self.env), pin['tree'])
         self.assertEqual((self.dest / 'skills/alpha/SKILL.md').read_text(),
@@ -223,11 +242,13 @@ class Install(Fixture):
             'nested repository': lambda d: git('init', '-q', str(d / 'skills/alpha/inner'),
                                                env=self.env),
         }
+        self.installed(pin)
+        template = self.dest.rename(self.tmp / 'clean')
         for name, spoil in cases.items():
             with self.subTest(name):
                 if os.path.lexists(self.dest):
                     shutil.rmtree(self.dest)
-                self.installed(pin)
+                shutil.copytree(template, self.dest, symlinks=True)
                 spoil(self.dest)
                 self.refused(1, 'wizskills: refused:')
 
@@ -399,18 +420,20 @@ class ContractCopies(Fixture):
 
     def test_identical_copies_pass(self):
         self.installed(self.release('0.1.0'))
-        result = self.check()
+        result = self.run_tool(CHECK, via_subprocess=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_one_byte_difference_fails_naming_the_file(self):
+        self.installed(self.release('0.1.0'))
         for rel in CARRIED:
             with self.subTest(rel):
-                if self.dest.exists():
-                    shutil.rmtree(self.dest)
-                text = (ROOT / rel).read_bytes()
-                changed = text[:-1] + (b'?' if text[-1:] != b'?' else b'!')
-                self.installed(self.release('0.1.0', {rel: changed.decode()}))
-                result = self.check()
+                path = self.dest / rel
+                text = path.read_bytes()
+                try:
+                    path.write_bytes(text[:-1] + (b'?' if text[-1:] != b'?' else b'!'))
+                    result = self.check()
+                finally:
+                    path.write_bytes(text)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(rel, result.stderr)
                 for other in CARRIED:
@@ -477,7 +500,8 @@ def run_parallel(target, *, verbosity=1, workers=None, stream=None):
     out = stream if stream is not None else sys.stderr
     suite = target if isinstance(target, unittest.TestSuite) else unittest.defaultTestLoader.loadTestsFromModule(target)
     cases = {t.id(): (type(t), t._testMethodName) for t in sorted(_iter_tests(suite), key=lambda x: x.id())}
-    ids = list(cases)
+    long_cases = ('test_dirty_install', 'test_crlf_script', 'test_bad_release_records', 'test_release_installer')
+    ids = sorted(cases, key=lambda name: not cases[name][1].startswith(long_cases))
     if not ids:
         out.write('Ran 0 tests in 0.000s\n\nOK\n')
         return 0
