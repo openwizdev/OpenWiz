@@ -1,0 +1,4 @@
+$ python3 -I adapters/local/harnesses/opencode/test_row.py
+  packaged start: harness opencode is not one this driver runs (exit 1)
+fail opencode row: the packaged driver starts OpenCode and preserves the existing approval
+exit 1
