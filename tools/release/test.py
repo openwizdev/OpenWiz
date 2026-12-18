@@ -1732,13 +1732,13 @@ class VersionCheck(unittest.TestCase):
             (root / "Cargo.lock").write_text(lock)
         return root
 
-    def test_5947_this_checkout_is_0_1_4_and_refuses_0_1_5(self):
-        good = self.check("0.1.4")
-        self.assertEqual((good.returncode, good.stdout, good.stderr), (0, "version: ok 0.1.4\n", ""))
-        bad = self.check("0.1.5")
+    def test_5947_this_checkout_is_0_1_5_and_refuses_0_1_4(self):
+        good = self.check("0.1.5")
+        self.assertEqual((good.returncode, good.stdout, good.stderr), (0, "version: ok 0.1.5\n", ""))
+        bad = self.check("0.1.4")
         self.assertEqual((bad.returncode, bad.stdout), (1, ""))
-        self.assertIn("version: refused: cargo_toml_mismatch: Cargo.toml has 0.1.4, not 0.1.5\n", bad.stderr)
-        self.assertIn("version: refused: cargo_lock_mismatch: openwiz-cli has 0.1.4, not 0.1.5\n", bad.stderr)
+        self.assertIn("version: refused: cargo_toml_mismatch: Cargo.toml has 0.1.5, not 0.1.4\n", bad.stderr)
+        self.assertIn("version: refused: cargo_lock_mismatch: openwiz-cli has 0.1.5, not 0.1.4\n", bad.stderr)
 
     def test_5947_every_workspace_crate_in_the_lock_must_match_and_registry_crates_are_ignored(self):
         root = self.workspace(self.TOML.format(v="0.2.0"), self.LOCK.format(a="0.2.0", b="0.2.0"))
