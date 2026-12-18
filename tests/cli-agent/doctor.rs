@@ -72,7 +72,7 @@ impl Env {
 
     fn run_pty(&self, args: &[&str], input: &str) -> i32 {
         let py = "import os,pty,select,subprocess,sys\nm,s=pty.openpty()\np=subprocess.Popen(sys.argv[2:],stdin=s,stdout=s,stderr=s,close_fds=True)\nos.close(s);os.write(m,sys.argv[1].encode())\nwhile True:\n r,_,_=select.select([m],[],[],0.2)\n if r:\n  try:\n   if not os.read(m,4096):break\n  except OSError:break\n elif p.poll() is not None:break\nos.close(m);sys.exit(p.wait())\n";
-        let out = Command::new("python3")
+        let out = Command::new("/usr/bin/python3")
             .args(["-I", "-c", py, input])
             .arg(fixture_cli())
             .args(args)

@@ -253,7 +253,8 @@
         "stdin": {
           "enum": [
             "never",
-            "text_if_absent"
+            "text_if_absent",
+            "tty_confirm"
           ]
         },
         "effects": {
