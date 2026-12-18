@@ -111,6 +111,11 @@ fn dispatch_args(args: &[OsString], stdout: &mut dyn Write, stderr: &mut dyn Wri
             Some(args) => openwiz_cli::context::run(&args, stdout, stderr),
             None => EXIT_USAGE,
         },
+        Some(openwiz_cli::update::COMMAND | "upgrade") => {
+            openwiz_cli::update::run(&args[1..], stdout, stderr)
+        }
+        Some("doctor") => openwiz_cli::doctor::run(&args[1..], stdout, stderr),
+        Some("status") => openwiz_cli::status::run(&args[1..], stdout, stderr),
         Some("fleets") => openwiz_cli::fleets::run(&args[1..], stdout, stderr),
         Some("fleet") => openwiz_cli::fleet::run(&args[1..], stdout, stderr),
         Some("receipt") => openwiz_cli::receipt::run(&args[1..], stdout, stderr),

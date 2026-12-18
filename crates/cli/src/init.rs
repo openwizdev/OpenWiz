@@ -9,7 +9,7 @@ const LOGIN_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const GH_AUTH_REFUSED_REASON: &str = "GitHub refused the repository read (HTTP 401).";
 
 #[derive(Clone, Copy)]
-enum LoginTool {
+pub(crate) enum LoginTool {
     Gh,
     Claude,
     Codex,
@@ -351,7 +351,7 @@ fn init_process(args: &[OsString]) -> Option<std::process::Output> {
     command.stdin(std::process::Stdio::null()).output().ok()
 }
 
-fn login_status_process(
+pub(crate) fn login_status_process(
     tool: LoginTool,
     deadline: std::time::Instant,
 ) -> Option<std::process::ExitStatus> {

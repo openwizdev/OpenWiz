@@ -23,6 +23,7 @@ mod place;
 
 mod context;
 mod context_loads;
+mod doctor;
 mod fake_loops;
 mod github_token;
 mod init;
@@ -52,7 +53,9 @@ mod roster_contract;
 mod settings;
 mod settings_set;
 mod settings_undo;
+mod status;
 mod ui;
+mod update;
 mod usage;
 mod version;
 
@@ -198,6 +201,9 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         ("receipt", "--json"),
         ("market.search", "--json --help"),
         ("market.install", "--yes --help"),
+        ("update", ""),
+        ("doctor", ""),
+        ("status", ""),
         ("version", ""),
     ];
     let commands = catalogue["commands"].as_array().unwrap();
@@ -300,6 +306,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 "usage" => drop(openwiz_cli::usage_args::parse(&args[1..]).unwrap()),
                 "receipt" => drop(openwiz_cli::receipt::parse(&os).unwrap()),
                 "market" => drop(openwiz_cli::market::parse(&os).unwrap()),
+                "update" | "upgrade" | "doctor" | "status" => assert_eq!(args.len(), 1),
                 "--version" | "-V" => openwiz_cli::version::parse(
                     &args.iter().map(OsString::from).collect::<Vec<_>>(),
                 )
@@ -518,6 +525,7 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 }
                 continue;
             }
+            "update" | "doctor" | "status" => name,
             "market.search" => "market search review",
             "market.install" => "market install wizskills-grill",
             other => panic!("unmapped form {other}"),
@@ -704,6 +712,9 @@ fn cp1_catalogue_is_discoverable_without_sources_or_state() {
             "receipt",
             "market.search",
             "market.install",
+            "update",
+            "doctor",
+            "status",
             "version"
         ]
     );
