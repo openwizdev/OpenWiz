@@ -1,0 +1,13 @@
+{
+  "schema": "openwiz.head-to-head.v1",
+  "hash": "db3315ada2e097526fd5f25ac1af3cbcb236495f42a7d84b63dde4c5f49ec377",
+  "results_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "link": "https://example.com/results",
+  "method": "Paired attempts under identical caps. Count passes, take median wall minutes and sum tokens and attempts.",
+  "metrics": {
+    "passes": "single: 1 · fleet: 2",
+    "wall_minutes": "single: 6.5 · fleet: 7.5",
+    "tokens": "single: 130 · fleet: 143",
+    "attempts": "single: 13 · fleet: 26"
+  }
+}
