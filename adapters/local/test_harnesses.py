@@ -337,6 +337,8 @@ class ThrowawayMachine:
             return p.returncode, {}
 
     def start(self, harness=None, effort=None, **env):
+        if env.get('FAKE_CLI_SIGNED_OUT') or env.get('FAKE_GOOSE_SETUP_ERROR'):
+            env.setdefault('OPENWIZ_LOCAL_SETTLE', '1')
         req = {'repository': 'example/site', 'ticket': 7, 'skill': 'build-ticket', 'harness': harness or self.name,
                'model': 'synthetic-1'}
         if effort is None:
