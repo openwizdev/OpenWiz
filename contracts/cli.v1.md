@@ -49,7 +49,7 @@ states its existing duplicate handling in `rules`. Each command form has:
 | `argv`, `aliases` | Command/selector tokens and alternative entry forms, without program name |
 | `flags`, `required_flags` | References to shared flag names; required selectors included |
 | `arguments` | Positional names, required/repeatable booleans and value constraints |
-| `stdin` | `never`, or `text_if_absent` (piped text only) |
+| `stdin` | `never`, `text_if_absent` (piped text only), or `tty_confirm` (interactive terminal confirmation only; piped stdin supplies no authority) |
 | `effects`, `sources` | All possible effects of the form, including conditional staging/sweeping; external programs used |
 | `results` | Success/outcome schema name, exact file/fragment, and when used |
 | `exits` | Every documented normal exit and its contextual meaning |
@@ -89,7 +89,10 @@ Keep text mode and all existing success reports byte/semantically compatible;
 no wrapper, renamed field or changed meaning is added to inventory, messaging,
 new-thread, attachment or fleet reports. JSON may remain pretty-printed except
 for compact agent help. A report with a nonzero outcome exit is still a report,
-not a CLI error. Dispatch remains noninteractive for every explicit command.
+not a CLI error. Dispatch remains noninteractive for every explicit command
+except `openwiz doctor --fix` without `--yes` or `--dry-run`, which prompts for
+an exact `yes` only when stdin is a terminal and previews without reading piped
+stdin otherwise ([`doctor.v1.md`](doctor.v1.md)).
 
 Select JSON from actual option tokens, even if another option causes a handled
 error. Never search the raw argument list or text for `--json`. Consume known

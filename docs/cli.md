@@ -6,14 +6,17 @@ OpenWiz's command line is for agents, scripts and people alike: explicit command
 
 - `openwiz help --agent` prints one compact JSON catalogue of every shipped command, flag, effect, result schema and exit code ([`contracts/cli.v1.md`](../contracts/cli.v1.md)). It reads no source and writes no state.
 - Every command but `help --agent` (always JSON) and `github token` (the token alone) takes `--json` and then prints exactly one document on stdout, its existing report or an `openwiz.cli-error.v1` error. Exit codes are fixed per command in the catalogue.
-- Explicit commands never prompt or wait for a terminal.
+- Explicit commands never prompt or wait for a terminal, except `openwiz doctor --fix` without `--yes` or `--dry-run`, which prompts for an exact `yes` only when stdin is a terminal (piped stdin previews only and grants no authority).
 - `openwiz` with no arguments prints the help (`openwiz --help`) in a terminal. Piped, it is a usage error (exit 2), as is `openwiz ui`.
 
 ## `openwiz update` (alias `openwiz upgrade`) — 0.1.7
 Reports “not built yet” and exits 2 without making changes.
 
-## `openwiz doctor` — 0.1.7
-Reports “not built yet” and exits 2 without checking your setup.
+## `openwiz doctor`
+
+Run `openwiz doctor [--fix] [--dry-run] [--undo] [--yes] [--json]` to check your local OpenWiz setup (`path`, `state-dir`, `state-files`, `git`, `gh`, `gh-login`, `agents`, `settings` and `skills`) under [`contracts/doctor.v1.md`](../contracts/doctor.v1.md). State files are inspected by metadata only; token files are never opened.
+
+Plain `openwiz doctor` and `--dry-run` are read-only. `--fix` applies only `auto` fixes inside the OpenWiz state folder (creating a missing `0700` folder and tightening looser modes) and never deletes files, edits shell rc files or touches paths outside the state folder. Applying fixes requires `--yes` or typing exact `yes` on a terminal; piped input supplies no authority and non-TTY `--fix` without `--yes` previews only. Each apply writes `<state>/doctor/fix-<UTC>.json` with previous modes, and `--undo` restores the last un-undone record. Exits: `0` report printed (or previewed, applied or undone), `1` failed read/apply/undo/output or corrupt undo record, `2` usage error, `5` refused (unsafe target or no undo record).
 
 ## `openwiz status` — 0.1.7
 Reports “not built yet” and exits 2 without reading project status.

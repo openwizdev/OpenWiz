@@ -202,7 +202,7 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
         ("market.search", "--json --help"),
         ("market.install", "--yes --help"),
         ("update", ""),
-        ("doctor", ""),
+        ("doctor", "--fix --dry-run --undo --yes --json"),
         ("status", ""),
         ("version", ""),
     ];
@@ -306,7 +306,8 @@ fn cp1_catalogue_covers_the_public_command_flag_and_schema_matrix() {
                 "usage" => drop(openwiz_cli::usage_args::parse(&args[1..]).unwrap()),
                 "receipt" => drop(openwiz_cli::receipt::parse(&os).unwrap()),
                 "market" => drop(openwiz_cli::market::parse(&os).unwrap()),
-                "update" | "upgrade" | "doctor" | "status" => assert_eq!(args.len(), 1),
+                "doctor" => drop(openwiz_cli::doctor::parse(&os).unwrap()),
+                "update" | "upgrade" | "status" => assert_eq!(args.len(), 1),
                 "--version" | "-V" => openwiz_cli::version::parse(
                     &args.iter().map(OsString::from).collect::<Vec<_>>(),
                 )
@@ -553,6 +554,7 @@ fn cp1_advertised_flags_are_accepted_by_the_shipped_public_parsers() {
                 "fleet" => openwiz_cli::fleet::parse(&os).is_ok(),
                 "receipt" => openwiz_cli::receipt::parse(&os).is_ok(),
                 "market" => openwiz_cli::market::parse(&os).is_ok(),
+                "doctor" => openwiz_cli::doctor::parse(&os).is_ok(),
                 _ => unreachable!(),
             };
             assert!(accepted, "advertised flag rejected: {args:?}");
