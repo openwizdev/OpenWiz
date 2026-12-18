@@ -27,9 +27,29 @@ PROTECTED_BULLET_ANY = re.compile(r'^\s*(?:[-*+]|\d+\.)\s+')
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
-LINK = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\b:?\s+'
-                  r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b'
-                  r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#(\d+)\b)', re.I)
+_REF = (r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)\b'
+        r'|(?<![A-Za-z0-9_.-])([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*)\b)')
+_REF_NC = (r'(?:https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*\b'
+           r'|(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*\b)')
+_LINK_KW = r'(Part of|Close[sd]?|Fix(?:e[sd])?|Resolve[sd]?|Refs)'
+STANDALONE_LINK = re.compile(
+    rf'^[ ]{{0,3}}(?:\*\*{_LINK_KW}:?\*\*|\*\*{_LINK_KW}\*\*:|{_LINK_KW}:?)\s+{_REF}(?:\s*\(([^()\n]*)\))?\.?[ \t]*$', re.I)
+FENCE_OPEN = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
+ATX_HEADING = re.compile(r'^[ ]{0,3}#{1,6}(?:[ \t]|$)')
+SETEXT_UNDERLINE = re.compile(r'^[ ]{0,3}(?:=+|-+)[ \t]*$')
+HTML_MARKUP = re.compile(r'<(?:[!?/]|[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))')
+HTML_BLOCK_OPEN = re.compile(
+    r'^[ ]{0,3}<(details|div|table|blockquote|section|aside|figure|p|ul|ol|dl|pre|'
+    r'header|footer|nav|article|main|center)(?:[\s][^<>]*)?(?<!/)>', re.I)
+HTML_VOID_LINE = re.compile(r'^[ ]{0,3}<(?:br|hr|img)(?:[\s][^<>]*)?/?>[ \t]*$', re.I)
+INLINE_CODE = re.compile(r'(?<!`)(`+)(?!`)(?:(?!\1).)*?(?<!`)\1(?!`)')
+TICKET_REF = re.compile(_REF, re.I)
+_REF_LIST = rf'((?:(?:ticket|issue)\s+)?{_REF_NC}(?:(?:\s*,\s*(?:(?:and|or|nor)\s+)?|\s+(?:and|or|nor)\s+)(?:(?:ticket|issue)\s+)?{_REF_NC})*)'
+_NEG = r"\b(?:[A-Za-z]+n['’]t|not|cannot|never|no\s+longer|neither)\b\s+(?:(?:really|actually|directly|currently|meant\s+to|intended\s+to|supposed\s+to)\s+)?(?:be\s+)?"
+DISAVOW_ANY = re.compile(
+    rf'(?:{_NEG}(?:(?:a\s+)?part\s+of|link(?:ed|ing|s)?(?:\s+to)?|related\s+to|belong(?:s|ing)?\s+to|'
+    rf'associated\s+with|tracked\s+(?:by|under|in)|tracking|scoped\s+to)|\bunrelated\s+to|\bexclud(?:e[sd]?|ing)):?\s+{_REF_LIST}', re.I)
+DISAVOW_CLOSING = re.compile(rf'{_NEG}(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving):?\s+{_REF_LIST}', re.I)
 FLEET = 'docs/agents/fleet.md'
 ITS_TESTS = re.compile(r',?\s+(?:and|plus)\s+its\s+tests'
                        r'(?:\s+in\s+`[A-Za-z0-9-]+/[A-Za-z0-9_.-]+`)?\s*(\(.*)?$', re.I)
@@ -452,15 +472,173 @@ def grant_paths(body, repo):
     return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
 
+def _scan_html_comments(line, in_comment, strict=True):
+    pos, out, had = 0, [], in_comment
+    while pos < len(line):
+        if in_comment:
+            close_at, nested_at = line.find('-->', pos), line.find('<!--', pos)
+            if strict and nested_at != -1 and (close_at == -1 or nested_at < close_at):
+                return None
+            if close_at == -1:
+                break
+            in_comment, pos = False, close_at + 3
+        else:
+            open_at, stray_at = line.find('<!--', pos), line.find('-->', pos)
+            if strict and stray_at != -1 and (open_at == -1 or stray_at < open_at):
+                return None
+            if open_at == -1:
+                out.append(line[pos:])
+                break
+            out.append(line[pos:open_at])
+            had, in_comment, pos = True, True, open_at + 4
+    visible = ''.join(out)
+    return None if (strict and had and visible.strip()) else (visible, had, in_comment)
+
+
+def _fence_state(fence, line):
+    if fence is not None:
+        return None if re.match(r'^[ ]{0,3}' + re.escape(fence[0]) + r'{' + str(fence[1]) + r',}[ \t]*$', line) else fence
+    fm = FENCE_OPEN.match(line)
+    return (fm.group(1)[0], len(fm.group(1))) if (fm and not (fm.group(1)[0] == '`' and '`' in fm.group(2))) else None
+
+
+def _scan_html_block_line(tag, depth, in_comment, fence, line, start=0):
+    if fence is not None or (start == 0 and not in_comment):
+        nxt = _fence_state(fence, line)
+        if fence is not None or nxt is not None:
+            return (tag, depth, in_comment, nxt)
+    open_re, close_re, pos = re.compile(rf'<{tag}(?:[\s][^<>]*)?(?<!/)>', re.I), re.compile(rf'</{tag}[ \t]*>', re.I), start
+    while pos < len(line):
+        if in_comment:
+            close_at = line.find('-->', pos)
+            if close_at == -1:
+                return (tag, depth, True, None)
+            in_comment, pos = False, close_at + 3
+        elif line.startswith('<!--', pos):
+            in_comment, pos = True, pos + 4
+        elif depth == 0:
+            if not line[pos].isspace():
+                return None
+            pos += 1
+        elif (om := open_re.match(line, pos)):
+            depth, pos = depth + 1, om.end()
+        elif (cm := close_re.match(line, pos)):
+            depth, pos = depth - 1, cm.end()
+        else:
+            pos += 1
+    return (None, 0, False, None) if (depth == 0 and not in_comment) else (tag, depth, in_comment, None)
+
+
+def _preamble_linked_refs(repo, lines):
+    fence, in_comment, html_block, records = None, False, None, []
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            fence = _fence_state(fence, line)
+            continue
+        if html_block is None and not in_comment and ATX_HEADING.match(line):
+            break
+        if html_block is None and not in_comment and HTML_VOID_LINE.match(line):
+            records.append((idx, 'html_block', None))
+            continue
+        if html_block is not None or (not in_comment and (hm := HTML_BLOCK_OPEN.match(line))):
+            args = (*html_block, line) if html_block is not None else (hm.group(1).lower(), 1, False, None, line, hm.end())
+            if (html_block := _scan_html_block_line(*args)) is None:
+                return [], set()
+            if html_block[0] is None:
+                html_block = None
+                records.append((idx, 'html_block', None))
+            continue
+        if (scanned := _scan_html_comments(line, in_comment)) is None:
+            return [], set()
+        visible, had_comment, in_comment = scanned
+        if had_comment:
+            records.append((idx, 'comment', None))
+        elif (fence := _fence_state(None, visible)) is not None:
+            records.append((idx, 'other', None))
+        elif HTML_MARKUP.search(visible):
+            return [], set()
+        elif SETEXT_UNDERLINE.match(visible):
+            if records and records[-1][1] in ('link', 'part_of', 'closing', 'other'):
+                records.pop()
+                break
+            records.append((idx, 'other', None))
+        elif not visible.strip():
+            records.append((idx, 'blank', None))
+        elif (m := STANDALONE_LINK.match(visible)):
+            kw = (m.group(1) or m.group(2) or m.group(3)).lower()
+            kind = 'part_of' if kw == 'part of' else ('link' if kw == 'refs' else 'closing')
+            note = m.group(8) or ''
+            if note and (kind != 'part_of' or TICKET_REF.search(note) or PROTECTED_F4_NEGATION.search(note)):
+                records.append((idx, 'other', None))
+            else:
+                ref = None if kind == 'link' else (m.group(4) or m.group(6) or repo, int(m.group(5) or m.group(7)))
+                records.append((idx, kind, ref))
+        else:
+            records.append((idx, 'other', None))
+    if fence is not None or in_comment or html_block is not None:
+        return [], set()
+    allowed = {'blank', 'comment', 'html_block', 'link', 'part_of', 'closing'}
+    found_refs, decl_lines = [], set()
+    for pos, (idx, kind, ref) in enumerate(records):
+        if kind in ('part_of', 'closing') and (pos == 0 or records[pos - 1][1] in allowed) and (
+                pos + 1 == len(records) or records[pos + 1][1] in allowed):
+            found_refs.append((kind, ref[0], ref[1]))
+            decl_lines.add(idx)
+    return found_refs, decl_lines
+
+
+def _body_disavowals(repo, lines, decl_lines):
+    disavow_any, disavow_closing, fence, in_comment, para = set(), set(), None, False, []
+
+    def flush(extra=None):
+        chunk = INLINE_CODE.sub(' ', ' '.join(para) if extra is None else extra).replace('*', '')
+        if extra is None:
+            para.clear()
+        for pat, dst in ((DISAVOW_ANY, disavow_any), (DISAVOW_CLOSING, disavow_closing)):
+            for m in pat.finditer(chunk):
+                for rm in TICKET_REF.finditer(m.group(1)):
+                    dst.add(((rm.group(1) or rm.group(3) or repo).lower(), int(rm.group(2) or rm.group(4))))
+
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            fence = _fence_state(fence, line)
+            continue
+        if idx in decl_lines:
+            flush()
+            continue
+        visible, _, in_comment = _scan_html_comments(line, in_comment, strict=False)
+        if (fence := _fence_state(None, visible)) is not None or not line.strip() or re.match(r'^[ ]{0,3}>', visible) or (
+                not para and visible.startswith(('    ', '\t'))):
+            flush()
+        elif ATX_HEADING.match(visible):
+            flush()
+            flush(re.sub(r'^[ ]{0,3}#{1,6}[ \t]*', '', visible).strip())
+        elif visible.strip():
+            para.append(visible.strip())
+    flush()
+    return disavow_any, disavow_closing
+
+
 def linked(repo, body, closing):
-    mine, other = [], []
-    refs = [(n['repository']['nameWithOwner'], n['number']) for n in closing]
-    for m in LINK.finditer(body or ''):
-        refs.append((m.group(1) or m.group(3) or repo, int(m.group(2) or m.group(4))))
+    target, mine, other_map, refs = repo.lower(), [], {}, []
+    for node in (closing if isinstance(closing, (list, tuple)) else ()):
+        if isinstance(node, dict) and type(node.get('number')) is int and node['number'] > 0:
+            nwo = node['repository'].get('nameWithOwner') if isinstance(node.get('repository'), dict) else None
+            if isinstance(nwo, str) and REPO_NAME.fullmatch(nwo):
+                refs.append((nwo, node['number']))
+    lines = (body if isinstance(body, str) else '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    body_refs, decl_lines = _preamble_linked_refs(repo, lines)
+    if body_refs:
+        disavow_any, disavow_closing = _body_disavowals(repo, lines, decl_lines)
+        refs += [(r, n) for kind, r, n in body_refs
+                 if (r.lower(), n) not in disavow_any and (kind != 'closing' or (r.lower(), n) not in disavow_closing)]
     for r, n in refs:
-        (mine if r.lower() == repo else other).append((r, n))
-    seen = []
-    return [n for _, n in mine if not (n in seen or seen.append(n))], sorted(set(other))
+        if r.lower() == target:
+            if n not in mine:
+                mine.append(n)
+        else:
+            other_map.setdefault((r.lower(), n), (r, n))
+    return mine, [other_map[k] for k in sorted(other_map)]
 
 
 def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown):
