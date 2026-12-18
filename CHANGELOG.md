@@ -2,6 +2,24 @@
 
 All OpenWiz versions, newest first. How versions work: [RELEASING.md](https://github.com/openwizdev/OpenWiz/blob/main/tools/release/public/RELEASING.md).
 
+## 0.1.5 · 2026-12-18
+
+**OpenWiz 0.1.5**
+
+**What's new for you**
+
+- Verify the installed OpenWiz package and read the CLI command catalogue, session inventory and an individual session record as JSON.
+- Start a CloudRoom run from an approved ticket, send it a wake-up and verify receipt, then stop the run and confirm the thread was archived.
+- Verify that the GitHub App installation can access only its approved repository.
+
+Live-checked in this release's smoke test, run by agents: package identity and CLI reads, one CloudRoom run from start through archival, and GitHub App repository access.
+
+**Under the hood**
+
+- The installer reports the package version, source commit, target and build identity.
+
+[Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.5)
+
 ## 0.1.1 · 2026-12-01
 
 **OpenWiz 0.1.1: OpenWiz no longer needs CloudRoom: install it and run your first fleet on your own computer, with the Claude Code or Codex you're already signed in to**
