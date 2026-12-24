@@ -759,6 +759,34 @@ class Check(unittest.TestCase):
         )
         self.verdict('cli-explicit-disavowal-refuses', disavowed_cli)
 
+    def test_linked_disavowal_reads_the_same_with_underscore_or_asterisk_emphasis(self):
+        check = load_check()
+        repo = 'example/project'
+        closing = [{'number': 8888, 'repository': {'nameWithOwner': 'example/project'}}]
+        head = 'Closes #8888\nPart of #9001\n\n## Summary\n'
+        for text in ('This PR is not part of #9001.', 'This PR is {0}not{0} part of #9001.',
+                     'This PR is {0}not part of{0} #9001.', 'This PR is not {0}part{0} of #9001.',
+                     'This PR is {0}not part of #9001{0}.', 'This PR is not part of {0}#9001{0}.'):
+            for mark in ('*', '_', '**', '__', '***', '___', '**_'):
+                line = text.format(mark) if mark != '**_' else text.replace('{0}', '**_', 1).replace('{0}', '_**')
+                with self.subTest(line=line, catches='emphasis hiding a visible disavowal'):
+                    self.assertEqual(check.linked(repo, head + line, closing), ([8888], []))
+                    if mark in ('_', '**'):
+                        self.verdict(line, self._linked_cli_scenario(
+                            head + line, closing, ['tools/allowed/a.py', 'tools/other/b.py'], 1,
+                            ['owned: tools/allowed/a.py', 'OUT: tools/other/b.py (ticket #8888)'],
+                            absent=['owned: tools/other/b.py']))
+        for name, body, expected in (
+            ('emphasised-note', 'Part of #9001 (_unrelated_).', ([], [])),
+            ('literal-underscores-in-repository', 'Part of owner/_a_b_#7\n\n## Summary\n_Not_ part of owner/_a_b_#7.', ([], [])),
+            ('other-repository-differs-by-underscore', 'Part of owner/_a_b_#7\n\n## Summary\n_Not_ part of owner/a_b#7.',
+             ([], [('owner/_a_b_', 7)])),
+            ('code-span', 'Part of #9001\n\n## Summary\nThe word `_not_` part of #9001.', ([9001], [])),
+            ('snake-case-word', 'Part of #9001\n\n## Summary\nThe flag is_not part of #9001.', ([9001], [])),
+        ):
+            with self.subTest(case=name, catches='emphasis handling changing literal underscores or code'):
+                self.assertEqual(check.linked(repo, body, []), expected)
+
     def test_linked_excludes_closed_preamble_html_blocks_while_keeping_outside_links(self):
         check = load_check()
         repo = 'example/project'
