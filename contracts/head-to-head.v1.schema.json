@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "hash", "results_commit", "link", "method", "tasks", "metrics"],
+  "properties": {
+    "schema": {"const": "openwiz.head-to-head.v1"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
+    "results_commit": {"type": "string", "pattern": "^[0-9a-f]{40}(?![\\s\\S])"},
+    "link": {
+      "type": "string",
+      "pattern": "^https://[^/\\s@?#]+/[^\\s?#]+(?![\\s\\S])",
+      "not": {"pattern": "[Ss][Aa][Vv][Ee][Dd]|[Cc][Hh][Ee][Aa][Pp][Ee][Rr]|[Ff][Aa][Ss][Tt][Ee][Rr]"}
+    },
+    "method": {"const": "Paired attempts under identical caps. Count passes, take median wall minutes and sum tokens and attempts."},
+    "tasks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["compared", "total"],
+      "properties": {
+        "compared": {"type": "integer", "minimum": 0},
+        "total": {"type": "integer", "minimum": 1}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passes", "wall_minutes", "tokens", "attempts"],
+      "properties": {
+        "passes": {"$ref": "#/$defs/count"},
+        "wall_minutes": {"$ref": "#/$defs/time"},
+        "tokens": {"$ref": "#/$defs/count"},
+        "attempts": {"$ref": "#/$defs/count"}
+      }
+    }
+  },
+  "if": {"properties": {"tasks": {"properties": {"compared": {"const": 0}}}}},
+  "then": {"properties": {"metrics": {"additionalProperties": {"$ref": "#/$defs/unknown"}}}},
+  "else": {"properties": {"metrics": {"additionalProperties": {"not": {"$ref": "#/$defs/unknown"}}}}},
+  "$defs": {
+    "unknown": {"enum": ["unknown: missing task", "unknown: no paired attempts", "unknown: missing or invalid attempts"]},
+    "count": {"anyOf": [
+      {"$ref": "#/$defs/unknown"},
+      {"type": "string", "pattern": "^single: (?:[0-9]+|unknown: missing or invalid (?:result|tokens)) · fleet: (?:[0-9]+|unknown: missing or invalid (?:result|tokens))(?![\\s\\S])"}
+    ]},
+    "time": {"anyOf": [
+      {"$ref": "#/$defs/unknown"},
+      {"type": "string", "pattern": "^single: (?:[0-9]+(?:\\.[0-9]+)?(?:e[+-][0-9]+)?|unknown: missing or invalid wall_minutes) · fleet: (?:[0-9]+(?:\\.[0-9]+)?(?:e[+-][0-9]+)?|unknown: missing or invalid wall_minutes)(?![\\s\\S])"}
+    ]}
+  }
+}
