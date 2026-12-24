@@ -44,6 +44,7 @@ HTML_BLOCK_OPEN = re.compile(
 HTML_VOID_LINE = re.compile(r'^[ ]{0,3}<(?:br|hr|img)(?:[\s][^<>]*)?/?>[ \t]*$', re.I)
 INLINE_CODE = re.compile(r'(?<!`)(`+)(?!`)(?:(?!\1).)*?(?<!`)\1(?!`)')
 TICKET_REF = re.compile(_REF, re.I)
+EMPHASIS = re.compile(rf'({_REF_NC})|(?<![\w/.-])_+(?=\S)|(?<=\S)_+(?![\w/#-])', re.I)
 _REF_LIST = rf'((?:(?:ticket|issue)\s+)?{_REF_NC}(?:(?:\s*,\s*(?:(?:and|or|nor)\s+)?|\s+(?:and|or|nor)\s+)(?:(?:ticket|issue)\s+)?{_REF_NC})*)'
 _NEG = r"\b(?:[A-Za-z]+n['’]t|not|cannot|never|no\s+longer|neither)\b\s+(?:(?:really|actually|directly|currently|meant\s+to|intended\s+to|supposed\s+to)\s+)?(?:be\s+)?"
 DISAVOW_ANY = re.compile(
@@ -567,7 +568,7 @@ def _preamble_linked_refs(repo, lines):
         elif (m := STANDALONE_LINK.match(visible)):
             kw = (m.group(1) or m.group(2) or m.group(3)).lower()
             kind = 'part_of' if kw == 'part of' else ('link' if kw == 'refs' else 'closing')
-            note = m.group(8) or ''
+            note = _strip_emphasis(m.group(8) or '')
             if note and (kind != 'part_of' or TICKET_REF.search(note) or PROTECTED_F4_NEGATION.search(note)):
                 records.append((idx, 'other', None))
             else:
@@ -587,11 +588,15 @@ def _preamble_linked_refs(repo, lines):
     return found_refs, decl_lines
 
 
+def _strip_emphasis(text):
+    return EMPHASIS.sub(lambda m: m.group(1) or '', text.replace('*', ''))
+
+
 def _body_disavowals(repo, lines, decl_lines):
     disavow_any, disavow_closing, fence, in_comment, para = set(), set(), None, False, []
 
     def flush(extra=None):
-        chunk = INLINE_CODE.sub(' ', ' '.join(para) if extra is None else extra).replace('*', '')
+        chunk = _strip_emphasis(INLINE_CODE.sub(' ', ' '.join(para) if extra is None else extra))
         if extra is None:
             para.clear()
         for pat, dst in ((DISAVOW_ANY, disavow_any), (DISAVOW_CLOSING, disavow_closing)):
