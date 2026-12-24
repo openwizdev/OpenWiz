@@ -24,6 +24,8 @@ pub const LIST_LIMIT: usize = 1000;
 
 const LIMIT: &str = "1000";
 
+const GH_NEEDS_LOGIN: i32 = 4;
+
 const ISSUE_FIELDS: &str = "blockedBy,body,id,labels,milestone,number,state,subIssues,title";
 
 pub const PR_FIELDS: &str = "baseRefName,closingIssuesReferences,headRefName,headRefOid,isDraft,mergeCommit,mergedAt,number,state,title";
@@ -400,6 +402,13 @@ fn failed(gap: GapKind, reason: String) -> Failed {
 
 fn failure(read: &str, e: &SourceError) -> Failed {
     match e {
+        SourceError::CommandFailed {
+            exit_code: Some(GH_NEEDS_LOGIN),
+            ..
+        } => failed(
+            GapKind::CommandFailed,
+            format!("{read} needs a GitHub login (run: gh auth login)"),
+        ),
         SourceError::CommandFailed {
             exit_code: Some(code),
             detail,
@@ -933,6 +942,24 @@ mod tests {
 
     fn tree(text: &str) -> Value {
         crate::json_once::parse(text.as_bytes(), false).expect("JSON")
+    }
+
+    #[test]
+    fn a_read_that_needs_a_login_says_how_to_sign_in() {
+        let error = |code| SourceError::CommandFailed {
+            exit_code: Some(code),
+            detail: "gh error (detail withheld)".to_owned(),
+        };
+        let reason = |code| failure("gh repo view", &error(code)).reason;
+        let expected = |text: &str| NonEmpty::new(text.to_owned()).unwrap();
+        assert_eq!(
+            reason(4),
+            expected("gh repo view needs a GitHub login (run: gh auth login)")
+        );
+        assert_eq!(
+            reason(1),
+            expected("gh repo view exited 1: gh error (detail withheld)")
+        );
     }
 
     #[test]

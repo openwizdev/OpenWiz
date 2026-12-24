@@ -6,7 +6,10 @@ pub const HELP: &str = "Place the factory's private brain from the repository's 
 const OPTIONS: [&str; 3] = ["--repository", "--state-dir", "--operation"];
 const LOGIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const LOGIN_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const GH_AUTH_REFUSED_REASON: &str = "GitHub refused the repository read (HTTP 401).";
+const GH_AUTH_REFUSED_REASONS: [&str; 2] = [
+    "GitHub refused the repository read (HTTP 401).",
+    "The GitHub CLI (gh) has no login for github.com.",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum LoginTool {
@@ -178,7 +181,9 @@ fn text(report: &serde_json::Value, out: &mut dyn Write) -> std::io::Result<()> 
 fn gh_auth_refused(report: &serde_json::Value) -> bool {
     report["outcome"].as_str() == Some("refused")
         && report["reason_code"].as_str() == Some("visibility_unknown")
-        && report["repository"]["visibility"]["unknown"].as_str() == Some(GH_AUTH_REFUSED_REASON)
+        && report["repository"]["visibility"]["unknown"]
+            .as_str()
+            .is_some_and(|reason| GH_AUTH_REFUSED_REASONS.contains(&reason))
 }
 
 fn write_logins(out: &mut dyn Write, gh_auth_refused: bool) -> std::io::Result<()> {
@@ -414,7 +419,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn gh_auth_refused_matches_only_confirmed_http_401_visibility_refusal() {
+    fn gh_auth_refused_matches_only_http_401_or_a_missing_gh_login() {
         let confirmed = json!({
             "outcome": "refused",
             "reason_code": "visibility_unknown",
@@ -425,6 +430,10 @@ mod tests {
             }
         });
         assert!(gh_auth_refused(&confirmed));
+        let mut no_login = confirmed;
+        no_login["repository"]["visibility"]["unknown"] =
+            json!("The GitHub CLI (gh) has no login for github.com.");
+        assert!(gh_auth_refused(&no_login));
 
         for report in [
             json!({}),

@@ -201,6 +201,10 @@ fn models_with_nothing_offered_exits_13_with_its_reason() {
         let (code, out, _) = fake.run(&["models"]);
         assert_eq!(code, 13, "{name}");
         assert!(out.contains("no options"), "{name}: {out}");
+        assert!(
+            out.contains("not using CloudRoom? run: openwiz models --host local\n"),
+            "{name}: {out}"
+        );
     }
 }
 

@@ -215,6 +215,38 @@ fn fake_gh_with_auth_status(installed: &Installed, status_code: i32, leak: &str)
     write_exec(&installed.root.join("bin/gh"), &script);
 }
 
+fn fake_gh_never_signed_in(installed: &Installed) {
+    write_exec(
+        &installed.root.join("bin/gh"),
+        "#!/usr/bin/python3 -I\nimport sys\nsys.stderr.write('syn-gh-login-help\\n')\nsys.exit(1 if sys.argv[1:2] == ['auth'] else 4)\n",
+    );
+}
+
+#[test]
+fn init_tells_a_gh_with_no_login_to_sign_in() {
+    let installed = Installed::new("logins-gh-never-signed-in", true);
+    fs::remove_file(installed.root.join("bin/gh")).unwrap();
+    fake_gh_never_signed_in(&installed);
+    let args = ["init", "--repository", "synthetic-owner/synthetic-app"];
+    let out = installed.run(&args);
+    assert_eq!(out.status.code(), Some(5));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == "  gh: not signed in (run: gh auth login)"),
+        "catches: init reporting gh: unknown when gh itself exits 4 for a missing login\n{text}"
+    );
+    assert!(!text.contains("syn-gh-login-help"), "{text}");
+    let json = installed.run(&[args[0], args[1], args[2], "--json"]);
+    assert_eq!(json.status.code(), Some(5));
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        report["repository"]["visibility"]["unknown"],
+        "The GitHub CLI (gh) has no login for github.com."
+    );
+    assert_eq!(installed.writes(), 0);
+}
+
 fn fake_agent(installed: &Installed, name: &str, expected: &[&str], exit_code: i32, leak: &str) {
     let args_log = installed.root.join(format!("{name}.args"));
     let script = format!(
