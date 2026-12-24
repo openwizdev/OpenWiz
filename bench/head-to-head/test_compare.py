@@ -50,7 +50,7 @@ class Comparison(unittest.TestCase):
             "tokens": "single: 130 · fleet: 143",
             "attempts": "single: 13 · fleet: 26",
         })
-        self.assertEqual(report["tasks"], {"compared": 13, "total": 13})
+        self.assertEqual(report.get("tasks"), {"compared": 13, "total": 13})
 
     def test_left_out_tasks(self):
         # comment-ok: catches: 13 passes against 1 merged task reading as an even result on the whole set.
@@ -63,7 +63,7 @@ class Comparison(unittest.TestCase):
         self.arm["tasks"][0]["result"] = "pass"
         report = self.report()
         self.assertEqual(report["metrics"]["passes"], "single: 1 · fleet: 1")
-        self.assertEqual(report["tasks"], {"compared": 1, "total": 13})
+        self.assertEqual(report.get("tasks"), {"compared": 1, "total": 13})
 
     def test_coverage(self):
         # comment-ok: catches: a dropped row becoming a zero or two incomplete runs looking complete.
@@ -71,7 +71,7 @@ class Comparison(unittest.TestCase):
         for path in self.files[::-1]:
             path.write_text(json.dumps(self.arm))
             report = self.report()
-            self.assertEqual(report["tasks"], {"compared": 0, "total": 13})
+            self.assertEqual(report.get("tasks"), {"compared": 0, "total": 13})
             for value in report["metrics"].values():
                 self.assertIn("unknown: missing task", value)
 
@@ -98,7 +98,7 @@ class Comparison(unittest.TestCase):
             row["attempts"] = 0
         report = self.report()
         self.assertIn("unknown: no paired attempts", report["metrics"]["attempts"])
-        self.assertEqual(report["tasks"], {"compared": 0, "total": 13})
+        self.assertEqual(report.get("tasks"), {"compared": 0, "total": 13})
         self.arm["tasks"].clear()
         self.assertIn("unknown:", self.report()["metrics"]["attempts"])
 
