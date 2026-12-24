@@ -9,6 +9,15 @@ OpenWiz's command line is for agents, scripts and people alike: explicit command
 - Explicit commands never prompt or wait for a terminal.
 - `openwiz` with no arguments prints the help (`openwiz --help`) in a terminal. Piped, it is a usage error (exit 2), as is `openwiz ui`.
 
+## `openwiz update` (alias `openwiz upgrade`) — 0.1.7
+Reports “not built yet” and exits 2 without making changes.
+
+## `openwiz doctor` — 0.1.7
+Reports “not built yet” and exits 2 without checking your setup.
+
+## `openwiz status` — 0.1.7
+Reports “not built yet” and exits 2 without reading project status.
+
 ## Experimental
 
 `tools/memo` is not an `openwiz` command and is not in `help --agent`. Any harness can run `python3 -I tools/memo/memo.py`. See [MeMo](memo.md).

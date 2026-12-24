@@ -1,5 +1,6 @@
 pub mod agent_help;
 pub mod context;
+pub mod doctor;
 pub mod fleet;
 pub mod fleets;
 pub mod ghost;
@@ -14,6 +15,8 @@ pub mod receipt;
 pub mod response;
 mod settings;
 pub mod state;
+pub mod status;
+pub mod update;
 pub mod usage;
 pub mod usage_args;
 pub mod usage_history;

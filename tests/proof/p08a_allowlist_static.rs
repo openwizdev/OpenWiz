@@ -1703,6 +1703,14 @@ fn no_product_source_spells_a_forbidden_argument() {
     for (path, text) in product_sources() {
         let path = path.canonicalize().expect("path");
         for word in FORBIDDEN {
+            if *word == "update" && path == cli.join("src/update.rs") {
+                assert_eq!(text.matches("\"update\"").count(), 1);
+                assert!(
+                    text.lines()
+                        .any(|line| line == r#"pub const COMMAND: &str = "update";"#)
+                );
+                continue;
+            }
             if matches!(*word, "create" | "update") && path == allowlist {
                 let variant = if *word == "create" {
                     "LoopCreate"
