@@ -56,7 +56,7 @@ def valid(field, value):
         return matches(r"pass|fail|unproved: [^\s][^\r\n]*", value)
     if field == "wall_minutes":
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
-    return type(value) is int and value >= 0
+    return type(value) is int and value >= (1 if field == "tokens" else 0)
 
 
 def summarize(rows, field):
@@ -79,18 +79,20 @@ def compare(single, fleet):
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     ids = {task["id"] for task in tasks["tasks"]}
     arms = [index(path, digest, ids) for path in (single, fleet)]
+    count = {"compared": 0, "total": len(ids)}
     if any(arm.keys() != ids for arm in arms):
-        return digest, dict.fromkeys(METRICS, "unknown: missing task")
+        return digest, count, dict.fromkeys(METRICS, "unknown: missing task")
     if any(not valid("attempts", row.get("attempts")) for arm in arms for row in arm.values()):
-        return digest, dict.fromkeys(METRICS, "unknown: missing or invalid attempts")
+        return digest, count, dict.fromkeys(METRICS, "unknown: missing or invalid attempts")
     paired = [key for key in ids if all(arm[key]["attempts"] for arm in arms)]
     if not paired:
-        return digest, dict.fromkeys(METRICS, "unknown: no paired attempts")
+        return digest, count, dict.fromkeys(METRICS, "unknown: no paired attempts")
+    count["compared"] = len(paired)
     metrics = {}
     for metric, field in zip(METRICS, FIELDS):
         left, right = (summarize([arm[key] for key in paired], field) for arm in arms)
         metrics[metric] = f"single: {left} · fleet: {right}"
-    return digest, metrics
+    return digest, count, metrics
 
 
 def main():
@@ -105,12 +107,12 @@ def main():
     if not matches(URL, args.link) or re.search("saved|cheaper|faster", args.link, re.I):
         parser.error("invalid receipt link")
     try:
-        digest, metrics = compare(args.single, args.fleet)
+        digest, count, metrics = compare(args.single, args.fleet)
         print(json.dumps({
             "schema": "openwiz.head-to-head.v1", "hash": digest,
             "results_commit": args.results_commit, "link": args.link,
             "method": "Paired attempts under identical caps. Count passes, take median wall minutes and sum tokens and attempts.",
-            "metrics": metrics,
+            "tasks": count, "metrics": metrics,
         }, ensure_ascii=False, indent=2))
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as error:
         if str(error) in ("task set mismatch", "unexpected or duplicate task"):

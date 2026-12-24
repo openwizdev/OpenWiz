@@ -4,6 +4,10 @@
   "results_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "link": "https://example.com/results",
   "method": "Paired attempts under identical caps. Count passes, take median wall minutes and sum tokens and attempts.",
+  "tasks": {
+    "compared": 13,
+    "total": 13
+  },
   "metrics": {
     "passes": "single: 1 · fleet: 2",
     "wall_minutes": "single: 6.5 · fleet: 7.5",

@@ -16,14 +16,22 @@ unknown. Missing or invalid attempts also leave coverage unknown.
 Otherwise keep only IDs with positive attempts on both sides. No pairs
 means all metrics are unknown.
 
+The receipt's tasks object counts the IDs compared and the total in the set.
+Compared never exceeds total. It is zero exactly when every metric is the
+common “unknown: reason”. Show both counts wherever the metrics are shown.
+A task left out may still have been tried: the factory runner counts only
+merged pull requests as attempts. The other arm's result on that task is
+left out too.
+
 For each arm count pass verdicts (fail and unproved contribute no passes),
 take the median wall minutes (mean of the middle two for even counts),
 and sum tokens and attempts. A missing or invalid figure on a paired task
 makes only that arm's corresponding measure unknown. Never impute zero.
-A reported zero for tokens or time is taken literally. Check measurement
-availability before publication, as the factory runner can emit placeholders.
+Zero tokens on an attempted task is a missing figure, because the factory
+runner writes zero when it has no measurement. A reported zero for time is
+taken literally, so check that it was measured before publication.
 
-The receipt carries the set hash, method, results_commit (40 lowercase hex
+The receipt also carries the set hash, method, results_commit (40 lowercase hex
 digits identifying the revision holding both inputs) and link (public HTTPS
 receipt URL in the factory URL format). Each metric reads
 “single: X · fleet: Y” or a common “unknown: reason” when coverage is unknown.
