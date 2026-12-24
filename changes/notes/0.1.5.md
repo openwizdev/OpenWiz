@@ -12,80 +12,16 @@ All OpenWiz versions, newest first. How versions work: [RELEASING.md](https://gi
 - `openwiz models --host local` now offers Claude Fable 5.2 and Haiku 5.5, reads the models your own Codex reports, and lists OpenCode when it is installed. Without CloudRoom, plain `openwiz models` points you there.
 - `openwiz market install` says why a verified package can't go on this computer, and market search finds the `sprite` and `gh` programs that Fly Sprites and GitHub Codespaces use.
 - Before you approve a driver, OpenWiz tells you when its publisher is self-declared, when the repository belongs to someone else, and who reported an unsigned test receipt.
-- The Codespaces and Sprites drivers refuse a state folder that is a symbolic link and leave its target's permissions alone.
 
 Tested: an earlier 0.1.5 candidate build was installed on a clean Ubuntu 24.04 x86_64 computer with no logins, installed over a public 0.1.4 install, taken back to 0.1.4 and forward again, given a tampered download (refused) and a damaged build (repaired), and removed. Everything else is tested on synthetic fixtures only. Not checked live for this release: a first fleet, a CloudRoom run, the GitHub App, Codespaces, Sprites, and anything on a Mac or ARM64 Linux beyond the packaged install rehearsal.
 
 **Under the hood**
 
 - `openwiz update`, `doctor` and `status` are listed by `openwiz help --agent` as unavailable. They are not built yet and exit 2.
+- The Codespaces and Sprites drivers refuse a state folder that is a symbolic link and leave its target's permissions alone.
 - 0.1.5 installs the same skills as 0.1.4 (WizSkills 0.7.0).
 
 [Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.5)
-
-## 0.1.4 · 2026-12-16
-
-**OpenWiz 0.1.4: search and install verified market tools from the CLI, install the core skills by default, and pin WizSkills 0.7.0**
-
-**What's new for you**
-
-- `openwiz market search <need> [--json]` searches the public market index at openwiz.dev/market, ranking verified tools ahead of listed ones and reporting unknown rather than reading credential files (proven on synthetic fixtures).
-- `openwiz market install <id>` previews a market listing and its files in one card, and `--yes` installs a verified, pinned skill or launches the driver installer (proven on synthetic fixtures).
-- `install skills` now installs the 9 core skills named in `core.json` (including `/wiz`) by default, with `--skill` to add one and `--all` for the full set, and `install install` links `~/.local/bin/openwiz` by default unless `--no-link` is passed without editing shell profiles.
-- `openwiz --version` and `openwiz -V` print the OpenWiz release version, source commit, and whether the binary is a release build or a source build without reading external files or state.
-- OpenWiz 0.1.4 pins WizSkills 0.7.0 (including `/wiz`, strict Agent Skills frontmatter, and ARM64 Linux install-skill support) and refuses a stale skills lock.
-
-Tested: all CLI commands (`openwiz --version`, `openwiz market search`, `openwiz market install`), `install skills` / `install install`, and the npm OIDC / Homebrew tap release tooling are proven on synthetic fixtures and dry-run checks only; live end-to-end market install, live npm publish, and live Homebrew tap bump are not checked live yet. WizSkills 0.7.0 is tagged live on `openwizdev/WizSkills`.
-
-**Under the hood**
-
-- The workspace version in `Cargo.toml` is `0.1.4`, source builds report the release version, and packaging refuses a release version that differs from the source version.
-- Releases can publish the zero-dependency `openwiz-cli` npm launcher via GitHub OIDC and render a checksum-verified Homebrew formula with a dry-run-tested tap bump script.
-- The openwiz.dev market index serves every listing, carries `?ref=` links, and publishes `registry.json`.
-
-[Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.4)
-
-## 0.1.3 · 2026-12-15
-
-**OpenWiz 0.1.3: see what your fleet did, and prove it**
-
-**What's new for you**
-
-- From a source clone, `tools/install/proof/proof.py` reads your own fleet merges back from GitHub and prints a card you can check and a redacted card you can show anyone. It also counts merges whose records your fleet's GitHub App posted.
-- `openwiz receipt <spec>`, which shipped without a note in 0.1.2, now keeps an agent whose status note has an unsupported version as an unknown row with its reason. It no longer credits an agent with a cost record for a different pull request, and its help says what exit 1 prints.
-- The presence contract is written down: a one-line presence line and an opt-in run card on fleet pull requests, explained at openwiz.dev/docs/run-card. The skills that print them come in a later WizSkills release. 0.1.3 still installs WizSkills 0.5.1, so you won't see either yet.
-
-Live check: on a throwaway repository, a real fleet using WizSkills main (not part of 0.1.3, which keeps WizSkills v0.5.1) printed the OpenWiz presence line and posted exactly one run card on its pull request, which updated to Merged. Everything else is tested on synthetic fixtures only.
-
-**Under the hood**
-
-- Tests pin every shipped driver's prompts as unchanged by the presence contract.
-- `openwiz receipt`'s exit-code help, its contract and the agent catalogue agree on what exit 1 prints: nothing on standard output in text form, and one error document with `--json`.
-- Two flaky tests are fixed: the local driver's stop test no longer waits 15 seconds for a supervisor that already exited, and the usage tests place their program the same way the installer does.
-
-[Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.3)
-
-## 0.1.2 · 2026-12-12
-
-**OpenWiz 0.1.2: a safer install and update, and many more places to run your builders**
-
-**What's new for you**
-
-- Updating from 0.1.1 is the same install line and keeps your previous build on disk; then run `install skills` again so your agents get WizSkills 0.5.1 and its stronger privacy guards.
-- Preflight now stops when `awk` is missing, instead of reporting ready and failing at your first fleet.
-- The README's first command works right after install, and the opt-in `install link` says plainly whether your shell will find `openwiz` by name.
-- Many more places to run builders: new local harness rows (Gemini CLI, Goose, Amp, Copilot CLI, Kimi Code, Qwen Code and more), cloud drivers (Cursor cloud agents, GitHub Codespaces, OpenHands Cloud and more), and a cap on how many agents run on your computer at once.
-
-Live-checked on an earlier 0.1.2 candidate build on Linux x86_64: a clean install, an update from 0.1.1 that kept the old build, a rollback to 0.1.1, `install skills` and `openwiz --help`, `help --agent`, `models --json` and `fleets --json`; nothing was live-checked on a Mac or on ARM64 Linux, and the new harness rows, cloud drivers and commands are tested on synthetic fixtures only.
-
-**Under the hood**
-
-- New commands: `openwiz usage` reads your turned-on drivers' usage meters and budget pace, running only drivers you own and passing them no GitHub credentials; `openwiz settings` shows, sets and undoes home settings; `openwiz context` lists what each installed agent loads; `openwiz loop fire` runs a cron or systemd loop once.
-- A driver from outside OpenWiz installs only after its package checks pass and you say yes, and runs its checks in a private temporary home with size limits on its archive and output.
-- The agent token helper and GitHub App setup revoke a token they refuse, keep an owner-only copy until a revoke succeeds, and refuse an App installation that covers all of your repositories.
-- `install download` checks its folder before any network request, and every integrity failure in the install line or a packaged update gives the same plain refusal.
-
-[Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.2)
 
 ## 0.1.1 · 2026-12-01
 
