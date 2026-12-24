@@ -51,6 +51,7 @@ DISAVOW_ANY = re.compile(
     rf'(?:{_NEG}(?:(?:a\s+)?part\s+of|link(?:ed|ing|s)?(?:\s+to)?|related\s+to|belong(?:s|ing)?\s+to|'
     rf'associated\s+with|tracked\s+(?:by|under|in)|tracking|scoped\s+to)|\bunrelated\s+to|\bexclud(?:e[sd]?|ing)):?\s+{_REF_LIST}', re.I)
 DISAVOW_CLOSING = re.compile(rf'{_NEG}(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving):?\s+{_REF_LIST}', re.I)
+NAMED_LINK = re.compile(rf'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\b:?\s+{_REF}', re.I)
 FLEET = 'docs/agents/fleet.md'
 ITS_TESTS = re.compile(r',?\s+(?:and|plus)\s+its\s+tests'
                        r'(?:\s+in\s+`[A-Za-z0-9-]+/[A-Za-z0-9_.-]+`)?\s*(\(.*)?$', re.I)
@@ -592,8 +593,8 @@ def _strip_emphasis(text):
     return EMPHASIS.sub(lambda m: m.group(1) or '', text.replace('*', ''))
 
 
-def _body_disavowals(repo, lines, decl_lines):
-    disavow_any, disavow_closing, fence, in_comment, para = set(), set(), None, False, []
+def _body_mentions(repo, lines, decl_lines):
+    disavow_any, disavow_closing, named, fence, in_comment, para = set(), set(), [], None, False, []
 
     def flush(extra=None):
         chunk = _strip_emphasis(INLINE_CODE.sub(' ', ' '.join(para) if extra is None else extra))
@@ -603,6 +604,8 @@ def _body_disavowals(repo, lines, decl_lines):
             for m in pat.finditer(chunk):
                 for rm in TICKET_REF.finditer(m.group(1)):
                     dst.add(((rm.group(1) or rm.group(3) or repo).lower(), int(rm.group(2) or rm.group(4))))
+        rest = DISAVOW_CLOSING.sub(' ; ', DISAVOW_ANY.sub(' ; ', chunk))
+        named.extend((m.group(1) or m.group(3) or repo, int(m.group(2) or m.group(4))) for m in NAMED_LINK.finditer(rest))
 
     for idx, line in enumerate(lines):
         if fence is not None:
@@ -621,10 +624,14 @@ def _body_disavowals(repo, lines, decl_lines):
         elif visible.strip():
             para.append(visible.strip())
     flush()
-    return disavow_any, disavow_closing
+    return disavow_any, disavow_closing, named
 
 
 def linked(repo, body, closing):
+    return _links(repo, body, closing)[:2]
+
+
+def _links(repo, body, closing):
     target, mine, other_map, refs = repo.lower(), [], {}, []
     for node in (closing if isinstance(closing, (list, tuple)) else ()):
         if isinstance(node, dict) and type(node.get('number')) is int and node['number'] > 0:
@@ -633,17 +640,21 @@ def linked(repo, body, closing):
                 refs.append((nwo, node['number']))
     lines = (body if isinstance(body, str) else '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
     body_refs, decl_lines = _preamble_linked_refs(repo, lines)
-    if body_refs:
-        disavow_any, disavow_closing = _body_disavowals(repo, lines, decl_lines)
-        refs += [(r, n) for kind, r, n in body_refs
-                 if (r.lower(), n) not in disavow_any and (kind != 'closing' or (r.lower(), n) not in disavow_closing)]
+    disavow_any, disavow_closing, named = _body_mentions(repo, lines, decl_lines)
+    refs += [(r, n) for kind, r, n in body_refs
+             if (r.lower(), n) not in disavow_any and (kind != 'closing' or (r.lower(), n) not in disavow_closing)]
     for r, n in refs:
         if r.lower() == target:
             if n not in mine:
                 mine.append(n)
         else:
             other_map.setdefault((r.lower(), n), (r, n))
-    return mine, [other_map[k] for k in sorted(other_map)]
+    uncounted = {n for r, n in [ref[1:] for ref in body_refs] + named if r.lower() == target} - set(mine)
+    return mine, [other_map[k] for k in sorted(other_map)], sorted(uncounted)
+
+
+def owns_paths(ticket):
+    return ticket is not None and has_section(ticket['body'], 'owned paths')
 
 
 def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown):
@@ -655,7 +666,7 @@ def judge(repo, files, tickets, other_refs, fleet, pr_comments, pr_label, shown)
     for n, t in tickets.items():
         if not has_section(t['body'], 'owned paths'):
             print(f'owned-paths: note: #{n} has no ## Owned paths section: nothing to check')
-    tickets = {n: t for n, t in tickets.items() if has_section(t['body'], 'owned paths')}
+    tickets = {n: t for n, t in tickets.items() if owns_paths(t)}
     if not tickets:
         return 0
     owned, unparsed = [], []
@@ -838,11 +849,11 @@ def main(argv):
         if '--pr' in flags:
             n = int(flags['--pr'])
             body, closing, files, pr_comments, base = read_pr(repo, n)
-            numbers, other = linked(repo, body, closing)
+            numbers, other, uncounted = _links(repo, body, closing)
             fleet = read_fleet_remote(repo, base)
             label = f'pull request #{n}'
         else:
-            numbers, other, pr_comments = [int(flags['--ticket'])], [], []
+            numbers, other, uncounted, pr_comments = [int(flags['--ticket'])], [], [], []
             base = flags.get('--base', 'origin/main')
             files = changed(base)
             try:
@@ -857,6 +868,14 @@ def main(argv):
                 print(f'owned-paths: note: #{t} is not an issue: not checked')
             else:
                 tickets[t] = node
+        if not any(map(owns_paths, tickets.values())):
+            lost = [t for t in uncounted if owns_paths(read_ticket(repo, t))]
+            for t in lost:
+                print(f'owned-paths: {label} names ticket #{t}, but this check cannot count its link to #{t}: '
+                      f'write `Part of #{t}` alone on its own line above the first heading, keep raw HTML out '
+                      f'of that part and remove any text that denies the link')
+            if lost:
+                return 1
         return judge(repo, sorted(set(files)), tickets, other, fleet, pr_comments, label, shown)
     except ValueError:
         print('owned-paths: --pr and --ticket take a number', file=sys.stderr)
