@@ -50,25 +50,42 @@ class Comparison(unittest.TestCase):
             "tokens": "single: 130 · fleet: 143",
             "attempts": "single: 13 · fleet: 26",
         })
+        self.assertEqual(report["tasks"], {"compared": 13, "total": 13})
+
+    def test_left_out_tasks(self):
+        # comment-ok: catches: 13 passes against 1 merged task reading as an even result on the whole set.
+        single = json.loads(self.files[0].read_bytes())
+        for row in single["tasks"]:
+            row["result"] = "pass"
+        self.files[0].write_text(json.dumps(single))
+        for row in self.arm["tasks"][1:]:
+            row.update(result="unproved: not merged", attempts=0, wall_minutes=0, tokens=0)
+        self.arm["tasks"][0]["result"] = "pass"
+        report = self.report()
+        self.assertEqual(report["metrics"]["passes"], "single: 1 · fleet: 1")
+        self.assertEqual(report["tasks"], {"compared": 1, "total": 13})
 
     def test_coverage(self):
         # comment-ok: catches: a dropped row becoming a zero or two incomplete runs looking complete.
         self.arm["tasks"].pop()
         for path in self.files[::-1]:
             path.write_text(json.dumps(self.arm))
-            for value in self.report()["metrics"].values():
+            report = self.report()
+            self.assertEqual(report["tasks"], {"compared": 0, "total": 13})
+            for value in report["metrics"].values():
                 self.assertIn("unknown: missing task", value)
 
     def test_figures(self):
-        # comment-ok: catches: losing other metrics when one measure is absent or invalid.
+        # comment-ok: catches: losing other metrics when one measure is absent, invalid or a zero token placeholder.
         row = self.arm["tasks"][0]
         for field in ("tokens", "wall_minutes"):
             old = row.pop(field)
-            for bad in (None, -1, True):
+            for bad in ("absent", None, -1, True) + ((0,) if field == "tokens" else ()):
+                if bad != "absent":
+                    row[field] = bad
                 metrics = self.report()["metrics"]
-                self.assertIn("unknown:", metrics[field])
+                self.assertIn("unknown:", metrics[field], f"{field} {bad}")
                 self.assertEqual(metrics["passes"], "single: 1 · fleet: 2")
-                row[field] = bad
             row[field] = old
 
     def test_pairing(self):
@@ -77,6 +94,11 @@ class Comparison(unittest.TestCase):
         metrics = self.report()["metrics"]
         self.assertEqual(metrics["passes"], "single: 0 · fleet: 1")
         self.assertEqual(metrics["wall_minutes"], "single: 7.0 · fleet: 8.0")
+        for row in self.arm["tasks"]:
+            row["attempts"] = 0
+        report = self.report()
+        self.assertIn("unknown: no paired attempts", report["metrics"]["attempts"])
+        self.assertEqual(report["tasks"], {"compared": 0, "total": 13})
         self.arm["tasks"].clear()
         self.assertIn("unknown:", self.report()["metrics"]["attempts"])
 
