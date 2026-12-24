@@ -832,6 +832,42 @@ class Check(unittest.TestCase):
         )
         self.verdict('cli-closed-details-before-summary', s)
 
+    def test_an_only_ticket_link_that_cannot_be_counted_is_refused(self):
+        def outcome(body, exit_code, out, closing=(), owns=True):
+            s = self._linked_cli_scenario(body, list(closing), ['tools/stray/c.py'], exit_code, out,
+                                          absent=() if exit_code == 0 else ['nothing to check'])
+            if not owns:
+                s['issues']['9001']['body'] = 'A spec.'
+            s['issues']['7777'] = {**s['issues']['9001'], 'body': 'A spec.'}
+            self.verdict('linked-uncounted', s)
+
+        spec = [{'number': 7777, 'repository': {'nameWithOwner': 'example/project'}}]
+        refusal = ['this check cannot count its link to #9001', 'write `Part of #9001` alone on its own line']
+        for body, closing in (
+            ('Part of #9001: the packaging half.', ()),
+            ('Part of #9001\nThe packaging half.', ()),
+            ('Part of #9001\n\nReturns a `Vec` as Vec<String>.', ()),
+            ('Part of #9001 <!-- companion -->', ()),
+            ('Part of #9001\n\n```\nunclosed', ()),
+            ('**Part of:** #9001, the packaging half.', ()),
+            ('This is the packaging half, part of https://github.com/example/project/issues/9001.', ()),
+            ('## Summary\nPart of #9001', ()),
+            ('<div>\nPart of #9001\n</div>', ()),
+            ('Part of owner/other#9002\n\nPart of #9001: the packaging half.', ()),
+            ('Closes #7777\n\nPart of #9001: the packaging half.', spec),
+            ('Part of #9001\n\n## Summary\nTests pass, excluding #9001 fixtures.', ()),
+            ('Fixes #9001\n\n## Summary\nThis PR does not fix #9001.', ()),
+        ):
+            with self.subTest(body=body, catches='a dropped only link turning the guard off'):
+                outcome(body, 1, refusal, closing)
+        for body in ('No ticket.', 'This is not part of #9001.', 'This does not close #9001.', '> Part of #9001',
+                     '<!-- Part of #9001 -->', '```\nPart of #9001\n```', 'Write `Part of #9001` on its own line.',
+                     'Part of owner/other#9001: the packaging half.'):
+            with self.subTest(body=body, catches='a denied, hidden or quoted reference read as a dropped link'):
+                outcome(body, 0, ['pull request #42 links no ticket in example/project: nothing to check'])
+        with self.subTest(catches='refusing a mention of an issue that owns no paths'):
+            outcome('Part of #9001: the packaging half.', 0, ['nothing to check'], owns=False)
+
 
 if __name__ == '__main__':
     unittest.main()
