@@ -96,14 +96,14 @@ pub const MODEL_CATALOGUE: &[CatalogueEntry] = &[
     },
     CatalogueEntry {
         provider: "claude-code",
-        model: "claude-fable-1",
-        display_name: "Fable 1",
+        model: "claude-fable-5-2",
+        display_name: "Fable 5.2",
         efforts: &["low", "medium", "high", "max"],
     },
     CatalogueEntry {
         provider: "claude-code",
-        model: "claude-haiku-4-5",
-        display_name: "Haiku 4.5",
+        model: "claude-haiku-5-5",
+        display_name: "Haiku 5.5",
         efforts: &["low", "medium", "high"],
     },
     CatalogueEntry {
