@@ -2,21 +2,24 @@
 
 All OpenWiz versions, newest first. How versions work: [RELEASING.md](https://github.com/openwizdev/OpenWiz/blob/main/tools/release/public/RELEASING.md).
 
-## 0.1.5 · 2026-12-18
+## 0.1.5 · 2026-12-24
 
-**OpenWiz 0.1.5**
+**OpenWiz 0.1.5: first-run messages that say what to do next, a current Claude model list, and stricter driver checks**
 
 **What's new for you**
 
-- Verify the installed OpenWiz package and read the CLI command catalogue, session inventory and an individual session record as JSON.
-- Start a CloudRoom run from an approved ticket, send it a wake-up and verify receipt, then stop the run and confirm the thread was archived.
-- Verify that the GitHub App installation can access only its approved repository.
+- When GitHub's command-line tool has no saved login, `openwiz init` and `openwiz fleets` tell you to run `gh auth login`; `openwiz init` also says so when your saved login no longer works. When GitHub can't be reached, `openwiz init` says `unknown` instead of blaming your login.
+- `openwiz models --host local` now offers Claude Fable 5.2 and Haiku 5.5, reads the models your own Codex reports, and lists OpenCode when it is installed. Without CloudRoom, plain `openwiz models` points you there.
+- `openwiz market install` says why a verified package can't go on this computer, and market search finds the `sprite` and `gh` programs that Fly Sprites and GitHub Codespaces use.
+- Before you approve a driver, OpenWiz tells you when its publisher is self-declared, when the repository belongs to someone else, and who reported an unsigned test receipt.
 
-Live-checked in this release's smoke test, run by agents: package identity and CLI reads, one CloudRoom run from start through archival, and GitHub App repository access.
+Tested: an earlier 0.1.5 candidate build was installed on a clean Ubuntu 24.04 x86_64 computer with no logins, installed over a public 0.1.4 install, taken back to 0.1.4 and forward again, given a tampered download (refused) and a damaged build (repaired), and removed. Everything else is tested on synthetic fixtures only. Not checked live for this release: a first fleet, a CloudRoom run, the GitHub App, Codespaces, Sprites, and anything on a Mac or ARM64 Linux beyond the packaged install rehearsal.
 
 **Under the hood**
 
-- The installer reports the package version, source commit, target and build identity.
+- `openwiz update`, `doctor` and `status` are listed by `openwiz help --agent` as unavailable. They are not built yet and exit 2.
+- The Codespaces and Sprites drivers refuse a state folder that is a symbolic link and leave its target's permissions alone.
+- 0.1.5 installs the same skills as 0.1.4 (WizSkills 0.7.0).
 
 [Full release on GitHub](https://github.com/openwizdev/OpenWiz/releases/tag/v0.1.5)
 

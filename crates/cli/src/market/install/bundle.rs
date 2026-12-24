@@ -198,11 +198,12 @@ impl Build {
         let lock = json(&self.asset("runtime/wizskills.lock")?)?;
         let pin = lock["commit"].as_str().unwrap_or_default();
         let version = lock["version"].as_str().unwrap_or_default();
-        require(
-            super::super::is_hex40(pin)
-                && source == format!("openwizdev/WizSkills@{pin}")
-                && super::valid_version(version),
-        )?;
+        require(super::super::is_hex40(pin) && super::valid_version(version))?;
+        if source != format!("openwizdev/WizSkills@{pin}") {
+            return Err(io::Error::other(
+                "the market lists a different version of this skill than this OpenWiz build carries",
+            ));
+        }
         let prefix = format!("runtime/skills/{name}/");
         let folder = self.path.join(&prefix);
         directory(&folder)?;

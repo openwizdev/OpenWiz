@@ -27,6 +27,7 @@ LABELS = ((LABEL, '5319e7', 'OpenWiz specs and tickets'),
 BASIS = 'github_repository_read'
 SUFFIX = '-brain'
 TIMEOUT = 60
+GH_NEEDS_LOGIN = 4
 JOURNAL = 'openwiz.init-journal.v1'
 MAX_JOURNAL = 16
 ASSUMPTIONS = ['A command outcome is not a live proof; live brain creation is observed only under its own kit.']
@@ -46,6 +47,8 @@ def error(code, kind, message):
 
 
 class GitHub:
+    signed_out = False
+
     def __init__(self):
         self.program = shutil.which('gh')
         if self.program is None:
@@ -64,6 +67,7 @@ class GitHub:
         head, _, raw = result.stdout.replace(b'\r\n', b'\n').partition(b'\n\n')
         status = re.match(rb'HTTP/[0-9.]+ ([0-9]{3})', head)
         if status is None:
+            self.signed_out = result.returncode == GH_NEEDS_LOGIN
             return None, None
         status = int(status.group(1))
         try:
@@ -149,6 +153,8 @@ class Plan:
         self.refusal = None
         status, value = gh.call('GET', f'repos/{repository}')
         if status is None:
+            if gh.signed_out:
+                self.reason = 'The GitHub CLI (gh) has no login for github.com.'
             return
         if status != 200:
             self.reason = f'GitHub refused the repository read (HTTP {status}).'

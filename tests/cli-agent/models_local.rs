@@ -108,8 +108,8 @@ fn local_inventory_uses_the_host_and_only_installed_programs() {
                  "models": [
                      {"model": "claude-opus-5-5", "efforts": ["low", "medium", "high", "max"]},
                      {"model": "claude-sonnet-5-5", "efforts": ["low", "medium", "high", "max"]},
-                     {"model": "claude-fable-1", "efforts": ["low", "medium", "high", "max"]},
-                     {"model": "claude-haiku-4-5", "efforts": ["low", "medium", "high"]}
+                     {"model": "claude-fable-5-2", "efforts": ["low", "medium", "high", "max"]},
+                     {"model": "claude-haiku-5-5", "efforts": ["low", "medium", "high"]}
                  ],
                  "attachments": null, "steer": null},
                 {"harness": "codex", "provider": "codex",

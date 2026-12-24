@@ -217,6 +217,9 @@ pub fn render_options(options: &CloudOptions) -> String {
     );
     if let OptionsState::NoOptions { text, .. } = &options.state {
         out.push_str(&format!("no options: {}\n", clean(text)));
+        if options.source.is_none() {
+            out.push_str("not using CloudRoom? run: openwiz models --host local\n");
+        }
     }
     for harness in &options.harnesses {
         out.push_str(&format!(

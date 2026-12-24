@@ -988,7 +988,13 @@ else: print(json.dumps(dict(name='relay',version='1.0.0',publisher='synthetic',r
         .unwrap()
         .push(index["listings"][1].clone());
     run(&dup.to_string(), id, true, 1);
-    run(&full.replace(&pin, &"4".repeat(40)), id, true, 1);
+    for yes in [false, true] {
+        assert!(
+            run(&full.replace(&pin, &"4".repeat(40)), id, yes, 1).contains(
+                "the market lists a different version of this skill than this OpenWiz build carries"
+            )
+        );
+    }
     run(
         &full.replace("openwizdev/WizSkills@", "synthetic/WizSkills@"),
         id,

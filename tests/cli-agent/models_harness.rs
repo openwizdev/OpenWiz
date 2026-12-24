@@ -77,7 +77,7 @@ fn codex_model_list_offers_every_reported_model_unknown_ids_and_fable() {
         .iter()
         .map(|m| m["model"].as_str().unwrap())
         .collect();
-    assert!(cmodels.contains(&"claude-opus-5-5") && cmodels.contains(&"claude-fable-1"));
+    assert!(cmodels.contains(&"claude-opus-5-5") && cmodels.contains(&"claude-fable-5-2"));
     let codex = harnesses.iter().find(|h| h["provider"] == "codex").unwrap();
     assert_eq!(
         codex["models"],
@@ -124,13 +124,13 @@ fn codex_model_list_offers_every_reported_model_unknown_ids_and_fable() {
         "local",
         "builder",
         "claude-code",
-        "claude-fable-1",
+        "claude-fable-5-2",
         "high",
         "--json",
     ];
     let set_f = report(&sandbox, &f_args, 0, "models.v1.schema.json", "set_report");
     assert_eq!(set_f["outcome"], "changed");
-    assert_eq!(set_f["after"]["choice"]["names"]["model"], "Fable 1");
+    assert_eq!(set_f["after"]["choice"]["names"]["model"], "Fable 5.2");
     assert!(!sandbox.0.join("calls").exists());
 }
 
