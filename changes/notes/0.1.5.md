@@ -8,7 +8,7 @@ All OpenWiz versions, newest first. How versions work: [RELEASING.md](https://gi
 
 **What's new for you**
 
-- When GitHub's command-line tool isn't signed in, `openwiz init` and `openwiz fleets` tell you to run `gh auth login`. When GitHub can't be reached, `openwiz init` says `unknown` instead of blaming your login.
+- When GitHub's command-line tool has no saved login, `openwiz init` and `openwiz fleets` tell you to run `gh auth login`; `openwiz init` also says so when your saved login no longer works. When GitHub can't be reached, `openwiz init` says `unknown` instead of blaming your login.
 - `openwiz models --host local` now offers Claude Fable 5.2 and Haiku 5.5, reads the models your own Codex reports, and lists OpenCode when it is installed. Without CloudRoom, plain `openwiz models` points you there.
 - `openwiz market install` says why a verified package can't go on this computer, and market search finds the `sprite` and `gh` programs that Fly Sprites and GitHub Codespaces use.
 - Before you approve a driver, OpenWiz tells you when its publisher is self-declared, when the repository belongs to someone else, and who reported an unsigned test receipt.
